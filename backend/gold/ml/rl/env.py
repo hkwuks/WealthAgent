@@ -90,10 +90,13 @@ class GoldTradingEnv:
         return self._get_obs()
 
     def step(self, action: int) -> tuple[np.ndarray, float, bool, dict]:
-        """执行动作，返回 (next_obs, reward, done, info)"""
+        """先结算前一仓位，再按本 bar 收盘后的动作调整仓位。"""
+        if self.idx >= len(self.df):
+            return self._get_obs(), 0.0, True, {"termination": "end_of_data"}
         price = self.df.iloc[self.idx]["close"]
         prev_price = self.df.iloc[self.idx - 1]["close"]
         price_change = price - prev_price
+        mtm_pnl = self.position * price_change * self.multiplier
         info = {}
 
         # ---- 1. 解析动作 ----
@@ -109,7 +112,6 @@ class GoldTradingEnv:
             self.position = target_pos
 
         # ---- 3. Mark-to-market PnL ----
-        mtm_pnl = self.position * price_change * self.multiplier
         self.cumulative_pnl += mtm_pnl - trade_cost
         self.equity_curve.append(self.initial_capital + self.cumulative_pnl)
         self.peak_equity = max(self.peak_equity, self.equity_curve[-1])
