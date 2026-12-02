@@ -26,7 +26,8 @@ yfinance
 tushare
 loguru
 httpx
-mcp
+# The application imports the MCP 1.x FastMCP server API.
+mcp>=1.9,<2
 scikit-learn
 xgboost
 lightgbm

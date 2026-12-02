@@ -72,7 +72,7 @@ export class SignalList extends PanelBase {
         const fundName = state.get('fundPool').find(f => f.fund_code === code)?.fund_name || ''
         signal.fund_name = fundName
         // 研究区现在是「策略暴露 / 因子评价」两个 tab，点信号看因子暴露
-        state.set('researchPanel', { visible: true, activeTab: 'exposure', fundCode: code, signal })
+        state.set('researchPanel', { visible: true, fundCode: code, signal })
         return
       }
       const row = (e.target as HTMLElement).closest<HTMLElement>('[data-code]')

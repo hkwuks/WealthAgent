@@ -238,13 +238,24 @@ class TestFundQuantAPI:
         res = client.get("/api/fund-quant/data/status")
         assert res.status_code == 200
 
-    def test_factor_list(self, client):
+    def test_factor_list_from_empty_registry(self, client, monkeypatch):
+        from backend.core.factor.registry import FactorRegistry
+        from backend.fund_quant import factors
+
+        monkeypatch.setattr(FactorRegistry, "_registry", {})
+        monkeypatch.setattr(FactorRegistry, "_metas", {})
+        monkeypatch.setattr(factors, "_LOADED", False)
         res = client.get("/api/fund-quant/factor/list")
         assert res.status_code == 200
         data = res.json()
         assert data["success"] is True
         names = {factor["name"] for factor in data["data"]}
-        assert {"calendar_return", "sharpe_ratio", "max_drawdown"}.issubset(names)
+        assert {"calendar_return", "sharpe_ratio", "max_drawdown", "tech_roc_5"}.issubset(names)
+
+        gold = client.get("/api/fund-quant/factor/list?domain=gold")
+        assert gold.status_code == 200
+        assert {"roll_yield", "basis"}.issubset({factor["name"] for factor in gold.json()["data"]})
+        assert client.get("/api/fund-quant/factor/list?domain=gold").json() == gold.json()
 
     @pytest.mark.parametrize("payload", [
         {"factor_name": "sharpe_ratio", "fund_codes": [],
