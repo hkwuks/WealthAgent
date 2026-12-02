@@ -164,7 +164,7 @@ export class DetailPanel extends PanelBase {
       const code = state.get('selectedFund')
       if (code) {
         state.set('researchPanel', {
-          visible: true, activeTab: 'exposure', fundCode: code, signal: null,
+          visible: true, fundCode: code, signal: null,
         })
       }
     })

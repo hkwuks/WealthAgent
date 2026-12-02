@@ -2124,34 +2124,17 @@ th.sortable.sorted-desc::after { content: ' ↓'; opacity: 1; color: var(--prima
 }
 
 .research-panel .research-header {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border-color);
   background: var(--bg-tertiary);
 }
 
-.research-panel .research-tabs { display: flex; gap: 2px; }
-
-.research-panel .research-tab {
-  padding: 3px 10px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-  font-size: 18px; font-weight: 500;
-}
-
-.research-panel .research-tab.active { background: var(--bg-primary); color: var(--primary-color); border-color: var(--border-color); }
-.research-panel .research-tab:hover:not(.active) { color: var(--text-primary); }
-
-.research-panel .research-info { flex: 1; display: flex; gap: 6px; align-items: center; font-size: 18px; }
+.research-panel .research-info { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 18px; }
 .research-panel .research-fund-name { font-weight: 600; color: var(--primary-color); }
 .research-panel .research-signal-info { color: var(--text-secondary); }
 .research-panel .research-close { font-size: 18px; line-height: 1; padding: 2px 4px; }
 .research-panel .research-body { padding: 0; }
-.research-panel .research-tab-content { display: none; }
-.research-panel .research-tab-content.active { display: block; }
 .research-panel .research-scroll { max-height: 400px; overflow-y: auto; padding: 6px 10px; }
 /* 因子面板有摘要条 + 双栏 + 历史三块，400px 会截断；给它自己的滚动空间 */
 .research-panel .research-scroll.fx-root { max-height: 620px; padding: 8px 10px; }
@@ -2216,7 +2199,7 @@ th.sortable.sorted-desc::after { content: ' ↓'; opacity: 1; color: var(--prima
 .fx-radar-chart { height: 252px; }
 .fx-history-chart { height: 260px; }
 
-.fx-table-wrapper { max-height: 232px; overflow-y: auto; overflow-x: hidden; }
+.fx-table-wrapper { max-height: 232px; overflow: auto; }
 .fx-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .fx-table th, .fx-table td {
   padding: 4px 6px;
@@ -2276,19 +2259,6 @@ th.sortable.sorted-desc::after { content: ' ↓'; opacity: 1; color: var(--prima
 }
 .research-panel .research-divider { height: 1px; background: var(--border-light); margin: 3px 0; }
 .research-panel .param-row:last-child { border-bottom: none !important; }
-.research-panel .factor-evaluation-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; padding: 10px; border-bottom: 1px solid var(--border-light); }
-.research-panel .factor-evaluation-controls label { display: flex; flex-direction: column; gap: 2px; color: var(--text-secondary); font-size: 12px; }
-.research-panel .factor-evaluation-controls select,
-.research-panel .factor-evaluation-controls input { min-height: 28px; padding: 3px 6px; border: 1px solid var(--border-color); border-radius: var(--radius-sm); background: var(--bg-primary); color: var(--text-primary); font-size: 13px; }
-.research-panel .factor-evaluation-status { padding: 8px 10px; font-size: 12px; }
-.research-panel .factor-evaluation-report { padding: 0 10px 10px; }
-.research-panel .factor-report-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
-.research-panel .factor-report-grid > div { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; background: var(--bg-tertiary); border-radius: var(--radius-sm); }
-.research-panel .factor-report-grid span { color: var(--text-tertiary); font-size: 11px; }
-.research-panel .factor-report-grid strong { color: var(--text-primary); font-size: 14px; font-variant-numeric: tabular-nums; }
-.research-panel .factor-report-detail { display: flex; gap: 8px; margin-top: 8px; color: var(--text-secondary); font-size: 12px; overflow-x: auto; }
-.research-panel .factor-report-detail span { white-space: nowrap; font-variant-numeric: tabular-nums; }
-@media (max-width: 768px) { .research-panel .factor-report-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* Backtest tabs */
 .bt-tabs { display: flex; gap: 0; border-bottom: 1px solid var(--border-light); }

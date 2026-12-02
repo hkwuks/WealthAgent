@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from loguru import logger
 
+from .factor_research import router as factor_research_router
 from ..fund_quant.core.models import (
     FundSignal, FundQuantResult, BacktestConfig, BacktestResult,
     RiskMetrics, CostModelConfig, FusionSignal, TYPE_COMPAT,
@@ -30,6 +31,7 @@ from ..fund_quant.risk.metrics import risk_metrics_calculator
 from ..fund_quant.core.trading import validate_strategy_funds
 
 router = APIRouter(prefix="/fund-quant", tags=["基金量化"])
+router.include_router(factor_research_router)
 
 # TYPE_COMPAT 定义在 backend.fund_quant.core.models 中
 
@@ -136,9 +138,13 @@ async def get_strategy_params(name: str):
 async def list_factors(domain: Optional[str] = Query("fund"), category: Optional[str] = Query(None)):
     """列出已注册因子及元数据。"""
     from ..core.factor.registry import FactorRegistry
-    from ..fund_quant.factors import register_fund_factors
+    from ..fund_quant.factors import load_all
 
-    register_fund_factors()
+    load_all()
+    if domain == "gold":
+        from ..gold.adapter import GoldDomainAdapter
+
+        GoldDomainAdapter().register_factors()
     return {"success": True, "data": [
         {
             "name": meta.name,
@@ -168,9 +174,9 @@ async def evaluate_factor(req: FactorEvaluateRequest):
     from ..core.factor.registry import FactorRegistry
     from ..core.factor.evaluation import EvaluationEngine
     from ..fund_quant.data.feed import NavFactorFeed
-    from ..fund_quant.factors import register_fund_factors
+    from ..fund_quant.factors import load_all
 
-    register_fund_factors()
+    load_all()
     try:
         factor_cls = FactorRegistry.get(req.factor_name)
     except Exception as exc:

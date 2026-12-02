@@ -1,0 +1,210 @@
+"""Dated market inputs used by factor evaluation and simulated execution."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, time, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+import numpy as np
+import pandas as pd
+
+
+PROJECT = Path(__file__).resolve().parents[3]
+QUOTE_ENDPOINT = "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
+EXCHANGE_TZ = timezone(timedelta(hours=8))
+DEFAULT_SYMBOLS = ("510300", "510500", "515450", "512800", "600036", "600519", "000001", "002415")
+BAR_FIELDS = ("open", "high", "low", "close", "volume")
+OPTIONAL_FIELDS = ("amount", "adjusted_close", "limit_up", "limit_down",
+                   "dividend", "split", "pb", "dividend_yield", "earnings_surprise")
+DISCLOSURE_FIELDS = ("pb", "dividend_yield", "earnings_surprise")
+
+
+def asset_type(symbol: str) -> str:
+    if not re.fullmatch(r"\d{6}", symbol) or not symbol.isascii():
+        raise ValueError(f"证券代码无效：{symbol}")
+    if symbol.startswith(("51", "56", "58", "15")):
+        return "etf"
+    if symbol.startswith(("00", "30", "60", "68")):
+        return "stock"
+    raise ValueError(f"当前日线市场不支持该代码：{symbol}")
+
+
+def validate_symbols(symbols) -> tuple[str, ...]:
+    if not isinstance(symbols, (list, tuple, dict)):
+        raise ValueError("证券池必须是代码列表")
+    symbols = tuple(symbols)
+    for symbol in symbols:
+        if not isinstance(symbol, str):
+            raise ValueError("证券代码必须为字符串")
+        asset_type(symbol)
+    if not 1 <= len(symbols) <= 12 or len(set(symbols)) != len(symbols):
+        raise ValueError("请选择 1–12 个互不重复的证券")
+    return symbols
+
+
+def fetch_bars(symbol: str) -> list[dict]:
+    exchange = "sh" if symbol.startswith(("5", "6")) else "sz"
+    query = urlencode(dict(symbol=exchange + symbol, scale=240, ma="no", datalen=6000))
+    request = Request(f"{QUOTE_ENDPOINT}?{query}", headers={"User-Agent": "Mozilla/5.0"})
+    with urlopen(request, timeout=12) as response:
+        data = json.load(response)
+    if not isinstance(data, list) or not data:
+        raise ValueError(f"{symbol} 没有可用的公开日线")
+    return [{"date": row["day"], **{key: row[key] for key in BAR_FIELDS}} for row in data]
+
+
+def _available_at_close(published, day) -> bool:
+    if not isinstance(published, str):
+        return False
+    try:
+        stamp = datetime.fromisoformat(published)
+    except ValueError:
+        return False
+    if len(published) == 10:
+        return stamp.date() < day.date()
+    stamp = stamp.replace(tzinfo=EXCHANGE_TZ) if stamp.tzinfo is None else stamp.astimezone(EXCHANGE_TZ)
+    return stamp <= datetime.combine(day.date(), time(15), tzinfo=EXCHANGE_TZ)
+
+
+def _normalize(rows: list[dict]) -> pd.DataFrame:
+    frame = pd.DataFrame(rows)
+    if frame.empty or not set(("date", *BAR_FIELDS)).issubset(frame.columns):
+        raise ValueError("日线缺少日期或开高低收量")
+    if not frame["date"].map(lambda v: isinstance(v, str) and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", v))).all():
+        raise ValueError("日线日期必须为 YYYY-MM-DD")
+    days = pd.to_datetime(frame.pop("date"), errors="raise")
+    frame.index = pd.DatetimeIndex(days, name="date")
+    if frame.index.has_duplicates or not frame.index.is_monotonic_increasing:
+        raise ValueError("日线日期有重复或顺序错误")
+    columns = [key for key in (*BAR_FIELDS, *OPTIONAL_FIELDS) if key in frame]
+    numeric = frame[columns].apply(pd.to_numeric, errors="coerce").astype(float)
+    price = numeric[list(BAR_FIELDS)]
+    if (not np.isfinite(price).all().all()
+            or (price[["open", "high", "low", "close"]] <= 0).any().any()
+            or (price["volume"] < 0).any()
+            or (price["low"] > price[["open", "close"]].min(axis=1)).any()
+            or (price["high"] < price[["open", "close"]].max(axis=1)).any()):
+        raise ValueError("日线存在无效价格或成交量")
+    if "adjusted_close" in numeric:
+        numeric["adjusted_close"] = numeric["adjusted_close"].where(
+            np.isfinite(numeric["adjusted_close"]) & (numeric["adjusted_close"] > 0))
+    disclosures = [field for field in DISCLOSURE_FIELDS if field in numeric]
+    if disclosures:
+        availability = [_available_at_close(p, day) for day, p in frame["published"].items()] if "published" in frame else False
+        for field in disclosures:
+            numeric[field] = numeric[field].where(availability) if isinstance(availability, list) else np.nan
+    for key, default in (("dividend", 0.0), ("split", 1.0)):
+        numeric[key] = numeric[key].fillna(default) if key in numeric else default
+    if (not np.isfinite(numeric[["dividend", "split"]]).all().all()
+            or (numeric["dividend"] < 0).any() or (numeric["split"] <= 0).any()):
+        raise ValueError("分红和份额调整无效")
+    return numeric
+
+
+class DailyMarket:
+    def __init__(self, rows: dict[str, list[dict]], *, source=None, benchmark: str | None = None):
+        self.symbols = validate_symbols(rows)
+        self.frames = {symbol: _normalize(rows[symbol]) for symbol in self.symbols}
+        self.bars = {symbol: frame.to_dict(orient="index") for symbol, frame in self.frames.items()}
+        self.source = source if source is not None else {symbol: "provided" for symbol in self.symbols}
+        self.benchmark = benchmark or self.symbols[0]
+        if self.benchmark not in self.frames:
+            raise ValueError("相对价格基准必须在研究池中")
+        self.calendar = sorted(set().union(*(frame.index for frame in self.frames.values())))
+        self._returns = {}
+
+    def factor_frame(self, symbol, as_of):
+        frame = self.frames[symbol].loc[:pd.Timestamp(as_of)].copy()
+        anchor = self.frames[self.benchmark]
+        frame["benchmark_close"] = anchor["close"].reindex(frame.index)
+        return frame
+
+    def get_factor_input(self, symbols, as_of, lookback):
+        values = {}
+        for symbol in symbols:
+            frame = self.frames[symbol].loc[:pd.Timestamp(as_of)]
+            if not frame.empty and frame.index[-1] == pd.Timestamp(as_of):
+                values[symbol] = frame["close"].tail(lookback).tolist()
+        return values.get(symbols[0], []) if len(symbols) == 1 else values
+
+    def open_return(self, symbol, entry, exit_day):
+        cache_key = symbol, entry, exit_day
+        if cache_key in self._returns:
+            return self._returns[cache_key]
+        frame = self.frames[symbol]
+        if entry not in frame.index or exit_day not in frame.index:
+            return None
+        units, dividends = 1.0, 0.0
+        for action in frame.loc[entry:exit_day].iloc[1:].itertuples():
+            dividends += units * action.dividend
+            units *= action.split
+        result = (units * frame.at[exit_day, "open"] + dividends) / frame.at[entry, "open"] - 1
+        self._returns[cache_key] = result
+        return result
+
+    def get_forward_returns(self, symbols, from_date, to_date):
+        start, end = pd.Timestamp(from_date), pd.Timestamp(to_date)
+        entry = next((d for d in self.calendar if d > start), None)
+        if entry is None or entry >= end or end not in self.calendar:
+            return {}
+        return {symbol: value for symbol in symbols
+                if (value := self.open_return(symbol, entry, end)) is not None}
+
+
+class MarketLoader:
+    def __init__(self, directory: Path | None = None):
+        self.directory = directory if directory is not None else PROJECT / "data" / "factor_research" / "market"
+
+    def __call__(self, symbols, *, refresh=False, end: date | None = None) -> DailyMarket:
+        symbols = validate_symbols(symbols)
+        now = datetime.now(EXCHANGE_TZ)
+        latest = now.date() if now.time() >= time(15, 15) else now.date() - timedelta(days=1)
+        latest_day = latest.isoformat()
+
+        def load(symbol):
+            path = self.directory / f"{symbol}.json"
+            cached = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+            rows = [r for r in cached["rows"] if r["date"] <= latest_day] if cached else []
+            source = cached["source"] if cached else ""
+            if refresh or not rows or (end is not None and rows[-1]["date"] < end.isoformat()):
+                incoming = [r for r in fetch_bars(symbol) if r["date"] <= latest_day]
+                _normalize(incoming)
+                if rows:
+                    original = {row["date"]: row for row in rows}
+                    newest = rows[-1]["date"]
+                    original.update((row["date"], row) for row in incoming if row["date"] > newest)
+                    rows = [original[day] for day in sorted(original)]
+                    source = source if source == "sina_unadjusted" else source + "+sina_unadjusted"
+                else:
+                    rows, source = incoming, "sina_unadjusted"
+                self.directory.mkdir(parents=True, exist_ok=True)
+                _atomic_cache(path, {"rows": rows, "source": source})
+            return symbol, rows, source
+
+        with ThreadPoolExecutor(max_workers=min(len(symbols), 6)) as pool:
+            loaded = list(pool.map(load, symbols))
+        return DailyMarket(
+            {symbol: rows for symbol, rows, _ in loaded},
+            source={symbol: source for symbol, _, source in loaded},
+        )
+
+
+def _atomic_cache(path: Path, data):
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(data, handle, ensure_ascii=False, allow_nan=False)
+        except Exception:
+            handle.close()
+            temporary.unlink()
+            raise
+    try:
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
