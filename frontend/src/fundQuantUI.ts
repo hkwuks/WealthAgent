@@ -5,12 +5,13 @@
  */
 
 import { FundQuantDashboard } from './fundQuant'
+import type { ResearchContext } from './quantResearch/context'
 
 export class FundQuantUI {
   private dashboard: FundQuantDashboard | null = null
 
-  init(container: HTMLDivElement) {
-    this.dashboard = new FundQuantDashboard()
+  init(container: HTMLDivElement, openResearch: (context: ResearchContext) => void) {
+    this.dashboard = new FundQuantDashboard(openResearch)
     this.dashboard.init(container)
   }
 

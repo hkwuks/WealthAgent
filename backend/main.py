@@ -24,7 +24,7 @@ except Exception:
     pass
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 # 添加 backend 目录到 Python 路径（在 import backend 模块之前）
 import sys, os
@@ -38,6 +38,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from backend.config import settings
 from backend.api import funds, market, valuation, gold_trading, fund_quant
+from backend.api.factor_research import track_loop
 from backend.gold.core.errors import GoldTradingError
 from loguru import logger
 
@@ -108,7 +109,13 @@ async def lifespan(app: FastAPI):
     logger.info("MCP HTTP 服务已挂载到 /mcp 路径")
     logger.info("MCP 端点：/mcp (SSE GET, HTTP POST)")
 
-    yield
+    factor_tracking = asyncio.create_task(track_loop(), name="factor-paper-tracking")
+    try:
+        yield
+    finally:
+        factor_tracking.cancel()
+        with suppress(asyncio.CancelledError):
+            await factor_tracking
 
     # 关闭时清理 - 按照依赖顺序反向关闭
     logger.info("正在关闭服务...")

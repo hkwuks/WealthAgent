@@ -1,0 +1,107 @@
+"""Fund-quant factor discovery, verification and paper tracking endpoints."""
+from __future__ import annotations
+
+import asyncio
+from functools import lru_cache
+
+from fastapi import APIRouter, HTTPException
+from loguru import logger
+from pydantic import BaseModel
+
+from backend.fund_quant.factors.research import ResearchService
+from backend.fund_quant.factors.research_data import DEFAULT_SYMBOLS
+from backend.fund_quant.factors.research_evaluation import FAMILIES, templates
+
+router = APIRouter(prefix="/factor-research", tags=["因子挖掘"])
+
+
+@lru_cache(maxsize=1)
+def service():
+    return ResearchService()
+
+
+class TestRequest(BaseModel):
+    factor_id: str
+    version: int
+    settings: dict
+
+
+class TrackRequest(BaseModel):
+    report_id: str
+
+
+def _result(method, *args):
+    try:
+        return {"success": True, "data": method(*args)}
+    except KeyError as error:
+        raise HTTPException(404, "没有找到相应记录") from error
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except OSError as error:
+        raise HTTPException(503, "公开行情暂不可用，请稍后重试") from error
+
+
+@router.get("/catalog")
+def catalog():
+    return {"success": True, "data": {"symbols": DEFAULT_SYMBOLS, "families": FAMILIES,
+                                      "templates": templates(FAMILIES)}}
+
+
+@router.get("/factors")
+def list_factors():
+    return _result(service().factors)
+
+
+@router.post("/factors", status_code=201)
+def save_factor(payload: dict):
+    return _result(service().save, payload)
+
+
+@router.post("/discover")
+def discover(payload: dict):
+    return _result(service().discover, payload)
+
+
+@router.post("/test")
+def test_factor(request: TestRequest):
+    return _result(service().test, request.factor_id, request.version, request.settings)
+
+
+@router.get("/reports/{report_id}")
+def get_report(report_id: str):
+    return _result(service().report, report_id)
+
+
+@router.get("/tracks")
+def list_tracks():
+    return _result(service().tracks)
+
+
+@router.post("/tracks", status_code=201)
+def start_track(request: TrackRequest):
+    return _result(service().start, request.report_id)
+
+
+@router.get("/tracks/{track_id}")
+def get_track(track_id: str):
+    return _result(service().track, track_id)
+
+
+@router.post("/tracks/{track_id}/run")
+def run_track(track_id: str):
+    return _result(service().run, track_id)
+
+
+@router.post("/tracks/{track_id}/stop")
+def stop_track(track_id: str):
+    return _result(service().stop, track_id)
+
+
+async def track_loop():
+    """Check active accounts at startup and throughout the app lifespan."""
+    while True:
+        try:
+            await asyncio.to_thread(lambda: service().run_active())
+        except Exception as error:
+            logger.warning("因子跟踪本轮更新失败: {}", error)
+        await asyncio.sleep(900)

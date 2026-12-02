@@ -48,6 +48,9 @@ export class FactorExposure {
   private el: HTMLElement | null = null
   private chart: echarts.ECharts | null = null
   private historyChart: echarts.ECharts | null = null
+  private requestId = 0
+
+  constructor(private readonly openResearch: (code: string, factor: string, label: string) => void) {}
 
   init(el: HTMLElement): void {
     this.el = el
@@ -105,13 +108,16 @@ export class FactorExposure {
   }
 
   show(fundCode: string): void {
-    this.loadExposure(fundCode)
+    this.el?.querySelector('.fx-tbody')?.replaceChildren()
+    this.el?.querySelector<HTMLElement>('.fx-history-block')?.style.setProperty('display', 'none')
+    void this.loadExposure(fundCode, ++this.requestId)
   }
 
-  private async loadExposure(fundCode: string): Promise<void> {
+  private async loadExposure(fundCode: string, requestId: number): Promise<void> {
     if (!this.el) return
     try {
       const res = await fundQuantApi.getFactorExposure(fundCode)
+      if (requestId !== this.requestId || !this.el) return
       if (!res.success) {
         this.showNoData()
         return
@@ -120,10 +126,10 @@ export class FactorExposure {
       this.renderRadar(res.data)
       this.renderTable(res.data)
     } catch {
-      this.showNoData()
+      if (requestId === this.requestId) this.showNoData()
       return
     }
-    this.loadHistory(fundCode)
+    void this.loadHistory(fundCode, requestId)
   }
 
   private renderSummary(data: FactorExposureData): void {
@@ -136,11 +142,12 @@ export class FactorExposure {
       data.n_funds_in_category ? String(data.n_funds_in_category) : '—'
   }
 
-  private async loadHistory(fundCode: string): Promise<void> {
+  private async loadHistory(fundCode: string, requestId: number): Promise<void> {
     const block = this.el?.querySelector<HTMLElement>('.fx-history-block')
     if (!block) return
     try {
       const res = await fundQuantApi.getFactorHistory(fundCode, 12)
+      if (requestId !== this.requestId || !this.el) return
       if (!res.success || !res.data.points.length) {
         block.style.display = 'none'   // 拿不到真历史就整块隐藏，不画假柱
         return
@@ -148,7 +155,7 @@ export class FactorExposure {
       block.style.display = ''
       this.renderHistory(res.data)
     } catch {
-      block.style.display = 'none'
+      if (requestId === this.requestId) block.style.display = 'none'
     }
   }
 
@@ -244,11 +251,11 @@ export class FactorExposure {
     thead.innerHTML = `<tr>
       <th>因子</th><th class="num">强度</th><th class="num">权重</th>
       ${showPct ? '<th class="pct-col">同类百分位</th>' : ''}
+      <th scope="col">研究</th>
     </tr>`
 
-    const rows = Object.entries(data.factors)
-      .sort(([, a], [, b]) => b.weight - a.weight)
-      .map(([name, item]) => {
+    const entries = Object.entries(data.factors).sort(([, a], [, b]) => b.weight - a.weight)
+    const rows = entries.map(([name, item]) => {
         const dead = item.weight <= 0
         const cls = dead ? ' class="fx-dead"' : ''
         const pct = item.rank_pct
@@ -273,9 +280,20 @@ export class FactorExposure {
           <td class="num">${item.value.toFixed(2)}</td>
           <td class="num">${(item.weight * 100).toFixed(1)}%</td>
           ${pctCell}
+          <td></td>
         </tr>`
       })
     tbody.innerHTML = rows.join('')
+    tbody.querySelectorAll('tr').forEach((row, index) => {
+      const [name] = entries[index]
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'btn btn-sm btn-outline'
+      button.textContent = '研究'
+      button.setAttribute('aria-label', `研究${labelOf(name)}`)
+      button.addEventListener('click', () => this.openResearch(data.fund_code, name, labelOf(name)))
+      row.lastElementChild!.append(button)
+    })
   }
 
   /** 真实历史：后端按 as_of 逐月回溯，每点是那个时点算出来的因子值 */

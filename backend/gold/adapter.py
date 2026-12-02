@@ -185,15 +185,13 @@ class GoldDomainAdapter(DomainAdapter):
         from backend.gold.factors.risk import VolatilityRegimeFactor
         from backend.gold.factors.fundamental import InventoryChangeFactor
 
-        FactorRegistry.register_factors([
-            (RollYieldFactor, RollYieldFactor.meta),
-            (BasisFactor, BasisFactor.meta),
-            (MomentumMultiFactor, MomentumMultiFactor.meta),
-            (OpenInterestChangeFactor, OpenInterestChangeFactor.meta),
-            (COTSignalFactor, COTSignalFactor.meta),
-            (VolatilityRegimeFactor, VolatilityRegimeFactor.meta),
-            (InventoryChangeFactor, InventoryChangeFactor.meta),
-        ])
+        registered = {meta.name for meta in FactorRegistry.list(domain="gold")}
+        for factor in (
+            RollYieldFactor, BasisFactor, MomentumMultiFactor, OpenInterestChangeFactor,
+            COTSignalFactor, VolatilityRegimeFactor, InventoryChangeFactor,
+        ):
+            if factor.meta.name not in registered:
+                FactorRegistry.register(factor, factor.meta)
 
 
 _WRAPPER_CACHE: dict[str, type] = {}
