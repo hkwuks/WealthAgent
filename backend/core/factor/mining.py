@@ -66,7 +66,7 @@ class CombinatorialSearch:
     def _build_combo_factor(self, fa: type[Factor], fb: type[Factor],
                             op: str) -> type[Factor]:
         name = f"{fa.meta.name}_{op}_{fb.meta.name}"
-        meta = FactorMeta(
+        metadata = FactorMeta(
             name=name,
             display_name=f"{fa.meta.display_name} {op} {fb.meta.display_name}",
             category="combo",
@@ -76,7 +76,7 @@ class CombinatorialSearch:
         )
 
         class ComboFactor(Factor):
-            meta = meta
+            meta = metadata
 
             def compute(self, symbols, as_of, lookback, data):
                 fa_val = fa().compute(symbols, as_of, lookback, data)
@@ -164,12 +164,12 @@ class FormulaSearch:
 
     def _crossover(self, f1: type[Factor], f2: type[Factor]) -> type[Factor]:
         name = f"gp_{f1.meta.name}_{f2.meta.name}_{self._rng.randint(1000)}"
-        meta = FactorMeta(
+        metadata = FactorMeta(
             name=name, display_name=name, category="gp",
             domain=f1.meta.domain, description="GP 生成", direction=1,
         )
         class GpFactor(Factor):
-            meta = meta
+            meta = metadata
             def compute(self, symbols, as_of, lookback, data):
                 v1 = f1().compute(symbols, as_of, lookback, data)
                 v2 = f2().compute(symbols, as_of, lookback, data)
@@ -179,12 +179,12 @@ class FormulaSearch:
 
     def _mutate(self, f: type[Factor]) -> type[Factor]:
         name = f"gp_mut_{f.meta.name}_{self._rng.randint(1000)}"
-        meta = FactorMeta(
+        metadata = FactorMeta(
             name=name, display_name=name, category="gp_mut",
             domain=f.meta.domain, description="GP 变异", direction=1,
         )
         class MutFactor(Factor):
-            meta = meta
+            meta = metadata
             def compute(self, symbols, as_of, lookback, data):
                 raw = f().compute(symbols, as_of, lookback, data)
                 return {s: -v for s, v in raw.items()}

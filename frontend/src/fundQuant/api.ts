@@ -371,7 +371,8 @@ export const fundQuantApi = {
   }) => post<{ success: boolean; data: any }>('/backtest/walk-forward', req),
 
   // — 因子研究 —
-  getFactorList: () => get<{ success: boolean; data: FactorMeta[] }>('/factor/list'),
+  getFactorList: (domain = 'fund') =>
+    get<{ success: boolean; data: FactorMeta[] }>(`/factor/list?domain=${encodeURIComponent(domain)}`),
   evaluateFactor: (req: FactorEvaluateRequest) =>
     post<{ success: boolean; data: FactorEvaluationReport }>('/factor/evaluate', req),
 

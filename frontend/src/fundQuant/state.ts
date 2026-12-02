@@ -66,7 +66,6 @@ export interface LoadingState {
 
 export interface ResearchState {
   visible: boolean
-  activeTab: 'exposure' | 'evaluation'
   fundCode: string | null
   signal?: SignalSummary | null
 }
@@ -186,7 +185,7 @@ export const state = new EventEmitter({
   layout: DEFAULT_LAYOUT,
   settings: {},
   loading: { isRefreshing: false, lastRefreshTime: null, errors: {} },
-  researchPanel: { visible: false, activeTab: 'exposure', fundCode: null, signal: null },
+  researchPanel: { visible: false, fundCode: null, signal: null },
   customParams: {},
   blViews: loadBlViews(),
   configCapital: loadConfigCapital(),

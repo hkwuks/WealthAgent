@@ -4,9 +4,10 @@ import { fundManagerUI } from './fundManagerUI'
 import { marketDataUI } from './marketDataUI'
 import { goldTradingUI } from './goldTradingUI'
 import { FundQuantUI } from './fundQuantUI'
-import { QuantEngineUI } from './quantEngineUI'
+import { QuantResearchUI } from './quantResearch'
 
 let fundQuantUI: FundQuantUI | undefined
+let quantResearch: QuantResearchUI | undefined
 
 toast.init();
 
@@ -77,7 +78,7 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
       </button>
       <button class="tab-button" data-tab="quant-engine" role="tab" aria-selected="false">
         <span class="tab-button-icon">🧠</span>
-        量化引擎
+        量化研究
       </button>
     </nav>
 
@@ -116,22 +117,26 @@ async function initApp() {
   const goldTradingContainer = document.querySelector<HTMLDivElement>('#gold-trading-container')!
   goldTradingUI.init(goldTradingContainer)
 
+  const researchContainer = document.querySelector<HTMLDivElement>('#quant-engine-container')!
+  const research = new QuantResearchUI(researchContainer)
+  quantResearch = research
+
   // 初始化基金量化界面
   const fundQuantContainer = document.querySelector<HTMLDivElement>('#fund-quant-container')!
   fundQuantUI = new FundQuantUI()
-  fundQuantUI.init(fundQuantContainer)
-
-  // 初始化量化引擎界面
-  const quantEngineContainer = document.querySelector<HTMLDivElement>('#quant-engine-container')!
-  const quantEngineUI = new QuantEngineUI()
-  quantEngineUI.init(quantEngineContainer)
+  fundQuantUI.init(fundQuantContainer, context => {
+    const tab = document.querySelector<HTMLButtonElement>('.tab-button[data-tab="quant-engine"]')!
+    tab.click()
+    research.open(context)
+    tab.focus()
+  })
 }
 
 initApp().catch(console.error)
 
 // 标签切换功能（含标签保持：刷新后记住上次打开的标签）
 function setupTabSwitching() {
-  const tabButtons = document.querySelectorAll<HTMLButtonElement>('.tab-button')
+  const tabButtons = document.querySelectorAll<HTMLButtonElement>('.tabs > .tab-button')
   const tabContents = document.querySelectorAll<HTMLDivElement>('.tab-content')
   const ACTIVE_TAB_KEY = 'active_tab'
 
@@ -143,6 +148,13 @@ function setupTabSwitching() {
   })
 
   function switchTab(tabId: string) {
+    const targetContent = document.getElementById(`${tabId}-container`)
+    if (!targetContent) return
+    const currentActiveTab = document.querySelector<HTMLButtonElement>('.tabs > .tab-button.active')
+    if (tabId !== 'fund-quant' && currentActiveTab?.dataset.tab === 'fund-quant') {
+      fundQuantUI?.onDeactivated()
+    }
+
     // 更新标签按钮状态
     tabButtons.forEach(btn => {
       btn.classList.remove('active')
@@ -155,20 +167,10 @@ function setupTabSwitching() {
     }
 
     // 更新标签内容状态
-    const targetContent = document.getElementById(`${tabId}-container`)
-    if (!targetContent) return
-
     tabContents.forEach(content => {
       content.classList.remove('active')
       content.style.display = 'none'
     })
-
-    // 切离时通知当前活跃 Tab 暂停
-    const currentActiveTab = document.querySelector<HTMLButtonElement>('.tab-button.active')
-    if (currentActiveTab) {
-      const prevTabId = currentActiveTab.dataset.tab
-      if (prevTabId === 'fund-quant') fundQuantUI?.onDeactivated?.()
-    }
 
     targetContent.classList.add('active')
     targetContent.style.display = 'block'
@@ -186,6 +188,10 @@ function setupTabSwitching() {
     // 通知基金量化Tab恢复刷新
     if (tabId === 'fund-quant') {
       fundQuantUI?.onActivated?.()
+    }
+
+    if (tabId === 'quant-engine') {
+      quantResearch?.onActivated()
     }
 
     // 添加动画效果

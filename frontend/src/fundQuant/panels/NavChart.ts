@@ -84,7 +84,7 @@ export class NavChart extends PanelBase {
       if (code) {
         const fundName = state.get('fundPool').find(f => f.fund_code === code)?.fund_name || ''
         state.set('researchPanel', {
-          visible: true, activeTab: 'exposure', fundCode: code,
+          visible: true, fundCode: code,
           signal: { direction: 'hold' as any, confidence: 0, strategy_name: '', timestamp: '', fund_code: code, fund_name: fundName } as any,
         })
       }

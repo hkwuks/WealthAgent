@@ -20,11 +20,14 @@ import { PaperTradePanel } from './panels/PaperTradePanel'
 import { StrategyBacktest } from './panels/StrategyBacktest'
 import { ResearchPanel } from './research-panel'
 import { fundManager } from '../fundManager'
+import type { ResearchContext } from '../quantResearch/context'
 
 export class FundQuantDashboard {
   private layout: LayoutManager | null = null
   private refreshTimer: ReturnType<typeof setInterval> | null = null
   private researchPanel: ResearchPanel | null = null
+
+  constructor(private readonly openResearch: (context: ResearchContext) => void) {}
 
   init(container: HTMLElement): void {
     const grid = document.createElement('div')
@@ -52,7 +55,7 @@ export class FundQuantDashboard {
     const researchContainer = document.createElement('div')
     researchContainer.className = 'fq-research-container'
     container.appendChild(researchContainer)
-    this.researchPanel = new ResearchPanel()
+    this.researchPanel = new ResearchPanel(this.openResearch)
     this.researchPanel.init(researchContainer)
 
     this.loadFundPool().then(() => {
@@ -71,6 +74,7 @@ export class FundQuantDashboard {
     this.startRefreshTimer()
     this.layout?.refreshAll()
     this.layout?.activateAll()
+    this.researchPanel?.onActivated()
   }
 
   /** 当 tab 切离基金量化时调用 */
