@@ -12,7 +12,7 @@ const PARAMS_KEY_PREFIX = 'fundQuant.strategyParams.'
 export class StrategyBacktest extends PanelBase {
   private running = false
 
-  constructor() {
+  constructor(private readonly openListedStrategies: () => void) {
     super({ id: 'strategy-backtest', title: '策略回测', defaultGridPos: { x: 0, y: 6, w: 3, h: 1 } })
   }
 
@@ -45,6 +45,7 @@ export class StrategyBacktest extends PanelBase {
           <button class="btn btn-sm btn-ghost sb-params-reset" hidden>重置</button>
           <button class="btn btn-sm btn-ghost sb-walk-forward" style="font-weight:600;">OOS验证</button>
           <button class="btn btn-sm btn-primary sb-run" style="font-weight:600;">▶ 回测</button>
+          <button type="button" class="btn btn-sm btn-outline sb-listed">场内组合回测</button>
         </div>
       </div>
       <div class="sb-params-body" hidden></div>
@@ -72,6 +73,7 @@ export class StrategyBacktest extends PanelBase {
     resetBtn?.addEventListener('click', () => void this.resetParams())
     walkForwardBtn?.addEventListener('click', () => void this.runWalkForward())
     runBtn?.addEventListener('click', () => this.run())
+    this.el?.querySelector('.sb-listed')?.addEventListener('click', this.openListedStrategies)
   }
 
   private async run(): Promise<void> {

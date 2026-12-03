@@ -16,7 +16,12 @@ type Report = {
   annual?: Array<{ year: number; sessions: number; results: Record<string, Result> }>
   coverage?: Record<string, { first: string; last: string; source: string; action_days: number }>
 }
-type Catalog = { strategies: Preset[]; methods: Method[]; reports: Choice[]; tracks: Track[] }
+type Catalog = {
+  strategies: Preset[]
+  methods: Method[]
+  reports: Array<Choice & { kind: Report['kind'] }>
+  tracks: Track[]
+}
 
 const cash = (value: number) => value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const percentage = (value: number) => `${(100 * value).toFixed(2)}%`
@@ -38,11 +43,11 @@ export class StrategyWorkbench {
   private readonly result: HTMLElement
   private readonly setup: HTMLElement
 
-  constructor(private readonly root: HTMLElement) {
+  constructor(private readonly root: HTMLElement, private readonly strategiesOnly = false) {
     root.innerHTML = `
       <div class="qr-card">
         <form class="qr-form qr-workbench-form">
-          <label>策略或研究<select name="choice" required></select></label>
+          <label>${strategiesOnly ? '场内组合策略' : '策略或研究'}<select name="choice" required></select></label>
           <label data-window>开始<input name="start" type="date" value="2021-01-04"></label>
           <label data-window>结束<input name="end" type="date" value="${new Date().toISOString().slice(0, 10)}"></label>
           <label data-window>名义本金（元）<input name="initial" type="number" min="1000" max="10000000" value="50000" required></label>
@@ -54,7 +59,7 @@ export class StrategyWorkbench {
           <label data-vol hidden>波动窗口（日）<input name="volatility_days" type="number" min="2" max="252"></label>
           <label data-vol hidden>目标年化波动（%）<input name="target_volatility" type="number" min="1" max="100" step=".1"></label>
           <label data-symbols hidden>证券（用逗号分隔）<input name="symbols" value="510300,510500,515450,512800,600036,600519"></label>
-          <button type="submit" class="btn btn-primary">运行研究</button>
+          <button type="submit" class="btn btn-primary">${strategiesOnly ? '运行回测' : '运行研究'}</button>
         </form>
         <p class="qr-description" data-setup></p>
         <div class="qr-workbench-row qr-form">
@@ -107,16 +112,21 @@ export class StrategyWorkbench {
       const old = this.select.value
       this.catalog = await request<Catalog>('/workbench')
       this.select.replaceChildren()
-      for (const [title, prefix, items] of [
-        ['引擎策略', 's', this.catalog.strategies], ['研究方法', 'm', this.catalog.methods],
-      ] as const) {
+      const groups = [
+        ['引擎策略', 's', this.catalog.strategies],
+        ['研究方法', 'm', this.strategiesOnly ? [] : this.catalog.methods],
+      ] as const
+      for (const [title, prefix, items] of groups) {
+        if (!items.length) continue
         const group = document.createElement('optgroup')
         group.label = title
         for (const item of items) group.append(new Option(item.label, `${prefix}:${item.id}`))
         this.select.append(group)
       }
       this.select.value = old || 's:dividend_low_vol'
-      this.options(this.reports, '选择历史报告', this.catalog.reports)
+      this.options(this.reports, '选择历史报告', this.catalog.reports.filter(
+        report => !this.strategiesOnly || report.kind === 'portfolio',
+      ))
       this.options(this.tracks, '选择纸面账户', this.catalog.tracks.map(item => ({
         id: item.id, label: this.catalog?.strategies.find(row => row.id === item.strategy)?.label ?? item.strategy,
       })))
