@@ -21,6 +21,7 @@ import { StrategyBacktest } from './panels/StrategyBacktest'
 import { ResearchPanel } from './research-panel'
 import { fundManager } from '../fundManager'
 import type { ResearchContext } from '../quantResearch/context'
+import { StrategyWorkbench } from '../quantResearch/workbench'
 
 export class FundQuantDashboard {
   private layout: LayoutManager | null = null
@@ -36,6 +37,23 @@ export class FundQuantDashboard {
     container.appendChild(grid)
     this.layout = new LayoutManager(grid)
 
+    const listed = document.createElement('dialog')
+    listed.className = 'qr-listed-dialog'
+    listed.setAttribute('aria-label', '场内组合策略')
+    listed.innerHTML = `
+      <form method="dialog" class="qr-listed-header">
+        <h2>场内组合策略</h2>
+        <button type="submit" class="btn btn-outline">关闭</button>
+      </form>
+      <div data-listed-workbench></div>`
+    container.appendChild(listed)
+    let workbench: StrategyWorkbench | undefined
+    const openListedStrategies = () => {
+      if (!listed.open) listed.showModal()
+      workbench ??= new StrategyWorkbench(listed.querySelector('[data-listed-workbench]')!, true)
+      void workbench.load()
+    }
+
     // 注册面板
     this.layout.register(new KPIBar())
     this.layout.register(new NavChart())
@@ -46,10 +64,10 @@ export class FundQuantDashboard {
     this.layout.register(new MonthlyReturns())
     this.layout.register(new Attribution())
     this.layout.register(new DetailPanel())
-    this.layout.register(new PaperTradePanel())
+    this.layout.register(new PaperTradePanel(openListedStrategies))
     this.layout.register(new StrategyConfig())
     this.layout.register(new StrategyDetail())
-    this.layout.register(new StrategyBacktest())
+    this.layout.register(new StrategyBacktest(openListedStrategies))
 
     // L3 研究区容器（在 grid 下方）
     const researchContainer = document.createElement('div')

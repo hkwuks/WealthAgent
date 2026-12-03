@@ -29,3 +29,7 @@
 .qr-workbench-table table { width: 100%; border-collapse: collapse; margin-block: 6px 12px; }
 .qr-workbench-table :is(th, td) { padding: 6px 8px; text-align: left; border-bottom: 1px solid var(--border-color); white-space: nowrap; }
 .qr-report-data { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 480px; overflow: auto; }
+.qr-listed-dialog { width: min(960px, calc(100% - 24px)); max-height: calc(100% - 24px); margin: auto; padding: 12px; border: 1px solid var(--border-color); border-radius: var(--radius); background: var(--bg-primary); color: var(--text-primary); }
+.qr-listed-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.qr-listed-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+.qr-listed-header h2 { font-size: 18px; }
