@@ -13,7 +13,7 @@ from backend.core.factor.expression import ExpressionFactor
 from backend.core.factor.exceptions import FactorNotFound
 from backend.core.factor.registry import FactorRegistry
 from . import load_all
-from .research_data import DEFAULT_SYMBOLS, validate_symbols
+from .research_data import DEFAULT_SYMBOLS, asset_type, validate_symbols
 from ..backtest.factor_execution import metrics, new_account, step
 
 
@@ -42,6 +42,17 @@ def settings(raw):
         result[key] = text
     if result["start"] and result["end"] and result["start"] >= result["end"]:
         raise ValueError("开始日期必须早于结束日期")
+    validation = raw.get("validation", False)
+    if type(validation) is not bool:
+        raise ValueError("年度验证选项必须为布尔值")
+    if validation:
+        benchmark = raw.get("benchmark_symbol", "510300")
+        try:
+            if not isinstance(benchmark, str) or asset_type(benchmark) != "etf":
+                raise ValueError
+        except ValueError:
+            raise ValueError("买入持有基准必须是有效的场内 ETF 代码") from None
+        result.update(validation=True, benchmark_symbol=benchmark)
     return result
 
 
@@ -114,10 +125,17 @@ class PreparedFactor:
 def windows(market, config):
     calendar = market.calendar
     end = pd.Timestamp(config["end"]) if config["end"] else calendar[-1]
-    start = pd.Timestamp(config["start"]) if config["start"] else end - pd.DateOffset(years=3)
+    default_years = 5 if config.get("validation") else 3
+    start = pd.Timestamp(config["start"]) if config["start"] else end - pd.DateOffset(years=default_years)
     days = [day for day in calendar if start <= day <= end]
     gap = config["horizon"] + 1
     cutoff = int(len(days) * .7)
+    if config.get("validation"):
+        midpoint = len(days) // 2
+        minimum = max(60, gap + 3)
+        year_boundaries = [i for i in range(minimum + gap, len(days) - minimum + 1)
+                           if days[i - 1].year != days[i].year]
+        cutoff = min(year_boundaries, key=lambda i: (abs(i - midpoint), i), default=midpoint)
     early, late = days[:max(0, cutoff - gap)], days[cutoff:]
     if min(len(early), len(late)) < gap + 3:
         raise ValueError(f"有效研究期只有 {len(days)} 个交易日，无法分出训练和留出区间")
@@ -137,7 +155,7 @@ def block_pvalue(values):
     return float((1 + np.sum(np.abs(null_means) >= abs(average))) / 400)
 
 
-def run_window(market, config, days, prepared=None):
+def run_window(market, config, days, prepared=None, *, buy_hold_symbol=None):
     account = new_account(config["initial"])
     horizon = config["horizon"]
     equal = {s: 1 / len(market.symbols) for s in market.symbols}
@@ -145,7 +163,10 @@ def run_window(market, config, days, prepared=None):
     ic, event_spreads, event_returns, controls = [], [], [], []
     for i, day in enumerate(days):
         weights = None
-        if i % horizon == 0 and i + horizon + 1 < len(days):
+        if buy_hold_symbol is not None:
+            if i == 0:
+                weights = {buy_hold_symbol: 1.0}
+        elif i % horizon == 0 and i + horizon + 1 < len(days):
             if prepared is None:
                 weights = equal
             else:

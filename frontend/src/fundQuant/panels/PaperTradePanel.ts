@@ -7,7 +7,7 @@ export class PaperTradePanel extends PanelBase {
   private activeId: string | null = null
   private miniChart: echarts.ECharts | null = null
 
-  constructor() {
+  constructor(private readonly openListedStrategies: () => void) {
     super({ id: 'paper-trade', title: '模拟交易', defaultGridPos: { x: 0, y: 6, w: 3, h: 1 } })
   }
 
@@ -20,6 +20,7 @@ export class PaperTradePanel extends PanelBase {
       <div class="panel-header">
         <h3>模拟交易</h3>
         <div class="panel-toolbar">
+          <button type="button" class="btn btn-sm btn-outline pt-listed">场内纸面账户</button>
           <button class="btn btn-sm btn-outline pt-refresh" title="刷新列表">🔄</button>
         </div>
       </div>
@@ -56,6 +57,7 @@ export class PaperTradePanel extends PanelBase {
 
     this.el?.querySelector('.pt-start-btn')?.addEventListener('click', () => this.startSession())
     this.el?.querySelector('.pt-refresh')?.addEventListener('click', () => this.refreshList())
+    this.el?.querySelector('.pt-listed')?.addEventListener('click', this.openListedStrategies)
 
     this.refreshList()
   }

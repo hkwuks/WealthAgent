@@ -32,7 +32,7 @@ from backend.gold.ml.rl import RLTrainer, GoldTradingEnv
 _rl_trainer: RLTrainer | None = None
 
 # AuroraCore 新引擎
-from core import (
+from backend.core import (
     BacktestEngine, BacktestConfig, BacktestReport, EventBus, Bar,
     RiskPipeline,
 )
@@ -220,7 +220,7 @@ async def run_backtest(req: BacktestRequest):
         def _wf_engine_factory(bar_slice):
             return _create_engine(req.strategy_name, bar_slice, req.capital, req.params)
 
-        from core.validation import WalkForwardValidator
+        from backend.core.validation import WalkForwardValidator
         validator = WalkForwardValidator(
             train_window=max(60, n_bars // 3), test_window=max(10, n_bars // 10),
             purge_days=1, embargo_days=5,
@@ -491,7 +491,7 @@ async def walk_forward_backtest(
     def _wf_engine_factory(bar_slice):
         return _create_engine(strategy_name, bar_slice, capital)
 
-    from core.validation import WalkForwardValidator
+    from backend.core.validation import WalkForwardValidator
     validator = WalkForwardValidator(
         train_window=train_window, test_window=test_window,
         embargo_days=embargo_days,
@@ -521,7 +521,7 @@ async def cpcv_backtest(
     def _cpcv_engine_factory(bar_slice):
         return _create_engine(strategy_name, bar_slice, capital)
 
-    from core.validation import CPCVValidator
+    from backend.core.validation import CPCVValidator
     validator = CPCVValidator(n_splits=n_splits, test_size=test_size)
     result = await asyncio.to_thread(
         validator.run, core_bars, _cpcv_engine_factory, warmup_bars,

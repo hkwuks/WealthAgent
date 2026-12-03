@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Optional
 from datetime import datetime
 
-from core import (
+from backend.core import (
     DomainAdapter, ExecutionEngine, CostModel,
     RiskCheck, Strategy, StrategyRegistry,
     FuturesExecutionEngine, PercentageSlippage,
@@ -155,7 +155,7 @@ class GoldDomainAdapter(DomainAdapter):
             GoldConsecutiveLossCheck, GoldVarCheck,
             AtrVolatilityCheck, GoldPositionLimitCheck,
         )
-        from core.risk import SignalFrequencyCheck
+        from backend.core.risk import SignalFrequencyCheck
         return [
             GoldDrawdownCheck(drawdown_limit=0.25),
             GoldDailyLossCheck(max_loss_pct=0.03),
@@ -382,7 +382,7 @@ def demo():
                  direction=Direction.LONG, price=600, volume=2)
     executor.submit(sig)
 
-    from core import Bar
+    from backend.core import Bar
     from datetime import datetime
     bar = Bar(symbol="AU0", exchange="SHFE", timeframe="1d",
               datetime=datetime(2026, 7, 17), open=600, high=605,

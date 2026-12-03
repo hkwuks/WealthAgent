@@ -2,12 +2,19 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .data import Bar, FundNavPoint
     from .event import EventBus
     from .signal import Signal, Fill
+
+
+@dataclass(frozen=True)
+class TargetWeights:
+    weights: dict[str, float]
+    preserve: tuple[str, ...] = ()
 
 
 class StrategyContext:
@@ -71,6 +78,10 @@ class Strategy(ABC):
     def on_fill(self, signal_id: str, fill: Fill) -> None:
         """成交回调 — 默认空操作"""
         pass
+
+    def on_session(self, session: Any) -> TargetWeights | dict[str, float] | None:
+        """Return weights based on data through the current close, if rebalancing."""
+        raise NotImplementedError
 
 
 class StrategyRegistry:

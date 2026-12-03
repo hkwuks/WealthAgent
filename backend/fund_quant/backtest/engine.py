@@ -918,7 +918,7 @@ def _build_portfolio_snapshot(positions, cash, total) -> "Portfolio":
 def _signal_to_core(sig) -> Any:
     """将 FundSignal 转换为 core.Signal (风控管线需要 core 类型)"""
     try:
-        from core import Signal, Direction as CoreDir
+        from backend.core import Signal, Direction as CoreDir
         dir_map = {
             "buy": CoreDir.LONG,
             "sell": CoreDir.CLOSE_LONG,
@@ -950,7 +950,7 @@ class _RiskContext:
 
 _REJECT_LEVEL = None
 try:
-    from core import RiskLevel
+    from backend.core import RiskLevel
     _REJECT_LEVEL = RiskLevel.REJECT
 except ImportError:
     pass

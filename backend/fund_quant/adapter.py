@@ -6,7 +6,7 @@ from typing import Optional
 
 import numpy as np
 
-from core import (
+from backend.core import (
     DomainAdapter, ExecutionEngine, CostModel,
     RiskCheck, Strategy, StrategyRegistry,
     T1ExecutionEngine, NoSlippage,
@@ -2055,7 +2055,7 @@ class FundCostModelAdapter(CostModel):
 
 def demo():
     """基金领域适配自检"""
-    from core import BacktestEngine, BacktestConfig
+    from backend.core import BacktestEngine, BacktestConfig
 
     adapter = FundDomainAdapter()
     assert adapter.name == "fund"
