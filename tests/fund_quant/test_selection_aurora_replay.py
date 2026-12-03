@@ -9,8 +9,8 @@ sys.path.insert(0, "backend")
 
 import pytest
 
-from core import BacktestEngine, BacktestConfig, FundNavPoint, T1ExecutionEngine
-from core.strategy import StrategyRegistry
+from backend.core import BacktestEngine, BacktestConfig, FundNavPoint, T1ExecutionEngine
+from backend.core.strategy import StrategyRegistry
 
 import backend.fund_quant.adapter as _adapter  # noqa: F401 注册适配器
 from backend.api.fund_quant import _fund_risk_pipeline

@@ -93,7 +93,7 @@ logger.info("FundQuant 数据库已初始化")
 @router.get("/strategy/list")
 async def list_strategies():
     """列出可用策略（AuroraCore 统一注册表）"""
-    from core.strategy import StrategyRegistry
+    from backend.core.strategy import StrategyRegistry
     import backend.fund_quant.adapter as _adapter  # noqa: F401 — 触发注册
     strategies = []
     for name, cls in StrategyRegistry.list_all().items():
@@ -111,7 +111,7 @@ async def list_strategies():
 @router.get("/strategy/params/{name}")
 async def get_strategy_params(name: str):
     """获取 AuroraCore 注册策略的参数（legacy selection 名称经别名映射）。"""
-    from core.strategy import StrategyRegistry
+    from backend.core.strategy import StrategyRegistry
     import backend.fund_quant.adapter as _adapter  # noqa: F401
     aurora_aliases = {
         "multi_factor": "multi_factor_aurora",
@@ -202,7 +202,7 @@ async def evaluate_factor(req: FactorEvaluateRequest):
 async def selection_screen(req: SelectionRequest):
     """基金筛选"""
     # 策略选择
-    from core.strategy import StrategyRegistry
+    from backend.core.strategy import StrategyRegistry
     import backend.fund_quant.adapter as _adapter  # noqa: F401
 
     if req.strategy in {"multi_factor", "multi_factor_aurora"}:
@@ -293,7 +293,7 @@ async def selection_screen(req: SelectionRequest):
 @router.post("/selection/score")
 async def selection_score(req: SelectionRequest):
     """基金评分"""
-    from core.strategy import StrategyRegistry
+    from backend.core.strategy import StrategyRegistry
     import backend.fund_quant.adapter as _adapter  # noqa: F401
 
     strategy_name = "index_selection_aurora" if TYPE_COMPAT.get(req.fund_type, req.fund_type) == "index" else "multi_factor_aurora"
@@ -413,7 +413,7 @@ def _all_weather_current_signal(fund_codes: list[str], params: dict, capital: fl
                 "top_holdings": [], "buy_amounts": {}}
     try:
         import backend.fund_quant.adapter as _adapter  # noqa: F401
-        from core.strategy import StrategyRegistry
+        from backend.core.strategy import StrategyRegistry
         cls = StrategyRegistry.get("all_weather_aurora")
         strategy = cls()
         strategy.params.update(params)
@@ -454,7 +454,7 @@ def _allocation_current_signal_aurora(strategy_name: str, fund_codes: list[str],
                 "top_holdings": [], "buy_amounts": {}}
     try:
         import backend.fund_quant.adapter as _adapter  # noqa: F401 — 触发注册
-        from core.strategy import StrategyRegistry
+        from backend.core.strategy import StrategyRegistry
         cls = StrategyRegistry.get(strategy_name)
         strategy = cls()
         strategy.params.update(params)
@@ -662,7 +662,7 @@ def _aurora_from_nav(strategy_name: str, nav_series: dict[str, list[float]], val
     """基于已取回的 nav_series 计算权重，无额外 DB"""
     try:
         import backend.fund_quant.adapter as _adapter  # noqa: F401
-        from core.strategy import StrategyRegistry
+        from backend.core.strategy import StrategyRegistry
         cls = StrategyRegistry.get(strategy_name)
         strategy = cls()
         strategy.params.update(params)
@@ -759,7 +759,7 @@ def _fund_risk_pipeline(strategy_name: str = ""):
     （其目标仓位由 Top-N 等权决定，见 _AuroraSelectionAdapter._max_position_pct），
     不再附加单基金/集中度/现金层级检查。
     """
-    from core import (
+    from backend.core import (
         RiskPipeline, MaxDrawdownCheck, DailyLossCheck,
         ConsecutiveLossCheck, SignalFrequencyCheck,
     )
@@ -785,8 +785,8 @@ def _run_aurora_metrics(strategy_name: str, fund_codes: list[str],
                         initial_capital: float, params: dict) -> dict:
     """轻量级 aurora 回测 — 只返回指标字典，不保存结果（供 param-scan 使用）"""
     from datetime import date
-    from core import BacktestEngine, BacktestConfig, T1ExecutionEngine, FundNavPoint
-    from core.strategy import StrategyRegistry
+    from backend.core import BacktestEngine, BacktestConfig, T1ExecutionEngine, FundNavPoint
+    from backend.core.strategy import StrategyRegistry
 
     nav_dict = {}
     for code in fund_codes:
@@ -890,8 +890,8 @@ def _equal_weight_benchmark_return(fund_codes: list[str], start_date: str, end_d
 def _run_backtest_sync(config_dict: dict) -> str:
     """同步回测任务 — 使用 AuroraCore 统一引擎（BacktestEngine）"""
     from datetime import date, timedelta
-    from core import BacktestEngine, BacktestConfig, T1ExecutionEngine, FundNavPoint
-    from core.strategy import StrategyRegistry
+    from backend.core import BacktestEngine, BacktestConfig, T1ExecutionEngine, FundNavPoint
+    from backend.core.strategy import StrategyRegistry
 
     backtest_id = config_dict.get("backtest_id", f"bt_{uuid.uuid4().hex[:12]}")
 
@@ -1944,7 +1944,7 @@ class ParamScanRequest(BaseModel):
 @router.post("/backtest/param-scan")
 async def backtest_param_scan(req: ParamScanRequest):
     """参数敏感性扫描 — 单参数/网格搜索/随机搜索（AuroraCore 统一引擎）"""
-    from core.strategy import StrategyRegistry
+    from backend.core.strategy import StrategyRegistry
     import backend.fund_quant.adapter as _adapter  # noqa: F401
 
     try:
@@ -2070,9 +2070,9 @@ async def run_aurora_backtest(req: VectorizedBacktestRequest):
             "message": "持仓基金不符合当前策略，请调整持仓或更换策略",
             "issues": issues,
         })
-    from core import BacktestEngine, BacktestConfig, BacktestReport
-    from core import T1ExecutionEngine, FundNavPoint, Direction
-    from core.strategy import StrategyRegistry
+    from backend.core import BacktestEngine, BacktestConfig, BacktestReport
+    from backend.core import T1ExecutionEngine, FundNavPoint, Direction
+    from backend.core.strategy import StrategyRegistry
     from ..fund_quant.adapter import FundCostModelAdapter
     import numpy as np
 

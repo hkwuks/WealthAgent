@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional, Dict, List
 
-from core import T1ExecutionEngine, Position, Direction
+from backend.core import T1ExecutionEngine, Position, Direction
 
 
 class PortfolioTracker:

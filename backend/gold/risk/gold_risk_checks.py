@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Optional
 
-from core import RiskCheck, RiskContext, RiskVerdict, RiskLevel, Signal
+from backend.core import RiskCheck, RiskContext, RiskVerdict, RiskLevel, Signal
 
 try:
     from backend.gold.data.storage import GoldDataStore

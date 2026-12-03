@@ -489,7 +489,7 @@ def demo():
     print(f"[validation] ✅ 参数优化: {len(opt_report.trials)} trials, best={opt_report.best_params}")
 
     # ── CPCV.run 端到端自检 ──
-    from core import BacktestEngine, BacktestConfig, EventBus, Bar, Strategy, StrategyRegistry, Signal, Direction, SimExecutionEngine
+    from backend.core import BacktestEngine, BacktestConfig, EventBus, Bar, Strategy, StrategyRegistry, Signal, Direction, SimExecutionEngine
     from datetime import datetime, timedelta
     start = datetime(2026, 1, 1)
     bars = [Bar(symbol="TEST", exchange="DEMO", timeframe="1d",
