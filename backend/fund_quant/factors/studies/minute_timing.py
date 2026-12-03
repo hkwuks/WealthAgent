@@ -1,19 +1,15 @@
 """Dated intraday stock signals, T+1 execution and matched peer controls."""
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict, deque
 from decimal import Decimal as D
-import json
-from pathlib import Path
 from statistics import median
 
 import numpy as np
 
 from backend.fund_quant.backtest.factor_execution import order_fee
-from event_study.ashare_event_grid import bootstrap, describe
-from event_study.ashare_peer_factors import load_market
-from event_study.market_timing import CAPITAL, COST, DOUBLE, fill_for, money
+from .ashare_event_grid import bootstrap, describe
+from .market_timing import CAPITAL, COST, DOUBLE, fill_for, money
 
 
 WINDOWS = {
@@ -216,14 +212,3 @@ def analyse(rows, market):
                               and all(output[y][key]["base"]["difference"] > 0 for y in ("2024","2025")))
     return {"periods":output,"paths":{y:dict(Counter(r["path"] for r in rows if r["day"].startswith(y)))
                                       for y in sorted({r["day"][:4] for r in rows})}}
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("panel",type=Path)
-    parser.add_argument("features",type=Path)
-    parser.add_argument("--output",type=Path,required=True)
-    args = parser.parse_args()
-    market,_,_ = load_market(args.panel)
-    rows=json.loads(args.features.read_text(encoding="utf-8"))
-    args.output.write_text(json.dumps(analyse(rows,market),allow_nan=False,indent=2),encoding="utf-8")

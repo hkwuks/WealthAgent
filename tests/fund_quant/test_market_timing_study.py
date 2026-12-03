@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-from event_study.market_timing import FRICTIONLESS, load_asset, replay as replay_etf
-from event_study.minute_timing import limit_path, replay as replay_stock
+from backend.fund_quant.factors.studies.market_timing import FRICTIONLESS, load_asset, replay as replay_etf
+from backend.fund_quant.factors.studies.minute_timing import limit_path, replay as replay_stock
 
 
 def test_reseal_needs_ordered_minutes_and_recorded_trades():

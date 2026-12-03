@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from event_study import free_cashflow_expanded as study
+from backend.fund_quant.factors.studies import free_cashflow_expanded as study
 
 
 def test_listed_cash_dividend_stays_in_market_account_and_indices_are_separate(monkeypatch):

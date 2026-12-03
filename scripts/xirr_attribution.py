@@ -1,17 +1,10 @@
-"""基于真实交易记录做 MWR / TWR 归因。
+"""使用本地交易流水与调用者提供的期末估值计算 XIRR。
 
-MWR（资金加权）= XIRR，反映你的钱真实的年化回报
-TWR（时间加权）= 剔除申购节奏后的组合表现
-两者之差 = 择时/资金进出时点的价值
-
-关键处理：
-  1. 转托管出（2026-08-26）不是卖出，是转到券商账户，不能算收益
-  2. 机构分红是收益的一部分，不是新增本金
-  3. 赎回要按当日净值折算，而不是按确认金额当现金流（确认金额就是现金流）
-
-输出: reports/xirr_report.json + 控制台
+示例：python scripts/xirr_attribution.py data/transactions.json --as-of YYYY-MM-DD --ending-value VALUE
 """
+import argparse
 import json
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +12,6 @@ import pandas as pd
 
 PROJECT = Path(__file__).resolve().parent.parent
 NAV_DIR = PROJECT / "data" / "my_portfolio_nav"
-SNAPSHOT = "2026-10-09"
 
 
 def load_nav(code: str) -> pd.Series | None:
@@ -67,21 +59,10 @@ def xirr(flows: list[tuple[pd.Timestamp, float]]) -> float:
     return (lo + hi) / 2
 
 
-def main():
-    tx = pd.DataFrame(json.loads(
-        (PROJECT / "data" / "transactions.json").read_text(encoding="utf-8")))
+def main(transactions: Path, snap: pd.Timestamp, ending_value: float):
+    tx = pd.DataFrame(json.loads(transactions.read_text(encoding="utf-8")))
     tx["date"] = pd.to_datetime(tx["date"])
-    snap = pd.Timestamp(SNAPSHOT)
-
-    # ── 组合层 MWR（支付宝口径）──────────────────────────────────────
-    # 该 PDF 只含支付宝账户。现金流方向（投资者视角）：
-    #   买入       -> 现金流出，负
-    #   卖出       -> 现金流入，正
-    #   转托管出   -> 资金离开支付宝，正（不是亏损，但确实从本账户流出）
-    #   机构分红   -> confirm_shares 全为 0，是现金分红，正
-    #   期末市值   -> 正，但只能用支付宝口径 59,497.01，不能用全账户 69,198.22
-    SNAP_VALUE = 59497.01          # 支付宝账户快照市值
-    DYNAMIC = True                 # 分红按现金流处理
+    tx = tx.loc[tx["date"] <= snap]
 
     rows_by_year: dict[int, list] = {}
     for _, r in tx.iterrows():
@@ -94,11 +75,12 @@ def main():
             rows_by_year.setdefault(r["date"].year, []).append((r["date"], amt, r["type"]))
 
     flows = [(d, a) for v in rows_by_year.values() for d, a, _ in v]
-    flows.append((snap, SNAP_VALUE))
-
+    total_in = -sum(amount for _, amount in flows if amount < 0)
+    if not total_in:
+        raise ValueError("截止日内没有可核算的买入记录")
+    total_out = sum(amount for _, amount in flows if amount > 0)
+    flows.append((snap, ending_value))
     rate = xirr(flows)
-    total_in = -sum(a for _, a in flows if a < 0)
-    total_out = sum(a for d, a in flows if a > 0 and d < snap)
     days = (snap - min(d for d, _ in flows)).days
 
     print("=" * 76)
@@ -106,15 +88,15 @@ def main():
     print("=" * 76)
     print(f"买入现金流合计       {total_in:>12,.2f}")
     print(f"卖出+转出+分红合计   {total_out:>12,.2f}")
-    print(f"期末市值(2026-10-09) {SNAP_VALUE:>12,.2f}")
+    print(f"期末市值({snap.date()}) {ending_value:>12,.2f}")
     print(f"投资跨度             {days:>12} 天 ({days/365.25:.2f} 年)")
     print(f"\n>>> 资金加权年化 MWR = {rate*100:+.2f}%")
 
-    simple = (SNAP_VALUE + total_out - total_in) / total_in
+    simple = (ending_value + total_out - total_in) / total_in
     print(f"\n简单累计收益率（不考虑时间）= {simple*100:+.2f}%")
-    print(f"  校验：期末 + 收回 - 投入 = {SNAP_VALUE + total_out - total_in:+,.2f} 元")
-    print(f"  净投入 {total_in - total_out:,.2f} -> 市值 {SNAP_VALUE:,.2f}，"
-          f"浮盈 {SNAP_VALUE - total_in + total_out:+,.2f} 元")
+    print(f"  校验：期末 + 收回 - 投入 = {ending_value + total_out - total_in:+,.2f} 元")
+    print(f"  净投入 {total_in - total_out:,.2f} -> 市值 {ending_value:,.2f}，"
+          f"浮盈 {ending_value - total_in + total_out:+,.2f} 元")
 
     # ── 逐基金 MWR ──────────────────────────────────────────────────
     print("\n" + "=" * 76)
@@ -168,13 +150,21 @@ def main():
         print(f"正收益基金 {(df['xirr']>0).sum()} 只 / {len(df)} 只")
 
     out = PROJECT / "reports" / "xirr_report.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({
         "mwr": rate, "simple": simple,
         "total_in": total_in, "total_out": total_out,
-        "final_value": final_value, "days": days, "per_fund": per,
+        "final_value": ending_value, "days": days, "per_fund": per,
     }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     print(f"\n-> {out}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("transactions", type=Path, help="本地交易流水 JSON")
+    parser.add_argument("--as-of", type=date.fromisoformat, required=True, help="估值日期 YYYY-MM-DD")
+    parser.add_argument("--ending-value", type=float, required=True, help="期末市值")
+    args = parser.parse_args()
+    if not np.isfinite(args.ending_value) or args.ending_value < 0:
+        parser.error("--ending-value 必须是非负有限数值")
+    main(args.transactions, pd.Timestamp(args.as_of), args.ending_value)

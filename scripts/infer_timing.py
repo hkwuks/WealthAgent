@@ -1,18 +1,7 @@
-"""买入价位的可辨识统计（不猜测具体日期）。
-
-失败记录（保留，避免重犯）：
-  1. 按"净值等于隐含成本价"找买入日期 → 无效。1600~4300 个价格点里找
-     一个匹配值，残差必然接近 0，自由度太多，不构成证据。
-  2. 按等额定投调和平均反推起点 → 同样不够约束：任何起点都能凑出接近的值。
-  3. 未锚定快照日 → 会用 2026-11 的净值去解释 2026-10-09 的持仓，产生
-     "买入日期晚于快照日"的荒谬结果。
-
-可辨识的量只有一个：
-  隐含平均成本价 P = NAV(快照日) × 成本 / 市值
-  P 在该基金净值历史中的分位数 → "你买在了这只基金自己价格曲线的什么位置"
-这是唯一不依赖交易日期、也不受自由度污染的指标。
-"""
+"""按给定快照日期分析本地持仓成本在历史净值中的分位。"""
+import argparse
 import json
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -23,7 +12,6 @@ from eval_benchmarks import resolve_holdings
 PROJECT = Path(__file__).resolve().parent.parent
 NAV_DIR = PROJECT / "data" / "my_portfolio_nav"
 BENCH_DIR = PROJECT / "data" / "benchmark_nav"
-SNAPSHOT = pd.Timestamp("2026-10-09")
 
 
 def load(code: str) -> pd.Series | None:
@@ -50,13 +38,13 @@ def pct_rank(series: np.ndarray, value: float) -> float:
     return float((series <= value).mean())
 
 
-def main():
-    port = json.loads((PROJECT / "data" / "my_portfolio.json").read_text(encoding="utf-8"))
+def main(portfolio: Path, snapshot: pd.Timestamp):
+    port = json.loads(portfolio.read_text(encoding="utf-8"))
     idx = json.loads((NAV_DIR / "_index.json").read_text(encoding="utf-8"))
     code_map, missing, _ = resolve_holdings(port["holdings"], idx)
 
     print("=" * 104)
-    print(f"买入价位分位（快照日 {SNAPSHOT.date()}）")
+    print(f"买入价位分位（快照日 {snapshot.date()}）")
     print("=" * 104)
     print(f"{'基金':26} {'收益率':>7} {'隐含成本价':>9} {'快照日净值':>10} "
           f"{'全历史分位':>8} {'近2年分位':>8} {'权重':>6}  解读")
@@ -71,7 +59,7 @@ def main():
         if nav is None or len(nav) < 60:
             continue
         # 锚定快照日：只能用快照日之前的数据
-        hist = nav[nav.index <= SNAPSHOT]
+        hist = nav[nav.index <= snapshot]
         if len(hist) < 30:
             continue
         nav_snap = hist.iloc[-1]
@@ -83,7 +71,7 @@ def main():
         p = nav_snap * cost / value  # 隐含平均成本价
 
         full_rank = pct_rank(hist.values, p)
-        recent = hist[hist.index >= SNAPSHOT - pd.Timedelta(days=730)]
+        recent = hist[hist.index >= snapshot - pd.Timedelta(days=730)]
         near_rank = pct_rank(recent.values, p) if len(recent) > 20 else np.nan
 
         if full_rank >= 0.90:
@@ -133,9 +121,14 @@ def main():
           f"（负值 = 买得越高亏得越多，验证追高是否成立）")
 
     OUT = PROJECT / "reports" / "timing_inference.json"
+    OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     print(f"\n-> {OUT}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("portfolio", type=Path, help="本地持仓快照 JSON")
+    parser.add_argument("--as-of", type=date.fromisoformat, required=True, help="快照日期 YYYY-MM-DD")
+    args = parser.parse_args()
+    main(args.portfolio, pd.Timestamp(args.as_of))

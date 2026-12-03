@@ -73,12 +73,12 @@ class ResearchMethods:
         if key in ("share_classes", "active_funds"):
             data = self._funds(key, files[0], raw)
         elif key == "style_attribution":
-            from event_study.active_quant_attribution import run
+            from backend.fund_quant.factors.studies.active_quant_attribution import run
 
             data = dict(analysis="净值总回报回归", models=run(*(self._read(name) for name in files)))
         elif key == "disclosure":
-            from event_study.ashare_peer_factors import load_market
-            from event_study.earnings_event_study import analyse
+            from backend.fund_quant.factors.studies.ashare_peer_factors import load_market
+            from backend.fund_quant.factors.studies.earnings_event_study import analyse
 
             panel, _, coverage = load_market((self.directory / files[0]).parent)
             notices = [row for row in self._read(files[1]) if {"symbol", "date", "side", "period"} <= row.keys()]
@@ -88,7 +88,7 @@ class ResearchMethods:
             data = dict(analysis="事件窗口、行业配对与费后回放", samples=len(result["events"]),
                         coverage=coverage, **result)
         elif key == "premium":
-            from event_study.qdii_premium import analyse, dated_premium, from_csv, series
+            from backend.fund_quant.factors.studies.qdii_premium import analyse, dated_premium, from_csv, series
 
             folder = (self.directory / files[0]).parent
             trades = {row["date"]: {"close": Decimal(row["close"])} for row in from_csv(folder / "market.csv")}
@@ -102,15 +102,15 @@ class ResearchMethods:
                                                       for d in common) if common else None,
                         signals=[{**estimates[d], "extra_delay_premium": delay[d]["premium"]} for d in common])
         elif key == "qdii_switch":
-            from event_study.qdii_pair_switch import analyse
+            from backend.fund_quant.factors.studies.qdii_pair_switch import analyse
 
             data = dict(analysis="两只纳指 ETF 费后定投与换仓", result=analyse(
                 (self.directory / files[2]).parent, (self.directory / files[0]).parent))
         elif key == "cash_flow_styles":
             data = self._cash_flow(files[0], raw)
         elif key == "minutes":
-            from event_study.ashare_peer_factors import load_market
-            from event_study.minute_timing import analyse
+            from backend.fund_quant.factors.studies.ashare_peer_factors import load_market
+            from backend.fund_quant.factors.studies.minute_timing import analyse
 
             rows = self._read(files[0])
             panel, _, _ = load_market((self.directory / files[1]).parent)
@@ -126,7 +126,7 @@ class ResearchMethods:
                                     for field in ("opening_move", "late_move", "pm_move")
                                     if any(row[field] is not None for row in rows)})
         else:
-            from event_study.orderflow_factors import analyse
+            from backend.fund_quant.factors.studies.orderflow_factors import analyse
 
             panel = self._read(files[0])
             days = [day for day, following in panel["pairs"]
@@ -143,8 +143,8 @@ class ResearchMethods:
         return item, data
 
     def _funds(self, key, file, raw):
-        from event_study.dividend_bank import asset
-        from event_study.offvenue_feeders import parsed_fund, simulate
+        from backend.fund_quant.factors.studies.dividend_bank import asset
+        from backend.fund_quant.factors.studies.offvenue_feeders import parsed_fund, simulate
         from ..backtest.portfolio_research import PortfolioPreset, run_portfolio, summary
         from .research_evaluation import settings
 
@@ -155,7 +155,7 @@ class ResearchMethods:
             arms = {code: {code: "1"} for code in data["funds"]}
             benchmark_by_arm = {code: "510300" if code == "003147" else "510500" for code in arms}
         else:
-            from event_study.offvenue_feeders import LAST, PAIRS
+            from backend.fund_quant.factors.studies.offvenue_feeders import LAST, PAIRS
 
             calendar = [day for day in sorted(asset(etfs["510300"])[0]) if "2022-02-25" <= day <= LAST]
             calendar += data["settlement_after_end"]
@@ -193,7 +193,7 @@ class ResearchMethods:
 
     @staticmethod
     def _archive_market(etfs):
-        from event_study.dividend_bank import asset
+        from backend.fund_quant.factors.studies.dividend_bank import asset
         from .research_data import DailyMarket
 
         raw = {}
@@ -213,7 +213,7 @@ class ResearchMethods:
         return DailyMarket(raw)
 
     def _cash_flow(self, file, raw):
-        from event_study.free_cashflow_expanded import BASE, ETF_SYMBOLS, ETF_WINDOWS, INDEX_WINDOWS, index_metrics, sleeve
+        from backend.fund_quant.factors.studies.free_cashflow_expanded import BASE, ETF_SYMBOLS, ETF_WINDOWS, INDEX_WINDOWS, index_metrics, sleeve
         import pandas as pd
 
         from ..backtest.portfolio_research import PortfolioPreset, run_portfolio, summary

@@ -1,17 +1,15 @@
 """Replay A-share peer momentum, residual strength and dated common-book value."""
 from __future__ import annotations
 
-import argparse
 from collections import Counter
 import json
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from backend.fund_quant.backtest.factor_execution import order_fee
 from backend.fund_quant.factors.research_evaluation import block_pvalue
-from event_study.dividend_bank import asset, simulate as simulate_etf
+from .dividend_bank import asset, simulate as simulate_etf
 from backend.fund_quant.backtest.research_inputs import CAPITAL, COST
 
 PEERS = {"bank": "512800", "broker": "512000", "coal": "515220"}
@@ -299,12 +297,3 @@ def analyse(folder, etf_file):
                          all(r["diffs"]["validation"][fee]>0 for fee in ("base","double")) and
                          all(r["diffs"][year]["base"]>0 for year in ("2024","2025")))
     return out
-
-
-if __name__ == "__main__":
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder",type=Path)
-    parser.add_argument("--etfs",type=Path,required=True)
-    parser.add_argument("--output",type=Path,required=True)
-    args=parser.parse_args()
-    args.output.write_text(json.dumps(analyse(args.folder,args.etfs),allow_nan=False,indent=2),encoding="utf-8")

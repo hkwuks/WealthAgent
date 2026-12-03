@@ -1,16 +1,13 @@
 """Replay publicly dated earnings forecasts and same-sector stock responses."""
 from __future__ import annotations
 
-import argparse
 from bisect import bisect_right
 from collections import Counter, defaultdict
-import json
-from pathlib import Path
 
 import numpy as np
 
-from event_study.ashare_event_grid import bootstrap, describe
-from event_study.ashare_peer_factors import load_market, simulate, PERIODS
+from .ashare_event_grid import bootstrap, describe
+from .ashare_peer_factors import simulate, PERIODS
 from backend.fund_quant.backtest.research_inputs import CAPITAL, COST
 
 
@@ -176,22 +173,3 @@ def analyse(market, notices):
                               and all(out["periods"][year]["rules"][rule]["portfolio"]["difference"] > 0
                                       for year in ("2024", "2025")))
     return out
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("panel", type=Path)
-    parser.add_argument("announcements", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    market, _, _ = load_market(args.panel)
-    events = json.loads(args.announcements.read_text(encoding="utf-8"))
-    result = analyse(market, events)
-    early = [{**row, "date": row["sse_added"][:10]} if row.get("sse_added") else row for row in events]
-    changed = sum(after_disclosure(market["days"], a["date"]) != after_disclosure(market["days"], b["date"])
-                  for a, b in zip(events, early))
-    if changed:
-        result["earlier_sse_catalog_sensitivity"] = {
-            "shifted": changed, "validation": analyse(market, early)["periods"]["validation"],
-        }
-    args.output.write_text(json.dumps(result, allow_nan=False, indent=2), encoding="utf-8")

@@ -8,11 +8,10 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
 
-from market_db import load_daily
+from .market_db import load_daily
 
-OUT = HERE.parent / "data" / "etf_pool.json"
+OUT = HERE.parents[1] / "data" / "etf_pool.json"
 
 
 def main():
@@ -46,7 +45,7 @@ def main():
 
     # 只保留可用标的，回写
     usable = [{"code": c, "name": n} for c, n, *_ in ok]
-    (HERE.parent / "data" / "etf_pool_usable.json").write_text(
+    (HERE.parents[1] / "data" / "etf_pool_usable.json").write_text(
         json.dumps(usable, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"可用标的 {len(usable)} 只 -> data/etf_pool_usable.json")
 

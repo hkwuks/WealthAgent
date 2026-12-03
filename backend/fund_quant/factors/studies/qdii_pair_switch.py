@@ -1,15 +1,12 @@
 """Replay monthly 513100/513300 substitution on dated public NAV and quotes."""
 from __future__ import annotations
 
-import argparse
 from bisect import bisect_right
 from datetime import date
 from decimal import Decimal as D, ROUND_HALF_UP
-import json
-from pathlib import Path
 
 from backend.fund_quant.backtest.factor_execution import order_fee
-from event_study.qdii_premium import END, SPLIT, WINDOWS as PREMIUM_WINDOWS, at, from_csv, series, share_scale
+from .qdii_premium import END, SPLIT, WINDOWS as PREMIUM_WINDOWS, at, from_csv, series, share_scale
 from backend.fund_quant.backtest.research_inputs import COST, LOT, money
 
 
@@ -212,12 +209,3 @@ def analyse(previous, pair):
     return {"coverage": {"first": days[0], "last": days[-1], "sessions": len(days),
                           "signals": len(signals), "extra_day_signals": len(lagged)},
             "cases": cases, "signals": signals}
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("previous", type=Path)
-    parser.add_argument("pair", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    args.output.write_text(json.dumps(analyse(args.previous, args.pair), indent=2, allow_nan=False), encoding="utf-8")

@@ -1,19 +1,16 @@
 """Offline T+1 replay of four snapshot and trade-flow factors."""
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
 from decimal import Decimal
-import json
 from math import log
-from pathlib import Path
 from statistics import mean
 
 import numpy as np
 
 from backend.fund_quant.backtest.factor_execution import order_fee
-from event_study.ashare_event_grid import bootstrap, describe
-from event_study.market_timing import CAPITAL, COST, DOUBLE, fill_for
+from .ashare_event_grid import bootstrap, describe
+from .market_timing import CAPITAL, COST, DOUBLE, fill_for
 from backend.fund_quant.backtest.research_inputs import money
 
 
@@ -272,19 +269,3 @@ def analyse(data, calendar):
         adjusted = max(adjusted, min(1., (row["p"] if row["p"] is not None else 1.)*(len(RULES)-i)))
         row["holm"] = adjusted
     return result
-
-
-if __name__ == "__main__":
-    import csv
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path)
-    parser.add_argument("calendar", type=Path)
-    args = parser.parse_args()
-    with args.calendar.open(encoding="utf-8-sig", newline="") as handle:
-        calendar = [row["day"] for row in csv.DictReader(handle)]
-    source = json.loads((args.folder/"source.json").read_text(encoding="utf-8"))
-    data = extract(args.folder, source)
-    (args.folder/"panel.json").write_text(json.dumps(data, allow_nan=False), encoding="utf-8")
-    result = analyse(data, calendar)
-    (args.folder/"results.json").write_text(json.dumps(result, allow_nan=False, indent=2), encoding="utf-8")

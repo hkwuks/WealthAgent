@@ -1,17 +1,14 @@
 """Reproduce fee- and settlement-aware feeder fund comparisons from public inputs."""
 from __future__ import annotations
 
-import argparse
 from bisect import bisect_left
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal, ROUND_DOWN
-import json
-from pathlib import Path
 
 import pandas as pd
 
-from event_study.dividend_bank import asset as etf_asset, simulate as simulate_etf
+from .dividend_bank import asset as etf_asset, simulate as simulate_etf
 from backend.fund_quant.backtest.research_inputs import CAPITAL, COST, money
 
 LAST = "2026-12-01"
@@ -261,12 +258,3 @@ def run(inputs):
                             frequency=cadence,capital=capital,reinvest=reinvest)
                             for key,(d,lag,reinvest) in scenarios.items()}
     return results
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("inputs", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    data = json.loads(args.inputs.read_text(encoding="utf-8"))
-    args.output.write_text(json.dumps(run(data),allow_nan=False,indent=2),encoding="utf-8")

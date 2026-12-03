@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pandas as pd
 
-PROJECT = Path(__file__).resolve().parent.parent
+PROJECT = Path(__file__).resolve().parents[2]
 OUT = PROJECT / "data" / "ohlcv"
 
 # 代理会干扰东财直连；新浪需要代理。按源分别处理。

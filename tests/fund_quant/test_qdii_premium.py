@@ -2,7 +2,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from event_study.qdii_premium import choose_buy, dated_premium, replay
+from backend.fund_quant.factors.studies.qdii_premium import choose_buy, dated_premium, replay
 
 
 def test_premium_uses_passed_notice_deadline_and_excludes_same_ny_date():

@@ -1,13 +1,10 @@
 """Replay a dated 513100 premium proxy against fixed-date monthly purchases."""
 from __future__ import annotations
 
-import argparse
 from bisect import bisect_left, bisect_right
 import csv
 from decimal import Decimal as D, ROUND_HALF_UP
-import json
 from math import isclose, log
-from pathlib import Path
 from statistics import mean
 
 from backend.fund_quant.backtest.factor_execution import order_fee
@@ -264,11 +261,3 @@ def analyse(folder):
     result["prior_replay"] = {"fixed": a["final"], "warning": b["final"],
                               "attribution": attribute(a, b, ndx, fx)}
     return result
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    args.output.write_text(json.dumps(analyse(args.folder), allow_nan=False, indent=2), encoding="utf-8")

@@ -1,4 +1,4 @@
-from event_study.orderflow_factors import COST, matching, replay, trade
+from backend.fund_quant.factors.studies.orderflow_factors import COST, matching, replay, trade
 
 
 def test_trade_respects_quote_side_cash_and_visible_size():

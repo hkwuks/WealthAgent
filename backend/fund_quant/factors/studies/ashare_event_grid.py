@@ -1,9 +1,7 @@
 """Reproduce the main-board daily event grid from the public FREE_DATA_v0 snapshot."""
 from __future__ import annotations
 
-import argparse
 from collections import defaultdict
-from pathlib import Path
 import json
 import warnings
 
@@ -332,13 +330,3 @@ def analyse(db, output):
             and row["ci95_60"][0]>0
             and all(row["years"].get(y) and row["years"][y]["mean"]>0 for y in ("2024","2025")))
     output.write_text(json.dumps({"audit":audit,"results":results,"primary":PRIMARY},indent=2),encoding="utf-8")
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("db",type=Path)
-    parser.add_argument("--output",type=Path,required=True)
-    options=parser.parse_args()
-    analyse(options.db,options.output)
-
-if __name__=="__main__":
-    main()
