@@ -10,12 +10,11 @@ import numpy as np
 import pandas as pd
 
 from eval_benchmarks import (
-    BENCH_DIR, FEE_BPS, PORT_DIR, TRADING_DAYS, load, metrics, momentum_rotation,
+    BENCH_DIR, PORT_DIR, load, metrics, momentum_rotation,
     resolve_holdings, to_ret,
 )
 
 PROJECT = Path(__file__).resolve().parent.parent
-CASH = 0.015
 
 
 def per_fund_table():

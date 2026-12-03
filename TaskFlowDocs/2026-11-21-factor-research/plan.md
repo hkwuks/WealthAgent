@@ -50,7 +50,7 @@
 
 ## 3. 已完成的基建
 
-### 3.1 本地行情库 `event_study/market_db.py`
+### 3.1 本地行情库 `scripts/research/market_db.py`
 
 **解决的问题**：原系统无本地行情库，每次策略运行都现拉网络数据，且主源不稳。
 
@@ -115,7 +115,7 @@ rsv(区间位置) / rank(涨幅分位) / skew(收益偏度)
 
 ### 5.1 VOL-001 成交量异常 — ⚠️ 方向有效，尚未可用
 
-脚本 `event_study/volume_anomaly.py` + `vol_rolling.py`
+脚本 `scripts/research/volume_anomaly.py` + `vol_rolling.py`
 
 | 项 | 结果 |
 |---|---|
@@ -131,7 +131,7 @@ rsv(区间位置) / rank(涨幅分位) / skew(收益偏度)
 
 ### 5.2 因子方向选择 — ✅ 完成
 
-脚本 `event_study/select_direction.py` + `rolling_ic.py`
+脚本 `scripts/research/select_direction.py` + `rolling_ic.py`
 
 用数据决定 `direction`（+1 值大者涨 / −1 值大者跌），而不是凭直觉填。
 
@@ -164,7 +164,7 @@ rsv(区间位置) / rank(涨幅分位) / skew(收益偏度)
 
 ### 5.3 多因子回测 — ⚠️ 结论矛盾，待解决
 
-脚本 `event_study/multifactor_backtest.py`
+脚本 `scripts/research/multifactor_backtest.py`
 
 **结果在两个池子上完全矛盾：**
 
@@ -239,14 +239,14 @@ rsv(区间位置) / rank(涨幅分位) / skew(收益偏度)
 
 | 文件 | 作用 |
 |---|---|
-| `event_study/market_db.py` | 本地行情库，多源 fallback |
-| `event_study/build_pool.py` | 从 927 只筛 120 只 |
-| `event_study/sync_pool.py` | 批量下载 |
-| `event_study/volume_anomaly.py` | VOL-001 事件研究 |
-| `event_study/vol_rolling.py` | 滚动存活检验 |
-| `event_study/select_direction.py` | 因子方向选择 |
-| `event_study/rolling_ic.py` | 滚动 IC |
-| `event_study/multifactor_backtest.py` | 合成回测 |
+| `scripts/research/market_db.py` | 本地行情库，多源 fallback |
+| `scripts/research/build_pool.py` | 从 927 只筛 120 只 |
+| `scripts/research/sync_pool.py` | 批量下载 |
+| `scripts/research/volume_anomaly.py` | VOL-001 事件研究 |
+| `scripts/research/vol_rolling.py` | 滚动存活检验 |
+| `scripts/research/select_direction.py` | 因子方向选择 |
+| `scripts/research/rolling_ic.py` | 滚动 IC |
+| `scripts/research/multifactor_backtest.py` | 合成回测 |
 | `backend/fund_quant/factors/technical.py` | 28 个量价因子 |
 | `backend/fund_quant/factors/__init__.py` | 注册入口（修复死代码） |
 

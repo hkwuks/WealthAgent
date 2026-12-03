@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from event_study.active_quant_attribution import model_results, quarterly_excess, spreads
+from backend.fund_quant.factors.studies.active_quant_attribution import model_results, quarterly_excess, spreads
 
 
 def test_holdout_changes_do_not_change_fitted_training_betas():

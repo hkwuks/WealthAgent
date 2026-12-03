@@ -10,7 +10,6 @@
 输出: reports/factor_rolling_ic.json
 """
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -18,18 +17,16 @@ import pandas as pd
 from scipy import stats as st
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parent))
 
-from market_db import CODES, load_daily
-from select_direction import compute_factor
+from .market_db import CODES, load_daily
+from .select_direction import compute_factor
 from backend.fund_quant.factors.technical import OPS, WINDOWS
 
 HORIZON = 20          # 用 20 日，IC 最稳定
 WIN_MONTHS = 36
 STEP_MONTHS = 12
 MIN_OBS = 150
-OUT = HERE.parent / "reports" / "factor_rolling_ic.json"
+OUT = HERE.parents[1] / "reports" / "factor_rolling_ic.json"
 
 
 def build() -> pd.DataFrame:

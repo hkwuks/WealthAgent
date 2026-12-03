@@ -1,51 +1,21 @@
-"""份额级核对与可归因收益计算。
-
-核心校验（这是唯一能发现记录缺失的方法）：
-    买入份额 - 卖出份额 - 转托管份额 == 当前持有份额
-不等就说明该基金的交易记录不完整，任何金额相减得出的"收益"都不可信。
-
-用法: python3 scripts/verify_shares.py
-"""
+"""按调用者提供的截止日核对本地交易流水中的份额。"""
+import argparse
 import json
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
 
-PROJECT = Path(__file__).resolve().parent.parent
-NAV_DIR = PROJECT / "data" / "my_portfolio_nav"
-SNAPSHOT = pd.Timestamp("2026-10-09")
 TOL = 0.02  # 份额允许误差
 
 
-def load_nav(code: str) -> float | None:
-    f = NAV_DIR / f"{code}.json"
-    if not f.exists():
-        return None
-    rows = json.loads(f.read_text(encoding="utf-8"))
-    if not rows:
-        return None
-    p = {}
-    for r in rows:
-        v = r.get("adj_nav") or r.get("unit_nav") or r.get("nav")
-        if v:
-            p[r["date"]] = float(v)
-    s = pd.Series(p).sort_index()
-    use = [d for d in s.index if pd.Timestamp(d) <= SNAPSHOT]
-    return float(s[use[-1]]) if use else None
-
-
-def main():
-    tx = pd.DataFrame(json.loads(
-        (PROJECT / "data" / "transactions.json").read_text(encoding="utf-8")))
+def main(transactions: Path, snapshot: pd.Timestamp):
+    tx = pd.DataFrame(json.loads(transactions.read_text(encoding="utf-8")))
     tx["date"] = pd.to_datetime(tx["date"])
-    pre = tx[tx["date"] <= SNAPSHOT]
-
-    port = json.loads((PROJECT / "data" / "my_portfolio.json").read_text(encoding="utf-8"))
-    # 持仓清单用代码索引（来自 _index.json 的名称映射不可靠，用份额比对反查）
-    idx = json.loads((NAV_DIR / "_index.json").read_text(encoding="utf-8"))
+    pre = tx[tx["date"] <= snapshot]
 
     print("=" * 100)
-    print(f"份额守恒核对（截止 {SNAPSHOT.date()}）")
+    print(f"份额守恒核对（截止 {snapshot.date()}）")
     print("=" * 100)
     print(f"{'代码':8} {'买入份额':>10} {'卖出份额':>10} {'转托管份额':>10} "
           f"{'净份额':>10} {'判定':>10}  基金")
@@ -103,4 +73,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("transactions", type=Path, help="本地交易流水 JSON")
+    parser.add_argument("--as-of", type=date.fromisoformat, required=True, help="截止日期 YYYY-MM-DD")
+    args = parser.parse_args()
+    main(args.transactions, pd.Timestamp(args.as_of))

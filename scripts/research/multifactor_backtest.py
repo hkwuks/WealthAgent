@@ -11,21 +11,18 @@
 输出: reports/multifactor_backtest.json
 """
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parent))
 
-from market_db import CODES, load_daily
-from select_direction import compute_factor
+from .market_db import CODES, load_daily
+from .select_direction import compute_factor
 
 # 从扩充后的池子读取标的；无该文件时退回内置 15 只
-_POOL = HERE.parent / "data" / "etf_pool_usable.json"
+_POOL = HERE.parents[1] / "data" / "etf_pool_usable.json"
 if _POOL.exists():
     CODES = [x["code"] for x in json.loads(_POOL.read_text(encoding="utf-8"))]
 
@@ -194,13 +191,14 @@ def main():
             r = w.iloc[-1] / w.iloc[0] - 1
             print(f"  {name:12} {r*100:+.2f}%")
 
-    out = HERE.parent / "reports" / "multifactor_backtest.json"
+    out = HERE.parents[1] / "reports" / "multifactor_backtest.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({
         "factors": [{"op": o, "n": n, "dir": d, "w": w} for o, n, d, w in FACTORS],
         "params": {"top_n": TOP_N, "rebal_days": REBAL_DAYS, "cost": COST},
         "multifactor": m, "single_rsv10": ms, "equal_weight": mb, "split": split,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
-    nav.to_csv(HERE.parent / "reports" / "nav_multifactor.csv")
+    nav.to_csv(HERE.parents[1] / "reports" / "nav_multifactor.csv")
     print(f"\n-> {out}")
 
 

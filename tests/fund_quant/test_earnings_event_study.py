@@ -1,5 +1,5 @@
-from event_study.earnings_disclosures import normalise, report_period
-from event_study.earnings_event_study import after_disclosure, orders
+from scripts.research.earnings_disclosures import normalise, report_period
+from backend.fund_quant.factors.studies.earnings_event_study import after_disclosure, orders
 
 
 def test_earnings_date_only_never_enters_the_labelled_session():

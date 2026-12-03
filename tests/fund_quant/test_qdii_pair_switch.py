@@ -2,7 +2,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from event_study.qdii_pair_switch import SYMBOLS, choose, dated_pair, replay
+from backend.fund_quant.factors.studies.qdii_pair_switch import SYMBOLS, choose, dated_pair, replay
 
 
 def quote(price):

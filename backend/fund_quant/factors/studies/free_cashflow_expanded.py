@@ -1,15 +1,12 @@
 """Compare listed free-cash-flow ETFs and keep longer index evidence separate."""
 from __future__ import annotations
 
-import argparse
 from datetime import date
 from decimal import Decimal
-import json
-from pathlib import Path
 
 import pandas as pd
 
-from event_study.dividend_bank import BASE, asset, simulate, sleeve, total_returns
+from .dividend_bank import BASE, asset, simulate, sleeve, total_returns
 from backend.fund_quant.backtest.research_inputs import COST
 
 
@@ -80,12 +77,3 @@ def run(inputs):
     return {"etf_windows": ETF_WINDOWS, "etf_results": etf_results, "dividend_check": dividend_check,
             "index_windows": INDEX_WINDOWS, "index_only": index_reports, "480092_calendar_year_percent": annual,
             "480092_minus_issuer_pp": annual_diffs}
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    result = run(json.loads(args.input.read_text(encoding="utf-8")))
-    args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")

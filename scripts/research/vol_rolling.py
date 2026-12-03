@@ -20,9 +20,9 @@ import numpy as np
 import pandas as pd
 from scipy import stats as st
 
-from market_db import CODES, load_daily
+from .market_db import CODES, load_daily
 
-PROJECT = Path(__file__).resolve().parent.parent
+PROJECT = Path(__file__).resolve().parents[2]
 OUT = PROJECT / "reports" / "vol_001_rolling.json"
 
 LOOKBACK = 20

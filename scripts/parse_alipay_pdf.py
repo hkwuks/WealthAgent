@@ -1,17 +1,9 @@
-"""解析蚂蚁财富基金交易明细 PDF（已去除首页）。
+"""解析已在本地移除个人信息首页的基金交易明细 PDF。
 
-版面特点：日期被拆成两行，如
-    '2026/11/1\n7 09:29'   ->  2026/11/17 09:29
-    '2026/11/0\n6 09:38'   ->  2026/11/06 09:38
-规则：第一段末尾的日期片段 + 第二段开头的数字 = 完整日期。
-
-用法: python3 scripts/parse_alipay_pdf.py data/投资_无首页.pdf
-输出: data/transactions.json  与  reports/交易汇总.txt
+原始 PDF 需先删除首页。解析结果写入 Git 忽略的 data 和 reports 目录。
 """
-import json
+import argparse
 import re
-import sys
-from collections import Counter
 from pathlib import Path
 
 import pandas as pd
@@ -138,57 +130,29 @@ def main(pdf_path: str):
                         "confirm_date": d2,
                     })
 
+    if not recs:
+        raise ValueError("未找到可解析的交易记录")
     df = pd.DataFrame(recs)
     df = df[df["date"].notna()].copy()
     df = df.sort_values(["date", "time"]).reset_index(drop=True)
 
-    print("=" * 78)
-    print("解析结果")
-    print("=" * 78)
-    print(f"总记录数 {len(df)}")
-    print(f"日期范围 {df['date'].min()} ~ {df['date'].max()}")
-    print(f"页数 {df['page'].max()}")
-
-    print("\n--- 交易类型分布 ---")
-    for t, n in Counter(df["type"]).most_common():
-        sub = df[df["type"] == t]
-        print(f"  {t:10} {n:>5} 条   金额合计 {sub['confirm_amount'].sum():>12,.2f}")
-
-    print("\n--- 按年统计 ---")
+    print(f"成功解析 {len(df)} 条记录。")
     df["year"] = df["date"].str[:4]
-    print(f"{'年份':6} {'买入金额':>12} {'卖回金额':>12} {'分红':>10} {'笔数':>6}")
-    for y, g in df.groupby("year"):
-        buy = g[g["type"].str.contains("买入")]["confirm_amount"].sum()
-        sell = g[g["type"].str.contains("卖出")]["confirm_amount"].sum()
-        div = g[g["type"].str.contains("分红")]["confirm_amount"].sum()
-        print(f"{y:6} {buy:>12,.2f} {sell:>12,.2f} {div:>10,.2f} {len(g):>6}")
-
-    # 每只基金的净投入
-    print("\n--- 每只基金净投入（买入 - 卖出）---")
-    agg = df.groupby(["fund_code", "fund_name"]).apply(
-        lambda g: pd.Series({
-            "buy": g[g["type"].str.contains("买入")]["confirm_amount"].sum(),
-            "sell": g[g["type"].str.contains("卖出")]["confirm_amount"].sum(),
-            "div": g[g["type"].str.contains("分红")]["confirm_amount"].sum(),
-            "n": len(g),
-        }), include_groups=False)
-    agg["net"] = agg["buy"] - agg["sell"]
-    for (code, name), r in agg.sort_values("net", ascending=False).iterrows():
-        print(f"  {code:8} {name[:24]:26} 买入 {r['buy']:>10,.2f}  卖回 {r['sell']:>9,.2f}  "
-              f"净投入 {r['net']:>10,.2f}  {int(r['n']):>4} 笔")
-
-    print(f"\n合计买入 {agg['buy'].sum():,.2f}  卖回 {agg['sell'].sum():,.2f}  "
-          f"净投入 {agg['net'].sum():,.2f}  分红 {agg['div'].sum():,.2f}")
 
     out = PROJECT / "data" / "transactions.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
     df.to_json(out, orient="records", force_ascii=False, indent=2)
     print(f"\n-> {out}")
 
     txt = PROJECT / "reports" / "交易汇总.txt"
+    txt.parent.mkdir(parents=True, exist_ok=True)
     with open(txt, "w", encoding="utf-8") as f:
         f.write(df.to_string())
     print(f"-> {txt}")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "data/投资_无首页.pdf")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pdf_without_cover", type=Path, help="已删除个人信息首页的本地 PDF")
+    args = parser.parse_args()
+    main(args.pdf_without_cover)

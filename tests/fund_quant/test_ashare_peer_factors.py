@@ -1,6 +1,6 @@
 import numpy as np
 
-from event_study.ashare_peer_factors import known_book, simulate
+from backend.fund_quant.factors.studies.ashare_peer_factors import known_book, simulate
 from backend.fund_quant.backtest.research_inputs import COST
 
 

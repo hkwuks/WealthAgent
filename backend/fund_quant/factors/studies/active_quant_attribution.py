@@ -1,18 +1,15 @@
 """Diagnose an active fund's return exposures with public, investable proxies."""
 from __future__ import annotations
 
-import argparse
 from dataclasses import asdict
-import json
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from scipy.stats import ttest_ind
 
 from backend.fund_quant.backtest.factor_attribution import FactorAttribution
-from event_study.dividend_bank import asset, total_returns
-from event_study.offvenue_feeders import parsed_fund
+from .dividend_bank import asset, total_returns
+from .offvenue_feeders import parsed_fund
 
 
 END = "2026-12-01"
@@ -127,14 +124,3 @@ def run(active, benchmarks):
         if lowvol == "512890":
             result[lowvol]["bank_signal"] = bank_signal(levels)
     return result
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("active", type=Path)
-    parser.add_argument("benchmarks", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    output = run(json.loads(args.active.read_text(encoding="utf-8")),
-                 json.loads(args.benchmarks.read_text(encoding="utf-8")))
-    args.output.write_text(json.dumps(output, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")

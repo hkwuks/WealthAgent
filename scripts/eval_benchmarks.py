@@ -141,11 +141,6 @@ def resolve_holdings(holdings: list[dict], idx: dict) -> tuple[dict, list, dict]
 
     显式覆盖优先于模糊匹配，否则会静默用错标的（如场内黄金 ETF 被当成联接基金）。
     """
-    EXPLICIT = {
-        "黄金ETF(场内)": "518880",           # 场内实物黄金，净值源在 benchmark_nav
-        "中银增利债券A": "163806",           # 官方名；_index 里记成"中银稳健增利债券A"
-        "中银稳健增利债券A": "163806",
-    }
     def norm(s: str) -> str:
         s = re.sub(r"[（）()]", "", s)
         for suffix in ("股票", "混合", "债券", "指数", "联接", "发起", "基金"):
@@ -157,8 +152,12 @@ def resolve_holdings(holdings: list[dict], idx: dict) -> tuple[dict, list, dict]
     proxies: dict[str, str] = {}
     for h in holdings:
         nm = h["fund_name"]
-        if nm in EXPLICIT:
-            code_by_name[nm] = EXPLICIT[nm]
+        explicit = h.get("nav_code") or h.get("fund_code")
+        if explicit:
+            if re.fullmatch(r"\d{6}", str(explicit)):
+                code_by_name[nm] = str(explicit)
+            else:
+                missing.append(nm)
             continue
         n = norm(nm)
         # 先查子串：持仓名通常比 _index 的简写更长
@@ -282,7 +281,7 @@ def main():
 
     # ── 用户实际持仓 ────────────────────────────────────────────────
     print("\n" + "=" * 84)
-    print("你的实际 41 只持仓（按各基金净值历史加权模拟）")
+    print("输入持仓（按各基金净值历史加权模拟）")
     print("=" * 84)
     port = json.loads((PROJECT / "data" / "my_portfolio.json").read_text(encoding="utf-8"))
     idx = json.loads((PORT_DIR / "_index.json").read_text(encoding="utf-8"))
@@ -305,7 +304,7 @@ def main():
         report["actual_covered_pct"] = round(tot / port["meta"]["total_asset"] * 100, 2)
         report["actual_missing"] = missing
         report["actual_proxies"] = proxies
-        print(f"{'你的41只持仓(按真实权重还原)':38} {m['cagr']*100:>6.2f}% {m['vol']*100:>6.2f}% "
+        print(f"{'输入持仓(按真实权重还原)':38} {m['cagr']*100:>6.2f}% {m['vol']*100:>6.2f}% "
               f"{m['max_dd']*100:>7.1f}% {m['sharpe']:>7.2f} {m['calmar']:>7.2f}")
         print(f"  净值覆盖: {tot:,.2f} / {port['meta']['total_asset']:,.2f} "
               f"= {tot/port['meta']['total_asset']*100:.1f}%")

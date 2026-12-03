@@ -9,15 +9,13 @@
 输出: data/etf_pool.json
 """
 import json
-import sys
-import time
 from pathlib import Path
 
 import akshare as ak
 import pandas as pd
 
 HERE = Path(__file__).resolve().parent
-OUT = HERE.parent / "data" / "etf_pool.json"
+OUT = HERE.parents[1] / "data" / "etf_pool.json"
 
 MIN_AMOUNT = 1_000_0000     # 成交额 1000 万
 MAX_POOL = 120              # 控制在 120 只以内，下载时间可控
