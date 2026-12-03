@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from backend.fund_quant.factors.research import ResearchService
 from backend.fund_quant.factors.research_data import DEFAULT_SYMBOLS
 from backend.fund_quant.factors.research_evaluation import FAMILIES, templates
+from backend.fund_quant.backtest.portfolio_research import catalog as portfolio_catalog
 
 router = APIRouter(prefix="/factor-research", tags=["因子挖掘"])
 
@@ -45,6 +46,22 @@ def _result(method, *args):
 def catalog():
     return {"success": True, "data": {"symbols": DEFAULT_SYMBOLS, "families": FAMILIES,
                                       "templates": templates(FAMILIES)}}
+
+
+@router.get("/workbench")
+def workbench():
+    return {"success": True, "data": {"strategies": portfolio_catalog(), "methods": service().methods.catalog(),
+                                      "reports": service().workbench_reports(), "tracks": service().tracks("portfolio")}}
+
+
+@router.post("/workbench/strategies/{name}")
+def test_strategy(name: str, payload: dict):
+    return _result(service().portfolio, name, payload)
+
+
+@router.post("/workbench/methods/{name}")
+def run_method(name: str, payload: dict):
+    return _result(service().method, name, payload)
 
 
 @router.get("/factors")

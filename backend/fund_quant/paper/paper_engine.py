@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from core import PaperTradeEngine, PaperTradeSession, RiskPipeline
+from backend.core import PaperTradeEngine, PaperTradeSession, RiskPipeline
 from ..risk.risk_checks import (
     ConfidenceCheck, CooldownCheck, MinHoldingCheck,
     FundPositionLimitCheck, ConcentrationCheck,

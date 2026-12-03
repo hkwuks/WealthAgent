@@ -29,7 +29,21 @@ type Statistics = {
 type Fill = { day: string; signal: string; symbol: string; side: string; quantity: number; price: number; cost: number }
 type Blocked = { day: string; symbol: string; reason: string }
 type WindowReport = Statistics & { fills: Fill[]; blocked: Blocked[] }
-type Coverage = Record<string, { days: number; first: string; last: string; source: string; action_days: number }>
+type Coverage = Record<string, {
+  days: number; first: string; last: string; source: string; action_days: number; has_adjusted?: boolean
+}>
+type Comparison = {
+  equity: number; cost: number; max_drawdown: number; equal_weight_equity: number; excess_cash: number
+  equal_weight_drawdown: number; buy_hold_equity: number | null; buy_hold_drawdown: number | null
+  excess_buy_hold: number | null
+}
+type AnnualPeriod = Comparison & {
+  start: string; end: string; days: number; eligible: boolean; signals: number; benchmark_days: number
+  stress: Comparison
+}
+type AnnualValidation = {
+  benchmark_symbol: string; benchmark_source?: string; cost_multiplier: number; full: AnnualPeriod; years: AnnualPeriod[]
+}
 type Report = {
   id: string
   status: string
@@ -38,8 +52,9 @@ type Report = {
   holdout: WindowReport
   missing_fields: string[]
   coverage: Coverage
+  validation?: AnnualValidation
 }
-type Candidate = Definition & { search: Statistics; holdout: Statistics }
+type Candidate = Definition & { search: Statistics; holdout: Statistics; validation?: AnnualValidation }
 type Discovery = {
   attempted: number
   candidates: Candidate[]
@@ -71,7 +86,7 @@ const statusNames: Record<string, string> = {
   cash_or_lot: '可用现金或整手不足',
 }
 
-async function request<T>(path: string, payload?: object): Promise<T> {
+export async function request<T>(path: string, payload?: object): Promise<T> {
   const response = await fetch(`/api/fund-quant/factor-research${path}`, payload ? {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   } : undefined)
@@ -86,6 +101,7 @@ export const getResearchFactors = () => request<ResearchDefinition[]>('/factors'
 
 const money = (value: number) => value.toLocaleString('zh-CN', { maximumFractionDigits: 2, minimumFractionDigits: 2 })
 const pct = (value: number) => `${(value * 100).toFixed(2)}%`
+const optionalMoney = (value: number | null | undefined) => value == null ? '—' : money(value)
 const title = (item: Definition) => `${item.label}${item.version ? ` · v${item.version}` : ''}`
 
 function table(headers: string[], rows: (string | HTMLElement)[][]): HTMLElement {
@@ -121,8 +137,32 @@ function details(label: string, content: HTMLElement): HTMLElement {
 }
 
 function coverage(data: Coverage): HTMLElement {
-  return details('行情覆盖和来源', table(['代码', '交易日', '区间', '来源', '有企业行为的日期'],
-    Object.entries(data).map(([s, v]) => [s, String(v.days), `${v.first} 至 ${v.last}`, v.source, String(v.action_days)])))
+  return details('行情覆盖和来源', table(['代码', '交易日', '区间', '来源', '有复权字段', '记录分红或折算的日期'],
+    Object.entries(data).map(([s, v]) => [s, String(v.days), `${v.first} 至 ${v.last}`, v.source,
+      v.has_adjusted === undefined ? '—' : v.has_adjusted ? '有' : '无', String(v.action_days)])))
+}
+
+function annualValidation(report: AnnualValidation, label: string): HTMLElement {
+  const section = document.createElement('div')
+  const note = document.createElement('p')
+  note.className = 'qr-description'
+  const source = report.benchmark_source ? `（${report.benchmark_source}）` : ''
+  note.textContent = `逐年从相同本金重跑。基准为同池等权及 ${report.benchmark_symbol} 买入持有${source}。压力情景将佣金、最低佣金和滑点乘 ${report.cost_multiplier}，印花税率保持原值。缺行情或无法成交的买入持有结果显示为 —。`
+  const rows = [report.full, ...report.years].map((row, index) => [
+    index === 0 ? '连续样本外' : row.start.slice(0, 4),
+    `${row.start} 至 ${row.end}`,
+    index > 0 && !row.eligible ? `${row.days}（样本期短）` : String(row.days),
+    String(row.signals), `${row.benchmark_days}/${row.days}`,
+    money(row.excess_cash), optionalMoney(row.excess_buy_hold),
+    pct(row.max_drawdown), money(row.cost),
+    money(row.stress.excess_cash), optionalMoney(row.stress.excess_buy_hold),
+    pct(row.stress.max_drawdown), money(row.stress.cost),
+  ])
+  section.append(note, table([
+    '窗口', '区间', '交易日', '有目标期数', '基准行情覆盖', '费后超额 / 等权', '费后超额 / 买入持有',
+    '最大回撤', '执行成本', '压力超额 / 等权', '压力超额 / 买入持有', '压力回撤', '压力执行成本',
+  ], rows))
+  return details(label, section)
 }
 
 function fills(items: Fill[], rejected: Blocked[]): HTMLElement {
@@ -160,8 +200,10 @@ export class FactorResearchPanel {
             <label>调仓间隔（交易日） <input data-fr="horizon" type="number" min="1" max="60" value="5"></label>
             <label>最多持有 <input data-fr="top" type="number" min="1" max="12" value="1"></label>
             <label>名义资金（元） <input data-fr="initial" type="number" min="1000" max="10000000" value="50000"></label>
+            <label>买入持有 ETF 基准 <input data-fr="benchmark" value="510300" inputmode="numeric" maxlength="6"></label>
           </div>
           <div class="fr-actions">
+            <label><input data-fr="validation" type="checkbox" checked> 逐年样本外与双倍成本复核（日期留空默认近 5 年）</label>
             <label>因子家族 <select data-fr="family"><option value="">全部</option></select></label>
             <button type="button" class="btn btn-primary" data-act="discover">自动挖掘</button>
           </div>
@@ -209,7 +251,11 @@ export class FactorResearchPanel {
       const item = value === '' ? undefined : this.catalog?.templates[Number(value)]
       if (item) this.useTemplate(item)
     })
-    for (const name of ['symbols', 'start', 'end', 'horizon', 'top', 'initial', 'label', 'formula', 'mode', 'direction', 'threshold']) {
+    this.field('validation').addEventListener('change', () => {
+      this.field('benchmark').disabled = !this.field('validation').checked
+    })
+    for (const name of ['symbols', 'start', 'end', 'horizon', 'top', 'initial', 'benchmark', 'validation',
+      'label', 'formula', 'mode', 'direction', 'threshold']) {
       this.field(name).addEventListener('input', () => this.clearReport())
     }
     this.perform(() => this.initialize())
@@ -323,6 +369,7 @@ export class FactorResearchPanel {
       symbols: this.value('symbols').split(/[,，\s]+/).filter(Boolean),
       start: this.value('start') || null, end: this.value('end') || null,
       horizon: Number(this.value('horizon')), top: Number(this.value('top')), initial: Number(this.value('initial')),
+      validation: this.field('validation').checked, benchmark_symbol: this.value('benchmark').trim(),
     }
   }
 
@@ -341,16 +388,25 @@ export class FactorResearchPanel {
     label.textContent = `尝试 ${result.attempted} 项，候选 ${result.candidates.length} 项。按搜索期费后差额排序，留出期独立计算。`
     area.replaceChildren(label)
     if (result.candidates.length) {
-      area.append(table(['候选', '搜索期净差（元）', '留出期净差（元）', '留出期回撤', '搜索期校正 p 值', '操作'],
+      const hasValidation = result.candidates.some(t => t.validation)
+      const comparisons = hasValidation ? ['买入持有超额（元）', '压力等权超额（元）'] : []
+      area.append(table(['候选', '搜索期净差（元）', '留出期等权超额（元）', ...comparisons, '留出期回撤', '搜索期校正 p 值', '操作'],
         result.candidates.map(t => {
           const button = document.createElement('button')
           button.type = 'button'
           button.className = 'btn btn-sm btn-outline'
           button.textContent = '载入公式'
           button.addEventListener('click', () => this.useTemplate(t))
-          return [t.label, money(t.search.excess_cash), money(t.holdout.excess_cash), pct(t.holdout.max_drawdown),
+          const full = t.validation?.full
+          const extra = hasValidation ? [optionalMoney(full?.excess_buy_hold), optionalMoney(full?.stress.excess_cash)] : []
+          return [t.label, money(t.search.excess_cash), money(t.holdout.excess_cash), ...extra, pct(t.holdout.max_drawdown),
             t.search.adjusted_p?.toFixed(3) ?? '—', button]
         })))
+      for (const candidate of result.candidates) {
+        if (candidate.validation) {
+          area.append(annualValidation(candidate.validation, `${candidate.label} · 年度与成本`))
+        }
+      }
     }
     if (result.excluded.length) {
       area.append(details('查看未入选原因', table(['候选', '原因', '缺少字段'], result.excluded.map(t =>
@@ -379,7 +435,8 @@ export class FactorResearchPanel {
     label.textContent = result.status === 'verified'
       ? `${title(result.factor)} · 已完成。等权为同池同频对照。原价账仅计入有记录的分红与折算。`
       : `有效样本不足${result.missing_fields.length ? `，缺少 ${result.missing_fields.join('、')}` : ''}。`
-    this.field<HTMLElement>('report').replaceChildren(label, table(
+    const reportArea = this.field<HTMLElement>('report')
+    reportArea.replaceChildren(label, table(
       ['区间', '日期', '样本数', '期末净额', '等权净额', '费后差额', '最大回撤', '执行成本', '累计换手', 'Rank IC', '事件差额'],
       [['搜索期', result.search], ['留出期', result.holdout]].map(([name, data]) => {
         const r = data as Statistics
@@ -387,6 +444,7 @@ export class FactorResearchPanel {
           money(r.benchmark_equity), money(r.excess_cash), pct(r.max_drawdown), money(r.cost), pct(r.turnover),
           r.rank_ic?.toFixed(3) ?? '—', r.event_spread === null ? '—' : pct(r.event_spread)]
       })), coverage(result.coverage), fills(result.holdout.fills, result.holdout.blocked))
+    if (result.validation) reportArea.append(annualValidation(result.validation, '逐年样本外与成本压力'))
   }
 
   private async start(): Promise<void> {

@@ -4,9 +4,10 @@ import type { ResearchContext } from './context'
 import { FactorResearchPanel, type ResearchDefinition } from './daily'
 import { FactorLibrary } from './library'
 import { NavEvaluation } from './nav-evaluation'
+import { StrategyWorkbench } from './workbench'
 import './research.css'
 
-type View = ResearchContext['view'] | 'library'
+type View = ResearchContext['view'] | 'library' | 'workbench'
 
 export class QuantResearchUI {
   private readonly tabs: HTMLButtonElement[]
@@ -14,6 +15,7 @@ export class QuantResearchUI {
   private readonly nav: NavEvaluation
   private readonly library: FactorLibrary
   private daily?: FactorResearchPanel
+  private workbench?: StrategyWorkbench
   private fundFactors?: Promise<FactorMeta[]>
   private current: View = 'daily'
   private selectionId = 0
@@ -27,11 +29,13 @@ export class QuantResearchUI {
             <button type="button" class="btn btn-outline" data-research-view="daily" aria-controls="qr-daily">ETF / A 股日线</button>
             <button type="button" class="btn btn-outline" data-research-view="nav" aria-controls="qr-nav">基金净值评价</button>
             <button type="button" class="btn btn-outline" data-research-view="library" aria-controls="qr-library">因子库</button>
+            <button type="button" class="btn btn-outline" data-research-view="workbench" aria-controls="qr-workbench">策略与方法</button>
           </nav>
         </div>
         <div id="qr-daily" data-research-panel="daily" hidden></div>
         <div id="qr-nav" data-research-panel="nav" hidden></div>
         <div id="qr-library" data-research-panel="library" hidden></div>
+        <div id="qr-workbench" data-research-panel="workbench" hidden></div>
       </div>`
     this.tabs = [...root.querySelectorAll<HTMLButtonElement>('[data-research-view]')]
     for (const tab of this.tabs) {
@@ -107,5 +111,9 @@ export class QuantResearchUI {
     if (view === 'daily') this.daily ??= new FactorResearchPanel(this.dailyRoot)
     if (view === 'nav') this.nav.open()
     if (view === 'library') void this.library.load()
+    if (view === 'workbench') {
+      this.workbench ??= new StrategyWorkbench(this.root.querySelector('#qr-workbench')!)
+      void this.workbench.load()
+    }
   }
 }

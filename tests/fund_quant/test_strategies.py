@@ -28,7 +28,7 @@ class TestStrategyRegistry:
 
     def test_selection_aurora_adapters_registered(self):
         """多因子和指数选基也必须有统一 Aurora registry 入口。"""
-        from core.strategy import StrategyRegistry as AuroraRegistry
+        from backend.core.strategy import StrategyRegistry as AuroraRegistry
         import backend.fund_quant.adapter as _adapter  # noqa: F401
 
         assert AuroraRegistry.get("multi_factor_aurora") is not None
@@ -335,7 +335,7 @@ class TestAuroraRatingEnhanced:
         from datetime import date, timedelta
 
         _sys.path.insert(0, "backend")
-        from core import (
+        from backend.core import (
             BacktestConfig, BacktestEngine,
             FundNavPoint, T1ExecutionEngine, StrategyRegistry,
             NoCost,
@@ -583,7 +583,7 @@ class TestP0AllocationStrategies:
     _sys.path.insert(0, "backend")  # noqa: E402 — 暴露 core 包（与 test_aurora_etf_rotation 一致）
 
     def test_p0_registered(self):
-        from core.strategy import StrategyRegistry
+        from backend.core.strategy import StrategyRegistry
         import backend.fund_quant.adapter  # 触发注册
         reg = StrategyRegistry.list_all()
         assert "dynamic_risk_parity_aurora" in reg
@@ -677,7 +677,7 @@ class TestP0AllocationStrategies:
     def test_trend_following_liquidates_existing_positions(self):
         """趋势转弱时应发出平仓信号，而非因空权重直接跳过。"""
         from backend.fund_quant.adapter import AuroraTrendFollowing
-        from core.signal import Direction, Position
+        from backend.core.signal import Direction, Position
 
         s = AuroraTrendFollowing()
         s.params.update({"lookback_days": 20, "rebalance_threshold": 0.0})

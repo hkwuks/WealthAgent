@@ -618,6 +618,24 @@ class BacktestEngine:
     def set_risk(self, risk: Any):
         self._risk = risk
 
+    def run_sessions(self, sessions, execute, *, decide=None):
+        """Drive target-weight strategies against a market-specific execution adapter."""
+        if decide is None:
+            if self._strategy is None:
+                raise RuntimeError("Strategy not set")
+            self._strategy.on_init(StrategyContext(self._event_bus or EventBus()))
+            decide = self._strategy.on_session
+        for session in sessions:
+            execute(session, lambda: decide(session))
+
+    @staticmethod
+    def advance_session(execute, submit, weights):
+        """Settle and mark a session before making its target executable."""
+        execute()
+        targets = weights() if callable(weights) else weights
+        if targets is not None:
+            submit(targets)
+
     def run(self) -> BacktestReport:
         """事件循环 — 驱动策略回测"""
         from .risk import RiskPipeline, RiskLevel, RiskContext

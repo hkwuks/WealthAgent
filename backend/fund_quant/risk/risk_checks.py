@@ -11,8 +11,8 @@ from __future__ import annotations
 from datetime import datetime, date
 from typing import Optional
 
-from core import RiskCheck, RiskContext, RiskVerdict, RiskLevel, Signal, Direction
-from core.style_drift import StyleDriftDetector
+from backend.core import RiskCheck, RiskContext, RiskVerdict, RiskLevel, Signal, Direction
+from backend.core.style_drift import StyleDriftDetector
 
 
 # ═══════════════════════════════════════════════════════════════

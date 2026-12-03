@@ -10,9 +10,9 @@ from __future__ import annotations
 import sys
 from datetime import date, timedelta
 
-from core import BacktestEngine, BacktestConfig, FundNavPoint, T1ExecutionEngine
-from core.backtest import NoCost
-from core.strategy import StrategyRegistry
+from backend.core import BacktestEngine, BacktestConfig, FundNavPoint, T1ExecutionEngine
+from backend.core.backtest import NoCost
+from backend.core.strategy import StrategyRegistry
 
 import backend.fund_quant.adapter as _adapter  # noqa: F401  # trigger strategy registration
 from backend.fund_quant.adapter import FundCostModelAdapter

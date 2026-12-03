@@ -12,7 +12,7 @@ def _make_points(codes, n_days, trend_map):
 
     返回按 (date, fund_code) 排序的 FundNavPoint 列表
     """
-    from core import FundNavPoint
+    from backend.core import FundNavPoint
 
     points = []
     d0 = date(2021, 1, 4)
@@ -29,8 +29,8 @@ def _make_points(codes, n_days, trend_map):
 
 def _run_engine(points, initial_capital=100000, params=None):
     """用 AuroraCore BacktestEngine + T1ExecutionEngine 跑 etf_rotation_aurora"""
-    from core import BacktestEngine, BacktestConfig, T1ExecutionEngine
-    from core.strategy import StrategyRegistry
+    from backend.core import BacktestEngine, BacktestConfig, T1ExecutionEngine
+    from backend.core.strategy import StrategyRegistry
 
     import backend.fund_quant.adapter as _adapter  # noqa: F401 触发策略注册
 
@@ -53,7 +53,7 @@ class TestAuroraEtfRotation:
 
     def test_registered(self):
         """策略已注册到 AuroraCore registry"""
-        from core.strategy import StrategyRegistry
+        from backend.core.strategy import StrategyRegistry
         import backend.fund_quant.adapter as _adapter  # noqa: F401
         assert StrategyRegistry.get("etf_rotation_aurora") is not None
 
@@ -97,8 +97,8 @@ class TestAuroraEtfRotation:
 
 def _run_all_weather_engine(points, initial_capital=100000, params=None):
     """用 AuroraCore 引擎跑 all_weather_aurora"""
-    from core import BacktestEngine, BacktestConfig, T1ExecutionEngine
-    from core.strategy import StrategyRegistry
+    from backend.core import BacktestEngine, BacktestConfig, T1ExecutionEngine
+    from backend.core.strategy import StrategyRegistry
 
     import backend.fund_quant.adapter as _adapter  # noqa: F401
 
@@ -121,7 +121,7 @@ class TestAllWeatherAurora:
 
     def test_registered(self):
         """all_weather_aurora 已注册到 AuroraCore registry"""
-        from core.strategy import StrategyRegistry
+        from backend.core.strategy import StrategyRegistry
         import backend.fund_quant.adapter as _adapter  # noqa: F401
         assert StrategyRegistry.get("all_weather_aurora") is not None
 
@@ -148,9 +148,9 @@ class TestAuroraBacktestExecution:
 
     def test_multifund_order_fills_on_its_next_nav(self):
         """多基金订单必须在标的基金下一交易日净值成交。"""
-        from core import BacktestEngine, BacktestConfig, FundNavPoint, T1ExecutionEngine
-        from core.signal import Direction, Signal
-        from core.strategy import Strategy
+        from backend.core import BacktestEngine, BacktestConfig, FundNavPoint, T1ExecutionEngine
+        from backend.core.signal import Direction, Signal
+        from backend.core.strategy import Strategy
 
         class BuyAOnce(Strategy):
             name = "buy_a_once"
@@ -176,8 +176,8 @@ class TestAuroraBacktestExecution:
 
     def test_multifund_equity_curve_has_one_point_per_date(self):
         """多基金回测权益曲线只能按交易日记录。"""
-        from core import BacktestEngine, BacktestConfig, FundNavPoint, T1ExecutionEngine
-        from core.strategy import Strategy
+        from backend.core import BacktestEngine, BacktestConfig, FundNavPoint, T1ExecutionEngine
+        from backend.core.strategy import Strategy
 
         class NoTrade(Strategy):
             def on_data(self, data):
@@ -198,8 +198,8 @@ class TestAuroraBacktestExecution:
 
     def test_t1_engine_rejects_buy_beyond_available_cash(self):
         """基金 T+1 撮合不得将现金余额买成负数。"""
-        from core import FundNavPoint, T1ExecutionEngine
-        from core.signal import Direction, Signal
+        from backend.core import FundNavPoint, T1ExecutionEngine
+        from backend.core.signal import Direction, Signal
 
         execution = T1ExecutionEngine(confirmation_delay=0)
         execution.set_capital(100)
@@ -215,9 +215,9 @@ class TestAuroraBacktestExecution:
     def test_rebalance_sells_only_excess_weight(self):
         """超配调仓只能卖出目标差额，不能清仓。"""
         import backend.fund_quant.adapter as _adapter  # noqa: F401
-        from core import Position
-        from core.signal import Direction
-        from core.strategy import StrategyRegistry
+        from backend.core import Position
+        from backend.core.signal import Direction
+        from backend.core.strategy import StrategyRegistry
 
         strategy = StrategyRegistry.get("risk_parity_aurora")()
         strategy.params["rebalance_threshold"] = 0
@@ -301,8 +301,8 @@ class TestAuroraBacktestExecution:
         assert sum(weights.values()) == pytest.approx(1.0, abs=1e-4)
     def test_fund_risk_checks_use_backtest_as_of_date(self):
         """基金历史回测风控不得使用机器当前日期。"""
-        from core import RiskContext, Signal
-        from core.signal import Direction
+        from backend.core import RiskContext, Signal
+        from backend.core.signal import Direction
         from backend.fund_quant.risk.risk_checks import CooldownCheck, MinHoldingCheck
 
         ctx = RiskContext(extra={"as_of_date": date(2024, 1, 10)})
