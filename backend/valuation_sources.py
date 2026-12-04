@@ -127,7 +127,7 @@ class DomesticIndexPEAPI:
         "399967": "中证军工", "399997": "中证白酒",
         "399975": "中证证券", "399808": "中证新能源",
         "000932": "中证消费", "000933": "中证医药",
-        "931632": "中证黄金股", "399989": "中证医疗",
+        "931238": "中证沪深港黄金产业股票指数", "399989": "中证医疗",
         "000934": "中证信息", "399005": "中小板指", "399303": "国证2000",
     }
 
@@ -239,7 +239,7 @@ class OverseasIndexPEAPI:
     1. multpl 真实PE（标普500，月度回1871年）
     2. 乐咕真实PE（恒生指数，月度回1973年）
     3. 标普500 PE 近似（纳指/DAX，全球权益估值联动）
-    4. yfinance 价格分位（最终兜底）
+    4. 其他海外指数可用 yfinance 价格分位，标普500缺失时保持暂无。
     """
 
     def __init__(self):
@@ -252,14 +252,18 @@ class OverseasIndexPEAPI:
         if cached is not None:
             return cached
         result = {}
-        # 兜底链
         if index_code == "sp500":
-            result = self._fetch_multpl() or {}
+            result = self._fetch_multpl() or {
+                "index_code": "sp500", "index_name": "标普500",
+                "pe_value": None, "pe_percentile": None, "source": "sp500_pe_unavailable",
+            }
+            self._cache.set(cache_key, result)
+            return result
         if not result and index_code == "hsi":
             result = self._fetch_legulegu_hsi() or {}
         if not result and index_code in ("nasdaq", "nasdaq100", "dax"):
-            sp500_data = self._fetch_multpl()
-            if sp500_data:
+            sp500_data = self.get_signal("sp500")
+            if sp500_data.get("pe_percentile") is not None:
                 result = {
                     "index_code": index_code,
                     "index_name": GLOBAL_INDEX_MAPPING.get(index_code, {}).get("name", index_code),
@@ -284,24 +288,31 @@ class OverseasIndexPEAPI:
             resp = requests.get(
                 "https://www.multpl.com/s-p-500-pe-ratio/table/by-month",
                 headers={"User-Agent": "Mozilla/5.0"},
-                timeout=20,
+                timeout=6,
             )
             if resp.status_code != 200:
                 return {}
             trs = re.findall(r"<tr[^>]*>(.*?)</tr>", resp.text, re.S)
-            vals = []
+            values = {}
             for tr in trs[1:]:
                 cells = re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)
                 if len(cells) >= 2:
+                    day = html_lib.unescape(re.sub(r"<[^>]+>", "", cells[0])).strip()
                     v = html_lib.unescape(re.sub(r"<[^>]+>", "", cells[1])).replace("†", "").strip()
                     try:
-                        vals.append(float(v))
+                        day = datetime.strptime(day, "%b %d, %Y").date()
+                        value = float(v)
+                        if 0 < value < float("inf") and day <= datetime.now().date():
+                            values[day] = value
                     except ValueError:
                         pass
-            if len(vals) < 120:
+            if len(values) < 120:
                 return {}
-            cur = vals[0]
-            recent = vals[:LOOKBACK_MONTHS]
+            dates = sorted(values, reverse=True)
+            if (datetime.now().date() - dates[0]).days > 62:
+                return {}
+            cur = values[dates[0]]
+            recent = [values[day] for day in dates[:LOOKBACK_MONTHS]]
             pct = sum(1 for v in recent if v < cur) / len(recent) * 100
             return {
                 "index_code": "sp500",
@@ -464,16 +475,18 @@ class ValuationSignalService:
         elif tracking_index:
             pe_data = self.domestic_api.get_signal(tracking_index)
             # 黄金股PE失败时回退到金价分位
-            if not pe_data and tracking_index == "931632":
+            if not pe_data and tracking_index == "931238":
                 gold_data = self.gold_api.get_signal()
                 if gold_data:
-                    gold_data["index_code"] = "931632"
+                    gold_data["index_code"] = "931238"
                     gold_data["index_name"] = "中证黄金股(参考金价)"
                     gold_data["source"] = "gold_price"
                     pe_data = gold_data
 
         if not pe_data:
             return {}
+        if pe_data.get("source") == "sp500_pe_unavailable":
+            return pe_data
 
         # 生成定投信号
         signal = compute_signal(pe_data.get("pe_percentile"))

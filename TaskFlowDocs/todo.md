@@ -22,3 +22,18 @@
 - Goal: 修复基金池持久化、策略跟踪中断和启动端口冲突
 - Task: `TaskFlowDocs/achieved/2026-12-04-system-reliability/`
 - Next action: None — completed and archived.
+
+## 补齐指数批量查询与同标的多源行情兜底
+
+- ID: TF-20261204-fe078f
+- Status: in_progress
+- Priority: normal
+- Owner: Unknown
+- Source: 系统检查和用户明确要求补充行情源
+- Kind: defect
+- Added: 2026-12-04
+- Updated: 2026-12-04
+- Goal: 补齐指数批量查询与同标的多源行情兜底
+- Task: `TaskFlowDocs/2026-12-04-market-data-sources/`
+- Initial files: plan.md=19697d62f0c63497dbfcb553b4d47f80129f49c7fdad4dec35143d000a57033b prd.md=94bdc944e75708ab01635251614ca41350e274a8635e988161699be26aa9b0af
+- Next action: Submit PR and monitor checks.

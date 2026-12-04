@@ -64,8 +64,11 @@ class DataCacheService:
 
     # ── 历史价格持久化（保留，是数据而非缓存）──
 
-    async def save_price_history(self, code: str, price: float, data_type: str = "index"):
+    async def save_price_history(
+        self, code: str, price: float, data_type: str = "index", *, observed_at: Optional[datetime] = None,
+    ):
         """保存价格到历史记录"""
+        observed_at = observed_at or datetime.now()
         async with self._price_lock:
             try:
                 history_data = await self._load_price_history_from_file()
@@ -73,22 +76,24 @@ class DataCacheService:
                 if key not in history_data:
                     history_data[key] = []
 
-                today = datetime.now().strftime("%Y-%m-%d")
-                now_iso = datetime.now().isoformat()
+                quote_day = observed_at.date()
+                quote_time = observed_at.isoformat()
 
                 existing_index = None
                 for i, item in enumerate(history_data[key]):
-                    item_date = datetime.fromisoformat(item["timestamp"]).strftime("%Y-%m-%d")
-                    if item_date == today:
+                    item_time = datetime.fromisoformat(item["timestamp"])
+                    if item_time.date() == quote_day:
+                        if item_time.timestamp() > observed_at.timestamp():
+                            return
                         existing_index = i
                         break
 
                 if existing_index is not None:
                     history_data[key][existing_index]["price"] = price
-                    history_data[key][existing_index]["timestamp"] = now_iso
+                    history_data[key][existing_index]["timestamp"] = quote_time
                 else:
                     history_data[key].append({
-                        "timestamp": now_iso,
+                        "timestamp": quote_time,
                         "price": price
                     })
 

@@ -72,14 +72,16 @@ ETF_INDEX_MAPPING = {
     "510880": "000922",  # 华泰柏瑞红利 ETF
     # 黄金
     "518880": "au",  # 华安黄金 ETF
+    "518800": "au",  # 国泰黄金 ETF
     "159934": "au",  # 易方达黄金 ETF
     # 港股相关
-    "513330": "hsi",  # 华夏恒生互联网 ETF
-    "513180": "hsi",  # 华夏恒生 ETF
-    "513370": "sp_hkconnect",  # 标普港股通低波红利 ETF
+    "513330": "hsi_internet",  # 华夏恒生互联网科技业 ETF
+    "513180": "hstech",  # 华夏恒生科技 ETF
     "513020": "hk_tech",  # 国泰中证港股通科技 ETF
+    "513010": "hstech",  # 易方达恒生科技 ETF
     # 美股相关
     "513100": "nasdaq100",  # 国泰纳斯达克 100ETF
+    "159941": "nasdaq100",  # 广发纳斯达克 100 ETF
     "513500": "sp500",  # 博时标普 500ETF
     # 德国 DAX
     "513030": "dax",  # 华安德国 DAX ETF
@@ -92,11 +94,15 @@ ETF_INDEX_MAPPING = {
     "159992": "399989",  # 银华中证医疗 ETF
     "512170": "399989",  # 华宝中证医疗 ETF
     # 黄金股
-    "159562": "931632",  # 国泰黄金股 ETF
+    "159562": "931238",  # 华夏黄金股 ETF
+    "517400": "931238",  # 国泰黄金股 ETF
     # 恒生红利
-    "513130": "hshk_dividend",  # 恒生港股通高股息 ETF
+    "513130": "hstech",  # 恒生科技 ETF
     # 恒生红利低波
-    "513210": "hshk_dividend",  # 易方达恒生红利低波 ETF
+    "513210": "hsi",  # 易方达恒生 ETF
+    "513660": "hsi",  # 华夏恒生 ETF
+    "159920": "hsi",  # 华夏恒生 ETF
+    "159545": "hshylv",  # 易方达恒生港股通红利低波 ETF
     # 标普 A 股大盘红利低波
     "515450": "sp_china_a_dividend",  # 南方标普中国 A 股大盘红利低波 50ETF
 }
@@ -136,16 +142,15 @@ ETF_LINKING_MAPPING = {
     "001051": "510050",  # 华夏上证 50ETF 联接 A
     "005739": "510050",  # 华夏上证 50ETF 联接 C
     # 恒生 ETF 联接
-    "000071": "513180",  # 华夏恒生 ETF 联接 A
-    "000072": "513180",  # 华夏恒生 ETF 联接 C
+    "000071": "159920",  # 华夏恒生 ETF 联接 A
+    "006381": "159920",  # 华夏恒生 ETF 联接 C
     # 注意：019260/019261 富国恒生红利 ETF 联接实际跟踪"恒生港股通高股息低波动指数"
     # 市场上没有富国恒生红利 ETF，该基金是普通指数基金，不是 ETF 联接基金
     # 已移除映射，让其作为普通指数基金使用跟踪指数进行估值
     # "019260": "513180",  # 移除：富国恒生红利 ETF 联接 A（映射错误，513180 跟踪恒生指数而非恒生红利指数）
     # "019261": "513180",  # 移除：富国恒生红利 ETF 联接 C
     # 纳指 100 联接
-    "000834": "513100",  # 广发纳斯达克 100ETF 联接 A
-    "006479": "513100",  # 广发纳斯达克 100ETF 联接 C
+    "006479": "159941",  # 广发纳斯达克 100ETF 联接 C
     # 标普 500 联接
     "003720": "513500",  # 博时标普 500ETF 联接 A
     "003721": "513500",  # 博时标普 500ETF 联接 C
@@ -159,9 +164,9 @@ ETF_LINKING_MAPPING = {
     # 德国 DAX 联接
     "000614": "513030",  # 华安德国 (DAX) 联接 A
     # 黄金 ETF 联接
-    "000218": "518880",  # 国泰黄金 ETF 联接 A
-    "000217": "518880",  # 国泰黄金 ETF 联接 C
-    "021674": "159562",  # 国泰黄金股 ETF 联接 C
+    "000218": "518800",  # 国泰黄金 ETF 联接 A
+    "004253": "518800",  # 国泰黄金 ETF 联接 C
+    "021674": "517400",  # 国泰黄金股 ETF 联接 C
     # 中证白酒/消费
     "001632": "519908",  # 华夏消费升级混合 A (参考消费指数)
     # 医疗 ETF 联接 - 华宝医疗 ETF 联接对应华宝医疗 ETF(512170)
@@ -180,8 +185,8 @@ ETF_LINKING_MAPPING = {
     "008164": "515450",  # 南方标普中国 A 股大盘红利低波 50ETF 联接 C
     "008163": "515450",  # 南方标普中国 A 股大盘红利低波 50ETF 联接 A
     # 恒生红利低波 ETF 联接
-    "021457": "513210",  # 易方达恒生红利低波 ETF 联接 A
-    "021458": "513210",  # 易方达恒生红利低波 ETF 联接 C
+    "021457": "159545",  # 易方达恒生红利低波 ETF 联接 A
+    "021458": "159545",  # 易方达恒生红利低波 ETF 联接 C
     # 港股通 ETF 联接
     "021031": "159369",  # 汇添富国证港股通创新药 ETF 发起式联接 C
     "021030": "159369",  # 汇添富国证港股通创新药 ETF 发起式联接 A
@@ -284,10 +289,10 @@ class FundValuationService:
             if "红利" in fund_name_lower:
                 return None  # 不作为 ETF 联接基金，作为普通指数基金处理
             if fund_company == "华夏":
-                return "513180"  # 华夏恒生 ETF
+                return "513660"  # 华夏恒生 ETF
             if fund_company == "易方达":
-                return "513210"  # 易方达恒生红利低波 ETF
-            return "513180"  # 默认恒生 ETF
+                return "513210"  # 易方达恒生 ETF
+            return None
 
         # 标普中国 A 股大盘红利低波联接
         if "标普" in fund_name_lower and "红利低波" in fund_name_lower:
@@ -298,8 +303,8 @@ class FundValuationService:
         # 纳指 100 联接
         if "纳斯达克" in fund_name_lower or "纳指" in fund_name_lower:
             if fund_company == "广发":
-                return "513100"  # 广发纳斯达克 100ETF
-            return "513100"
+                return "159941"  # 广发纳斯达克 100ETF
+            return None
 
         # 标普 500 联接
         if "标普" in fund_name_lower:
@@ -310,7 +315,7 @@ class FundValuationService:
         # 黄金 ETF 联接
         if "黄金" in fund_name_lower and "ETF" in fund_name_upper:
             if fund_company == "国泰":
-                return "518880"  # 国泰黄金 ETF
+                return "518800"  # 国泰黄金 ETF
             if fund_company == "华安":
                 return "518880"  # 华安黄金 ETF
             if fund_company == "易方达":
@@ -469,8 +474,10 @@ class FundValuationService:
         """
         获取指数实时数据（复用 market_data_service）
         """
-        data = await market_data_service.get_index_realtime_data(index_code)
+        data = await market_data_service.get_index_market_quote(index_code)
         if data:
+            if data.get("quote_type") == "close" and data.get("quote_date") != datetime.now().date().isoformat():
+                return None
             data["timestamp"] = datetime.now().isoformat()
         return data
 
@@ -597,8 +604,8 @@ class FundValuationService:
             ("日经 225", "nikkei"),
             ("日经", "nikkei"),
             # 黄金相关
-            ("黄金股 ETF", "931632"),
-            ("黄金股", "931632"),
+            ("黄金股 ETF", "931238"),
+            ("黄金股", "931238"),
             ("黄金 ETF", "au"),
             ("黄金", "au"),
             # 国内宽基指数

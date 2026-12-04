@@ -830,7 +830,6 @@ tr:hover { background: var(--bg-tertiary); }
 }
 
 /* ═══ 市场数据 ═══ */
-.market-data-container { max-width: 1400px; }
 
 .market-tabs {
   display: flex; gap: 2px;

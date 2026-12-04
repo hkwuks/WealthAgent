@@ -242,7 +242,7 @@ class FundManagerUI {
     // 估值分位显示
     const pePercentileDisplay = fund.pe_percentile != null
       ? this.renderPercentileBadge(fund.pe_percentile, fund.pe_value, fund.index_name)
-      : this.renderPercentileNa();
+      : this.renderPercentileNa(fund);
     const pePercentileTitle = fund.pe_percentile != null
       ? `${fund.index_name || '指数'} 当前 PE ${fund.pe_value != null ? fund.pe_value.toFixed(2) : '--'}，历史分位 ${fund.pe_percentile.toFixed(1)}%`
       : this.getPercentileNaTitle(fund);
@@ -376,11 +376,13 @@ class FundManagerUI {
     return '暂无指数估值分位数据';
   }
 
-  private renderPercentileNa(): string {
-    return `<span class="badge badge-secondary" style="font-size: 11px; opacity: 0.7;">不适用</span>`;
+  private renderPercentileNa(fund: Fund): string {
+    const label = fund.signal_source === 'sp500_pe_unavailable' ? '暂无' : '不适用';
+    return `<span class="badge badge-secondary" style="font-size: 11px; opacity: 0.7;">${label}</span>`;
   }
 
   private getPercentileNaTitle(fund: Fund): string {
+    if (fund.signal_source === 'sp500_pe_unavailable') return '标普500同口径的市盈率及历史分位暂无';
     return this.getPercentileNaReason(fund);
   }
 
@@ -678,7 +680,8 @@ class FundManagerUI {
                 fund.nav_date = result.nav_date;
               }
               // 更新估值分位数据
-              if (result.pe_percentile != null) {
+              const sp500PeUnavailable = result.signal_source === 'sp500_pe_unavailable';
+              if (result.pe_percentile != null || sp500PeUnavailable) {
                 fund.pe_percentile = result.pe_percentile;
                 fund.pe_value = result.pe_value;
                 fund.pb_percentile = result.pb_percentile;
@@ -687,7 +690,7 @@ class FundManagerUI {
                 fund.index_name = result.index_name;
               }
               // 更新定投信号
-              if (result.valuation_signal) {
+              if (result.valuation_signal || sp500PeUnavailable) {
                 fund.valuation_signal = result.valuation_signal;
                 fund.signal_action = result.signal_action;
                 fund.signal_source = result.signal_source;

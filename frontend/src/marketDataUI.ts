@@ -5,30 +5,51 @@ import type { MarketData } from './types';
 
 const isDarkMode = () => document.body.classList.contains('dark-mode') || window.matchMedia('(prefers-color-scheme: dark)').matches;
 
-// ===== localStorage 持久缓存 =====
 const LOCAL_CACHE_PREFIX = 'fund_val_market_';
-const LOCAL_CACHE_TTL_KEY = 'fund_val_market_cache_ttl';
-const DEFAULT_LOCAL_TTL = 120_000; // 2 分钟
+const MARKET_VIEW_TIMEOUT = 10_000;
+const MARKET_TIMEOUT_MESSAGE = '本次查询超时';
 
-function loadPersistentCache(code: string): any | null {
+type IndexQuote = MarketData & { source?: string; fallback_from?: string };
+type IndexStreamRequest = 'getIndexBatchStream' | 'getGlobalIndexBatchStream';
+
+interface PendingIndexCard {
+  card: HTMLDivElement;
+  name: string;
+  previous?: IndexQuote;
+}
+
+interface CachedQuote {
+  data: IndexQuote;
+  ts: number;
+  ttl: number;
+}
+
+function isUsableQuote(data: IndexQuote | undefined): data is IndexQuote {
+  return Boolean(data && Number.isFinite(data.price) && data.price > 0
+    && !data.fallback_from && data.source !== 'chinabond_estimate');
+}
+
+function loadPersistentCache(code: string): CachedQuote | null {
   try {
     const raw = localStorage.getItem(LOCAL_CACHE_PREFIX + code);
     if (!raw) return null;
-    const entry = JSON.parse(raw);
-    if (Date.now() - entry.ts < entry.ttl) return entry.data;
-    localStorage.removeItem(LOCAL_CACHE_PREFIX + code);
-  } catch { /* ignore corrupt cache */ }
-  return null;
+    const entry: CachedQuote | null = JSON.parse(raw);
+    if (code === 'ftse_cashflow' && entry?.data
+        && (/A50/i.test(entry.data.name ?? '') || /^(?:\^?FTAI|a50)$/i.test(entry.data.code ?? ''))) {
+      localStorage.removeItem(LOCAL_CACHE_PREFIX + code);
+      return null;
+    }
+    return entry && isUsableQuote(entry.data) ? entry : null;
+  } catch {
+    return null;
+  }
 }
 
-function savePersistentCache(code: string, data: any, ttl?: number) {
+function savePersistentCache(code: string, data: IndexQuote, ttl: number) {
   try {
-    const cacheTtl = ttl ?? parseInt(localStorage.getItem(LOCAL_CACHE_TTL_KEY) || String(DEFAULT_LOCAL_TTL), 10);
-    localStorage.setItem(LOCAL_CACHE_PREFIX + code, JSON.stringify({ data, ts: Date.now(), ttl: cacheTtl }));
-  } catch { /* quota exceeded — ignore */ }
+    localStorage.setItem(LOCAL_CACHE_PREFIX + code, JSON.stringify({ data, ts: Date.now(), ttl }));
+  } catch { /* localStorage can be unavailable or full */ }
 }
-
-// =====
 
 interface CacheConfig {
   ttl: number; // 缓存时间（毫秒）
@@ -61,33 +82,14 @@ class MarketDataUI {
   init(container: HTMLDivElement) {
     this.container = container;
     this.render();
-    this.setupLazyLoading();
   }
 
-  /** 当标签页被激活时调用（用于刷新后标签保持等场景） */
+  /** 当市场标签页打开或再次激活时检查缓存。 */
   onActivated() {
     if (!this.isDataLoaded) {
-      this.loadSupportedIndices();
-    }
-  }
-
-  private setupLazyLoading() {
-    // 监听标签切换事件，当切换到市场数据标签页时加载数据
-    const marketDataTabButton = document.querySelector<HTMLButtonElement>('.tab-button[data-tab="market-data"]');
-    if (marketDataTabButton) {
-      marketDataTabButton.addEventListener('click', () => {
-        if (!this.isDataLoaded) {
-          this.loadSupportedIndices();
-        }
-      });
-    }
-
-    // 检查当前是否已经在市场数据标签页（直接刷新页面的情况）
-    const marketDataContainer = document.getElementById('market-data-container');
-    if (marketDataContainer && marketDataContainer.classList.contains('active')) {
-      if (!this.isDataLoaded) {
-        this.loadSupportedIndices();
-      }
+      void this.loadSupportedIndices();
+    } else if (this.currentTab === 'indices' && this.abortControllers.length === 0) {
+      void this.renderIndices();
     }
   }
 
@@ -291,25 +293,18 @@ class MarketDataUI {
     return `${ms / 60000}分钟`;
   }
 
-  // 处理刷新按钮点击
   private async handleRefresh() {
-    // 清除前端缓存（内存 + localStorage）
     this.cache.clear();
-    this.marketData = {};
-    this.isDataLoaded = false;
-    // 清除所有持久缓存
-    for (let i = localStorage.length - 1; i >= 0; i--) {
-      const key = localStorage.key(i);
-      if (key?.startsWith(LOCAL_CACHE_PREFIX)) localStorage.removeItem(key);
-    }
-
     toast.success('正在刷新数据...');
-
-    // 重新加载数据（强制刷新，跳过缓存检查）
-    await this.loadSupportedIndices(true);
+    if (this.supportedIndices) {
+      await this.renderIndices(true);
+    } else {
+      await this.loadSupportedIndices(true);
+    }
   }
 
   private async loadSupportedIndices(forceRefresh: boolean = false) {
+    const deadline = performance.now() + MARKET_VIEW_TIMEOUT;
     try {
       // 检查缓存
       if (!forceRefresh) {
@@ -318,29 +313,30 @@ class MarketDataUI {
           console.log('使用缓存的指数列表:', cached);
           this.supportedIndices = cached;
           this.isDataLoaded = true;
-          this.renderIndices(forceRefresh);
+          await this.renderIndices(forceRefresh, deadline);
           return;
         }
       }
 
       console.log('正在请求指数列表...');
-      const response = await api.getSupportedIndices();
-      console.log('指数列表响应:', response);
-      if (response && response.success) {
-        this.supportedIndices = response.data;
-        this.isDataLoaded = true;
-        // 缓存数据
-        this.setCachedData('supportedIndices', response.data);
-        this.renderIndices(forceRefresh);
-      } else {
-        console.error('获取指数列表失败:', response);
-      }
+      const response = await api.getSupportedIndices(Math.max(0, deadline - performance.now()));
+      if (!response?.success) throw new Error('获取指数列表失败');
+      this.supportedIndices = response.data;
+      this.isDataLoaded = true;
+      this.setCachedData('supportedIndices', response.data);
+      await this.renderIndices(forceRefresh, deadline);
     } catch (error) {
       console.error('加载支持的指数列表失败', error);
+      if (!this.supportedIndices) {
+        const message = performance.now() >= deadline ? '指数列表查询超时' : '指数列表暂不可用';
+        for (const grid of this.container.querySelectorAll('#domestic-indices, #global-indices')) {
+          grid.innerHTML = `<p class="error-message">${message}</p>`;
+        }
+      }
     }
   }
 
-  private async renderIndices(forceRefresh: boolean = false) {
+  private async renderIndices(forceRefresh = false, deadline = performance.now() + MARKET_VIEW_TIMEOUT) {
     console.log('renderIndices 被调用, supportedIndices:', this.supportedIndices);
     if (!this.supportedIndices) {
       console.log('supportedIndices 为空，不渲染');
@@ -391,8 +387,8 @@ class MarketDataUI {
 
     // 并行加载国内和海外指数（SSE流式支持真正的并行）
     await Promise.all([
-      this.loadDomesticIndicesBatched(domesticCodes, domesticIndexMap, domesticIndicesContainer, forceRefresh),
-      this.loadGlobalIndicesBatched(globalCodes, globalIndexMap, globalIndicesContainer, forceRefresh)
+      this.loadIndicesBatched(domesticCodes, domesticIndexMap, domesticIndicesContainer, 'getIndexBatchStream', forceRefresh, deadline),
+      this.loadIndicesBatched(globalCodes, globalIndexMap, globalIndicesContainer, 'getGlobalIndexBatchStream', forceRefresh, deadline)
     ]);
   }
 
@@ -409,244 +405,159 @@ class MarketDataUI {
     console.log(`加载进度: ${this.loadedCount}/${this.totalCount} (${progress}%)`);
   }
 
-  // 使用 SSE 流式加载国内指数
-  private async loadDomesticIndicesBatched(
+  private async loadIndicesBatched(
     codes: string[],
     indexMap: Record<string, string>,
     container: Element | null,
-    forceRefresh = false
+    request: IndexStreamRequest,
+    forceRefresh: boolean,
+    deadline = performance.now() + MARKET_VIEW_TIMEOUT,
   ) {
-    if (codes.length === 0 || !container) return;
+    if (!container || codes.length === 0) return;
 
-    // 过滤出需要网络请求的代码（优先走 localStorage 持久缓存）
-    const toFetch: string[] = [];
-    const codeElements: Record<string, HTMLElement> = {};
-
+    const pending = new Map<string, PendingIndexCard>();
     for (const code of codes) {
-      const cached = !forceRefresh ? loadPersistentCache(code) : null;
+      const cached = loadPersistentCache(code);
+      const age = cached ? Date.now() - cached.ts : NaN;
+      const fresh = !forceRefresh && cached && age >= 0 && age < cached.ttl;
+      const card = document.createElement('div');
       if (cached) {
-        this.marketData[code] = cached;
-        const card = document.createElement('div');
-        card.className = 'index-card';
-        card.innerHTML = this.renderIndexCard(cached);
-        card.addEventListener('click', () => this.showMarketDetails(cached, 'indices'));
-        container.appendChild(card);
-        codeElements[code] = card;
-        this.updateLoadingProgress();
+        this.showIndexQuote(card, code, cached.data, fresh ? undefined : '更新中 · 上次有效报价');
       } else {
-        toFetch.push(code);
-        const el = document.createElement('div');
-        el.className = 'index-card loading';
-        el.innerHTML = `
-          <h4>${indexMap[code]}</h4>
-          <p class="code">${code}</p>
-          <div class="loading-indicator">
-            <div class="loading-spinner-small"></div>
-            <span>加载中...</span>
-          </div>
-        `;
-        container.appendChild(el);
-        codeElements[code] = el;
-        this.updateLoadingProgress();
+        this.showIndexLoading(card, code, indexMap[code]);
       }
+      container.appendChild(card);
+      if (!fresh) pending.set(code, { card, name: indexMap[code], previous: cached?.data });
+      this.updateLoadingProgress();
     }
 
-    if (toFetch.length === 0) return;
-
-    // 创建 AbortController 用于取消请求
-    const controller = new AbortController();
-    this.abortControllers.push(controller);
-
-    // 使用 SSE 流式获取数据
-    return new Promise<void>((resolve, reject) => {
-      api.getIndexBatchStream(codes, {
-        onIndex: (result) => {
-          const { code, success, data } = result;
-          const element = codeElements[code];
-          if (!element) return;
-
-          if (success && data) {
-            this.marketData[code] = data;
-            savePersistentCache(code, data);
-            // 替换为成功卡片
-            const newElement = document.createElement('div');
-            newElement.className = 'index-card';
-            newElement.innerHTML = this.renderIndexCard(data);
-            newElement.addEventListener('click', () => {
-              this.showMarketDetails(data, 'indices');
-            });
-            element.replaceWith(newElement);
-            codeElements[code] = newElement;
-          } else {
-            // 替换为错误卡片
-            const newElement = document.createElement('div');
-            newElement.className = 'index-card error';
-            newElement.innerHTML = `
-              <h4>${indexMap[code]}</h4>
-              <p class="code">${code}</p>
-              <p class="error-message">⚠️ 获取数据失败</p>
-            `;
-            element.replaceWith(newElement);
-            codeElements[code] = newElement;
-          }
-        },
-        onProgress: (progress) => {
-          console.log(`国内指数加载进度: ${progress.current}/${progress.total}, 成功: ${progress.successCount}, 失败: ${progress.failedCount}`);
-        },
-        onComplete: (summary) => {
-          console.log(`国内指数加载完成: 总计 ${summary.total}, 成功: ${summary.successCount}, 失败: ${summary.failedCount}`);
-          // 从列表中移除已完成的 controller
-          const index = this.abortControllers.indexOf(controller);
-          if (index > -1) {
-            this.abortControllers.splice(index, 1);
-          }
-          resolve();
-        },
-        onError: (code, message) => {
-          console.error(`国内指数 ${code} 加载失败:`, message);
-          const element = codeElements[code];
-          if (element) {
-            const newElement = document.createElement('div');
-            newElement.className = 'index-card error';
-            newElement.innerHTML = `
-              <h4>${indexMap[code]}</h4>
-              <p class="code">${code}</p>
-              <p class="error-message">⚠️ 获取数据失败</p>
-            `;
-            element.replaceWith(newElement);
-            codeElements[code] = newElement;
-          }
-        }
-      }, controller.signal).catch(error => {
-        console.error('SSE 流式加载国内指数失败:', error);
-        // 从列表中移除已完成的 controller
-        const index = this.abortControllers.indexOf(controller);
-        if (index > -1) {
-          this.abortControllers.splice(index, 1);
-        }
-        reject(error);
-      });
-    });
+    await this.fetchIndexCards(pending, request, !forceRefresh, deadline);
   }
 
-  // 使用 SSE 流式加载海外指数
-  private async loadGlobalIndicesBatched(
-    codes: string[],
-    indexMap: Record<string, string>,
-    container: Element | null,
-    forceRefresh = false
+  private async fetchIndexCards(
+    pending: Map<string, PendingIndexCard>,
+    request: IndexStreamRequest,
+    useCache: boolean,
+    deadline = performance.now() + MARKET_VIEW_TIMEOUT,
   ) {
-    if (codes.length === 0 || !container) return;
-
-    // 过滤出需要网络请求的代码（优先走 localStorage 持久缓存）
-    const toFetch: string[] = [];
-    const codeElements: Record<string, HTMLElement> = {};
-
-    for (const code of codes) {
-      const cached = !forceRefresh ? loadPersistentCache(code) : null;
-      if (cached) {
-        this.marketData[code] = cached;
-        const card = document.createElement('div');
-        card.className = 'index-card';
-        card.innerHTML = this.renderIndexCard(cached);
-        card.addEventListener('click', () => this.showMarketDetails(cached, 'indices'));
-        container.appendChild(card);
-        codeElements[code] = card;
-        this.updateLoadingProgress();
-      } else {
-        toFetch.push(code);
-        const el = document.createElement('div');
-        el.className = 'index-card loading';
-        el.innerHTML = `
-          <h4>${indexMap[code]}</h4>
-          <p class="code">${code}</p>
-          <div class="loading-indicator">
-            <div class="loading-spinner-small"></div>
-            <span>加载中...</span>
-          </div>
-        `;
-        container.appendChild(el);
-        codeElements[code] = el;
-        this.updateLoadingProgress();
-      }
-    }
-
-    if (toFetch.length === 0) return;
-
-    // 创建 AbortController 用于取消请求
+    if (!pending.size) return;
     const controller = new AbortController();
     this.abortControllers.push(controller);
 
-    // 使用 SSE 流式获取数据
-    return new Promise<void>((resolve, reject) => {
-      api.getGlobalIndexBatchStream(codes, {
-        onIndex: (result) => {
-          const { code, success, data } = result;
-          const element = codeElements[code];
-          if (!element) return;
+    const showFailure = (code: string, message = '暂无可核验行情') => {
+      const item = pending.get(code);
+      if (!item || controller.signal.aborted) return;
+      pending.delete(code);
+      const timedOut = message === MARKET_TIMEOUT_MESSAGE;
+      if (item.previous) {
+        const reason = timedOut ? '更新超时' : '更新失败';
+        this.showIndexQuote(item.card, code, item.previous, `${reason} · 上次有效报价`);
+      } else {
+        item.card.className = 'index-card error';
+        item.card.innerHTML = `
+          <h4>${item.name}</h4>
+          <p class="code">${code}</p>
+        `;
+        const reason = document.createElement('p');
+        reason.className = 'error-message';
+        reason.textContent = message;
+        item.card.appendChild(reason);
+      }
+      if (timedOut) this.enableIndexRetry(code, item, request);
+    };
 
-          if (success && data) {
-            this.marketData[code] = data;
-            savePersistentCache(code, data);
-            // 替换为成功卡片
-            const newElement = document.createElement('div');
-            newElement.className = 'index-card';
-            newElement.innerHTML = this.renderIndexCard(data);
-            newElement.addEventListener('click', () => {
-              this.showMarketDetails(data, 'indices');
-            });
-            element.replaceWith(newElement);
-            codeElements[code] = newElement;
-          } else {
-            // 替换为错误卡片
-            const newElement = document.createElement('div');
-            newElement.className = 'index-card error';
-            newElement.innerHTML = `
-              <h4>${indexMap[code]}</h4>
-              <p class="code">${code}</p>
-              <p class="error-message">⚠️ 获取数据失败</p>
-            `;
-            element.replaceWith(newElement);
-            codeElements[code] = newElement;
+    const expire = () => {
+      pending.forEach((_, code) => showFailure(code, MARKET_TIMEOUT_MESSAGE));
+      controller.abort();
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        expire();
+        return;
+      }
+      timer = setTimeout(expire, remaining);
+      await api[request]([...pending.keys()], {
+        onIndex: ({ code, success, data, message }) => {
+          const item = pending.get(code);
+          if (!item || controller.signal.aborted) return;
+          if (!success || !isUsableQuote(data)) {
+            showFailure(code, message);
+            return;
           }
+          pending.delete(code);
+          savePersistentCache(code, data, this.defaultCacheTtl);
+          this.showIndexQuote(item.card, code, data);
         },
-        onProgress: (progress) => {
-          console.log(`海外指数加载进度: ${progress.current}/${progress.total}, 成功: ${progress.successCount}, 失败: ${progress.failedCount}`);
-        },
-        onComplete: (summary) => {
-          console.log(`海外指数加载完成: 总计 ${summary.total}, 成功: ${summary.successCount}, 失败: ${summary.failedCount}`);
-          // 从列表中移除已完成的 controller
-          const index = this.abortControllers.indexOf(controller);
-          if (index > -1) {
-            this.abortControllers.splice(index, 1);
-          }
-          resolve();
-        },
-        onError: (code, message) => {
-          console.error(`海外指数 ${code} 加载失败:`, message);
-          const element = codeElements[code];
-          if (element) {
-            const newElement = document.createElement('div');
-            newElement.className = 'index-card error';
-            newElement.innerHTML = `
-              <h4>${indexMap[code]}</h4>
-              <p class="code">${code}</p>
-              <p class="error-message">⚠️ 获取数据失败</p>
-            `;
-            element.replaceWith(newElement);
-            codeElements[code] = newElement;
-          }
-        }
-      }, controller.signal).catch(error => {
-        console.error('SSE 流式加载海外指数失败:', error);
-        // 从列表中移除已完成的 controller
-        const index = this.abortControllers.indexOf(controller);
-        if (index > -1) {
-          this.abortControllers.splice(index, 1);
-        }
-        reject(error);
-      });
-    });
+        onError: showFailure,
+      }, controller.signal, useCache);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        console.error('指数行情加载失败:', error);
+        pending.forEach((_, code) => showFailure(code, '行情获取失败'));
+      }
+    } finally {
+      clearTimeout(timer);
+      pending.forEach((_, code) => showFailure(code));
+      this.abortControllers = this.abortControllers.filter(active => active !== controller);
+    }
+  }
+
+  private enableIndexRetry(code: string, item: PendingIndexCard, request: IndexStreamRequest) {
+    const { card, name, previous } = item;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-secondary';
+    button.textContent = '重试';
+    button.ariaLabel = `重试${name}行情`;
+    card.appendChild(button);
+    card.onclick = async () => {
+      if (previous) {
+        this.showIndexQuote(card, code, previous, '更新中 · 上次有效报价');
+      } else {
+        this.showIndexLoading(card, code, name);
+      }
+      card.onclick = null;
+      await this.fetchIndexCards(new Map([[code, item]]), request, false);
+    };
+  }
+
+  private showIndexLoading(card: HTMLDivElement, code: string, name: string) {
+    card.className = 'index-card loading';
+    card.innerHTML = `
+      <h4>${name}</h4>
+      <p class="code">${code}</p>
+      <div class="loading-indicator">
+        <div class="loading-spinner-small"></div>
+        <span>加载中...</span>
+      </div>
+    `;
+  }
+
+  private showIndexQuote(card: HTMLDivElement, code: string, data: IndexQuote, status?: string) {
+    this.marketData[code] = data;
+    card.className = 'index-card';
+    card.innerHTML = this.renderIndexCard(data);
+    card.onclick = () => this.showMarketDetails(data, 'indices');
+    if (status) {
+      const label = document.createElement('p');
+      label.className = 'timestamp';
+      label.textContent = status;
+      card.appendChild(label);
+    }
+  }
+
+  private quoteDateLabel(data: any): string {
+    const date = typeof data.quote_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.quote_date)
+      ? data.quote_date : '';
+    const sources: Record<string, string> = {
+      tencent: '腾讯财经', sina: '新浪财经', sina_close: '新浪财经', csi_close: '中证指数',
+      chinabond_close: '中债估值中心', yfinance_close: 'Yahoo Finance',
+    };
+    const source = sources[data.source];
+    const dateLabel = date ? `${date}${data.quote_type === 'close' ? ' 收盘' : ''}` : '报价日期暂无';
+    return source ? `${dateLabel} · ${source}` : dateLabel;
   }
 
   private renderIndexCard(data: any) {
@@ -666,7 +577,7 @@ class MarketDataUI {
             ${change ? `<span class="change-value">${change}</span>` : ''}
           </div>
         </div>
-        <p class="timestamp">🕐 ${new Date().toLocaleString()}</p>
+        <p class="timestamp">${this.quoteDateLabel(data)}</p>
     `;
   }
 
@@ -775,7 +686,7 @@ class MarketDataUI {
           </div>
         </div>
         ${data.volume ? `<p class="volume">📊 成交量：${data.volume}</p>` : ''}
-        <p class="timestamp">🕐 ${new Date().toLocaleString()}</p>
+        <p class="timestamp">${this.quoteDateLabel(data)}</p>
         <button class="view-details-button btn btn-primary">📋 查看详情</button>
       </div>
     `;
@@ -994,7 +905,7 @@ class MarketDataUI {
 
           <div class="detail-item">
             <span class="label">🕐 更新时间</span>
-            <span class="value">${new Date().toLocaleString()}</span>
+            <span class="value">${this.quoteDateLabel(data)}</span>
           </div>
         </div>
 
