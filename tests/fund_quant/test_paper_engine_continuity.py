@@ -1,0 +1,188 @@
+from datetime import date
+
+from backend.core.risk import RiskPipeline
+from backend.core.signal import Direction, Signal
+from backend.core.strategy import Strategy, StrategyRegistry
+from backend.fund_quant.paper.paper_engine import FundPaperEngine
+
+
+class TwoDayStrategy(Strategy):
+    def __init__(self):
+        super().__init__()
+        self.days = 0
+
+    def on_data(self, point):
+        if point.fund_code == "B":
+            self.days += 1
+            if self.days == 2:
+                self.ctx.emit(Signal(id="", strategy="test", symbol="B", direction=Direction.LONG,
+                                     price=point.nav, volume=10, confidence=1))
+
+
+def test_restarts_preserve_strategy_and_execute_pending_on_correct_fund(tmp_path, monkeypatch):
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: TwoDayStrategy))
+    def engine():
+        e = FundPaperEngine(str(tmp_path))
+        e.set_risk_pipeline(RiskPipeline())
+        return e
+    e = engine()
+    session = e.start("test", ["A", "B"], 1000)
+    nav = {"A": [{"date": "2025-01-02", "nav": 10}, {"date": "2025-01-03", "nav": 10},
+                  {"date": "2025-01-06", "nav": 10}],
+           "B": [{"date": "2025-01-02", "nav": 2}, {"date": "2025-01-03", "nav": 3},
+                  {"date": "2025-01-06", "nav": 4}]}
+    e.daily_run(session.session_id, nav, date(2025, 1, 2))
+    pending = engine().daily_run(session.session_id, nav, date(2025, 1, 3))
+    assert len(pending.pending_orders) == 1
+    assert not pending.positions
+    filled = engine().daily_run(session.session_id, nav, date(2025, 1, 6))
+    assert not filled.pending_orders
+    assert filled.positions["B"]["shares"] == 10
+    assert filled.positions["B"]["avg_price"] == 4
+    assert filled.cash < 960
+    assert engine().daily_run(session.session_id, nav, date(2025, 1, 6)).cash == filled.cash
+
+
+def test_no_new_session_from_stale_nav(tmp_path, monkeypatch):
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: TwoDayStrategy))
+    e = FundPaperEngine(str(tmp_path))
+    session = e.start("test", ["A", "B"], 1000)
+    nav = {"A": [{"date": "2025-01-02", "nav": 10}], "B": [{"date": "2025-01-02", "nav": 2}]}
+    result = e.daily_run(session.session_id, nav, date(2025, 1, 3))
+    assert result.last_run_date is None
+
+
+def test_concurrent_same_day_is_processed_once(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: TwoDayStrategy))
+    e = FundPaperEngine(str(tmp_path))
+    session = e.start("test", ["A", "B"], 1000)
+    nav = {"A": [{"date": "2025-01-02", "nav": 10}], "B": [{"date": "2025-01-02", "nav": 2}]}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _: e.daily_run(session.session_id, nav, date(2025, 1, 2)), range(4)))
+    saved = e.get_status(session.session_id)
+    assert len(saved.equity_curve) == 1
+    assert saved.strategy_state["days"] == 1
+
+
+def test_api_advances_next_complete_session_after_creation(tmp_path, monkeypatch):
+    import asyncio
+    from backend.api import fund_quant
+    from backend.fund_quant.data import storage
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: TwoDayStrategy))
+    e = FundPaperEngine(str(tmp_path))
+    e.set_risk_pipeline(RiskPipeline())
+    session = e.start("test", ["A", "B"], 1000)
+    session.created_at = "2025-01-03T09:00:00"
+    e._save_session(session)
+    nav = {"A": [{"date": "2025-01-02", "nav": 10}, {"date": "2025-01-03", "nav": 10},
+                  {"date": "2025-01-06", "nav": 10}, {"date": "2025-01-07", "nav": 10}],
+           "B": [{"date": "2025-01-02", "nav": 2}, {"date": "2025-01-03", "nav": 3},
+                  {"date": "2025-01-06", "nav": 4}, {"date": "2025-01-07", "nav": 5}]}
+    monkeypatch.setattr(fund_quant, "fund_paper_engine", e)
+    monkeypatch.setattr(storage, "get_nav_history", lambda code: nav[code])
+    req = fund_quant.PaperTradeRunRequest(paper_trade_id=session.session_id)
+    assert asyncio.run(fund_quant.paper_trade_run(req))["data"]["message"] == "已运行"
+    assert e.get_status(session.session_id).last_run_date == "2025-01-03"
+    asyncio.run(fund_quant.paper_trade_run(req))
+    status = asyncio.run(fund_quant.paper_trade_status(session.session_id))["data"]
+    assert status["last_run_date"] == "2025-01-06"
+    assert len(status["pending_orders"]) == 1
+    asyncio.run(fund_quant.paper_trade_run(req))
+    assert e.get_status(session.session_id).positions["B"]["avg_price"] == 5
+
+
+def test_cooldown_is_isolated_by_account_and_uses_trading_day(tmp_path, monkeypatch):
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: TwoDayStrategy))
+    e = FundPaperEngine(str(tmp_path))
+    first = e.start("test", ["A", "B"], 1000)
+    second = e.start("test", ["A", "B"], 1000)
+    nav = {"A": [{"date": "2025-01-02", "nav": 10}, {"date": "2025-01-03", "nav": 10}],
+           "B": [{"date": "2025-01-02", "nav": 2}, {"date": "2025-01-03", "nav": 3}]}
+    for account in (first, second):
+        e.daily_run(account.session_id, nav, date(2025, 1, 2))
+        result = e.daily_run(account.session_id, nav, date(2025, 1, 3))
+        assert len(result.pending_orders) == 1
+        assert result.risk_state["cooldown"]["B"] == ["2025-01-03T00:00:00"]
+
+
+def test_builtin_rotation_generates_and_fills_after_history_accumulates(tmp_path):
+    from datetime import timedelta
+    import backend.fund_quant.adapter  # register actual strategies
+    e = FundPaperEngine(str(tmp_path))
+    codes = ["510300", "518880"]
+    session = e.start("etf_rotation_aurora", codes, 50000, {"momentum_days": 5, "rebalance_days": 1,
+                      "etf_pool": {"510300": "a", "518880": "b"}, "max_single_weight": .2})
+    first = date(2025, 1, 1)
+    for i in range(20):
+        day = first + timedelta(days=i)
+        nav = {code: [{"date": day.isoformat(), "nav": 1 + i * (.01 if code == "510300" else .005)}]
+               for code in codes}
+        session = e.daily_run(session.session_id, nav, day)
+    assert len(session.strategy_state["_hist"]["510300"]) == 20
+    assert session.positions
+    assert session.trade_log
+    assert session.cash < session.initial_capital
+
+
+def test_purchase_reserves_fee_and_never_makes_cash_negative(tmp_path, monkeypatch):
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: TwoDayStrategy))
+    e = FundPaperEngine(str(tmp_path))
+    e.set_risk_pipeline(RiskPipeline())
+    class TenPercentFee:
+        def calc(self, signal, fill):
+            return fill.price * fill.volume * .1
+    e.set_cost_model(TenPercentFee())
+    session = e.start("test", ["A", "B"], 30)
+    nav = {"A": [{"date": "2025-01-02", "nav": 1}, {"date": "2025-01-03", "nav": 1}, {"date": "2025-01-06", "nav": 1}],
+           "B": [{"date": "2025-01-02", "nav": 2}, {"date": "2025-01-03", "nav": 3}, {"date": "2025-01-06", "nav": 4}]}
+    e.daily_run(session.session_id, nav, date(2025, 1, 2))
+    e.daily_run(session.session_id, nav, date(2025, 1, 3))
+    result = e.daily_run(session.session_id, nav, date(2025, 1, 6))
+    assert result.cash >= -1e-8
+    assert result.positions["B"]["shares"] < 7.5
+
+
+def test_multiple_same_day_buys_share_cash_and_fee_budget(tmp_path, monkeypatch):
+    class BuyBoth(Strategy):
+        def on_data(self, point):
+            self.ctx.emit(Signal(id="", strategy="both", symbol=point.fund_code,
+                                 direction=Direction.LONG, price=point.nav, volume=10, confidence=1))
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: BuyBoth))
+    e = FundPaperEngine(str(tmp_path))
+    e.set_risk_pipeline(RiskPipeline())
+    class Fee:
+        def calc(self, signal, fill):
+            return fill.price * fill.volume * .1
+    e.set_cost_model(Fee())
+    session = e.start("test", ["A", "B"], 30)
+    nav = {code: [{"date": "2025-01-02", "nav": 2}, {"date": "2025-01-03", "nav": 2}]
+           for code in ("A", "B")}
+    e.daily_run(session.session_id, nav, date(2025, 1, 2))
+    result = e.daily_run(session.session_id, nav, date(2025, 1, 3))
+    assert result.cash >= -1e-8
+    assert set(result.positions) == {"A", "B"}
+    assert sum(item["shares"] * 2 * 1.1 for item in result.positions.values()) <= 30 + 1e-8
+
+
+def test_minimum_holding_period_survives_restart(tmp_path, monkeypatch):
+    from backend.fund_quant.risk.risk_checks import MinHoldingCheck
+    class BuyThenSell(Strategy):
+        def on_data(self, point):
+            held = self.ctx.execution.get_position(point.fund_code)
+            self.ctx.emit(Signal(id="", strategy="test", symbol=point.fund_code,
+                                 direction=Direction.CLOSE_LONG if held else Direction.LONG,
+                                 price=point.nav, volume=5, confidence=1))
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: BuyThenSell))
+    e = FundPaperEngine(str(tmp_path))
+    pipeline = RiskPipeline()
+    pipeline.add(MinHoldingCheck(min_days=7))
+    e.set_risk_pipeline(pipeline)
+    session = e.start("test", ["A"], 1000)
+    nav = {"A": [{"date": "2025-01-02", "nav": 2}, {"date": "2025-01-03", "nav": 2}]}
+    e.daily_run(session.session_id, nav, date(2025, 1, 2))
+    result = e.daily_run(session.session_id, nav, date(2025, 1, 3))
+    assert result.positions["A"]["entry_date"] == "2025-01-03"
+    assert not result.pending_orders
+    assert result.last_decisions[0]["status"] == "rejected"
+    assert "最低" in result.last_decisions[0]["reason"]

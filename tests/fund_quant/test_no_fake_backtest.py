@@ -1,0 +1,41 @@
+import pytest
+
+from backend.api import fund_quant
+
+
+@pytest.mark.parametrize("available", [set(), {"A"}])
+def test_backtest_rejects_missing_fund_nav_instead_of_generating_data(monkeypatch, available):
+    monkeypatch.setattr(fund_quant, "get_nav_history", lambda code, *args: [{"date": "2024-01-01", "nav": 1}] if code in available else [])
+    saved = []
+    monkeypatch.setattr(fund_quant, "save_backtest_result", saved.append)
+    with pytest.raises(ValueError, match="缺少所选基金的历史净值"):
+        fund_quant._run_backtest_sync({"strategy_name": "all_weather_aurora", "fund_codes": ["A", "B"],
+                                       "start_date": "2024-01-01", "end_date": "2024-01-02"})
+    assert saved == []
+
+
+def test_aurora_rejects_partial_fund_data(monkeypatch):
+    from fastapi import HTTPException
+    from backend.fund_quant.data import storage
+    monkeypatch.setattr(fund_quant, "validate_strategy_funds", lambda *args: [])
+    monkeypatch.setattr(storage, "get_nav_histories", lambda *args: {"A": [{"date": "2024-01-01", "nav": 1}]})
+    req = fund_quant.VectorizedBacktestRequest(fund_codes=["A", "B"], start_date="2024-01-01",
+                                               end_date="2024-01-02", strategy_name="all_weather_aurora")
+    with pytest.raises(HTTPException) as error:
+        fund_quant._run_aurora_backtest(req, [])
+    assert error.value.status_code == 400
+    assert "B" in error.value.detail
+
+
+def test_background_comparison_marks_the_requested_id_failed(monkeypatch):
+    import asyncio
+    saved = []
+    def fail(_):
+        raise ValueError("missing data")
+    monkeypatch.setattr(fund_quant, "_run_backtest_sync", fail)
+    monkeypatch.setattr(fund_quant, "save_backtest_result", saved.append)
+    config = {"backtest_id": "comparison-id", "strategy_name": "all_weather_aurora",
+              "fund_codes": ["A"], "start_date": "2024-01-01", "end_date": "2024-01-02"}
+    assert asyncio.run(fund_quant._run_backtest_async(config)) == "comparison-id"
+    assert saved[0].backtest_id == "comparison-id"
+    assert saved[0].status == "failed"

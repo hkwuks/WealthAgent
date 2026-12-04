@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from typing import Optional
+from threading import RLock
+from math import isfinite
 import os
 import uuid
 
@@ -30,6 +32,10 @@ class PaperTradeSession:
     created_at: str = ""
     status: str = "running"
     params: dict = field(default_factory=dict)
+    pending_orders: list = field(default_factory=list)
+    strategy_state: dict = field(default_factory=dict)
+    risk_state: dict = field(default_factory=dict)
+    last_decisions: list = field(default_factory=list)
 
 
 class PaperTradeEngine(ABC):
@@ -41,6 +47,7 @@ class PaperTradeEngine(ABC):
 
     def __init__(self, state_dir: str = "paper_trade_states"):
         self._state_dir = state_dir
+        self._session_lock = RLock()
         os.makedirs(state_dir, exist_ok=True)
         self._risk_pipeline = RiskPipeline()
         self._cost_model: CostModel = NoCost()
@@ -82,6 +89,11 @@ class PaperTradeEngine(ABC):
     def daily_run(self, session_id: str, nav_data: dict[str, list[dict]],
                   run_date: Optional[date] = None) -> Optional[PaperTradeSession]:
         """Execute one day of paper trading."""
+        with self._session_lock:
+            return self._daily_run(session_id, nav_data, run_date)
+
+    def _daily_run(self, session_id: str, nav_data: dict[str, list[dict]],
+                   run_date: Optional[date]) -> Optional[PaperTradeSession]:
         session = self._load_session(session_id)
         if session is None or session.status != "running":
             return session
@@ -93,20 +105,32 @@ class PaperTradeEngine(ABC):
             return session
 
         today_prices = self._get_today_prices(session.symbols, nav_data, today)
-        if not today_prices:
+        if len(today_prices) != len(session.symbols):
             return session
 
         # Rebuild execution engine
-        execution = T1ExecutionEngine(confirmation_delay=1)
+        execution = T1ExecutionEngine(confirmation_delay=1, cost_model=self._cost_model)
         execution.set_capital(session.cash)
         for sym, pd in (session.positions or {}).items():
             shares = pd.get("shares", 0) if isinstance(pd, dict) else pd
             if shares > 0:
-                from .signal import Position, Direction
+                from .signal import Position
                 execution._positions[sym] = Position(
                     symbol=sym, direction=Direction.LONG,
                     volume=shares, avg_price=pd.get("avg_price", 0) if isinstance(pd, dict) else 0,
                 )
+
+        for item in session.pending_orders:
+            fields = dict(item["signal"])
+            fields["direction"] = Direction(fields["direction"])
+            if fields.get("created_at"):
+                fields["created_at"] = datetime.fromisoformat(fields["created_at"])
+            signal = Signal(**fields)
+            order = execution.submit(signal)
+            execution._pending[order.id] = (signal, item["matched_bars"], item["submit_date"])
+        for sym, position in session.positions.items():
+            if isinstance(position, dict) and position.get("entry_date"):
+                execution._entry_dates[sym] = date.fromisoformat(position["entry_date"])
 
         # Init strategy
         try:
@@ -121,7 +145,14 @@ class PaperTradeEngine(ABC):
         ctx = StrategyContext(bus)
         ctx.execution = execution
         strategy.on_init(ctx)
+        for key, value in session.strategy_state.items():
+            setattr(strategy, key, value)
 
+        fills = []
+        for symbol, price in today_prices.items():
+            bar = FundNavPoint(fund_code=symbol, date=today, nav=price)
+            fills.extend(execution.on_bar(bar))
+        ctx.portfolio_value = execution.portfolio_value
         signals_published = []
         def _capture(event):
             signals_published.append(event.payload)
@@ -134,33 +165,39 @@ class PaperTradeEngine(ABC):
             strategy.on_data(FundNavPoint(fund_code=sym, date=today, nav=price))
 
         # Risk + submit
+        risk_pipeline = self._risk_for_session(session, execution)
         risk_ctx = RiskContext(portfolio_value=execution.portfolio_value,
-                               positions=list(execution.positions()))
+                               positions=list(execution.positions()), extra={"as_of_date": today})
+        session.last_decisions = []
         for signal in signals_published:
-            if any(r.level == RiskLevel.REJECT for r in self._risk_pipeline.run_signal(signal, risk_ctx)):
-                continue
-            if signal.direction in (Direction.LONG,) and signal.price * signal.volume > execution._capital:
-                continue
-            execution.submit(signal)
+            rejection = next((r for r in risk_pipeline.run_signal(signal, risk_ctx)
+                              if r.level == RiskLevel.REJECT), None)
+            reason = (rejection.reason or "风控未通过") if rejection else None
+            if not reason and signal.direction == Direction.LONG and signal.price * signal.volume > execution._capital:
+                reason = "可用模拟资金不足"
+            session.last_decisions.append({"symbol": signal.symbol, "direction": signal.direction.value,
+                                           "status": "rejected" if reason else "pending", "reason": reason})
+            if not reason:
+                execution.submit(signal)
 
-        # Trigger T+1 confirmation
-        bar_price = next(iter(today_prices.values()), 0)
-        from datetime import datetime as dt
-        bar = Bar(symbol=session.symbols[0] if session.symbols else "",
-                  exchange="", timeframe="1d",
-                  datetime=dt.combine(today, dt.min.time()),
-                  open=bar_price, high=bar_price, low=bar_price, close=bar_price, volume=0)
-        fills = execution.on_bar(bar)
-        for fill in fills:
-            cost = self._cost_model.calc(
-                next((s for s in signals_published if f"o_{s.id}" == fill.order_id), None) or Signal(id="", strategy="", symbol="", direction=Direction.HOLD, price=0, volume=0),
-                fill)
-            if hasattr(execution, 'deduct_cost'):
-                execution.deduct_cost(cost)
+        session.pending_orders = []
+        for signal, matched_bars, submit_date in execution._pending.values():
+            fields = asdict(signal)
+            fields["direction"] = signal.direction.value
+            if signal.created_at:
+                fields["created_at"] = signal.created_at.isoformat()
+            session.pending_orders.append({"signal": fields, "matched_bars": matched_bars,
+                                           "submit_date": submit_date or today_str})
+        session.strategy_state = {key: value for key, value in vars(strategy).items()
+                                  if key not in ("ctx", "params")}
+        self._save_risk_state(session, risk_pipeline)
 
         # Persist state
         session.cash = execution._capital
-        session.positions = {p.symbol: {"shares": p.volume, "avg_price": p.avg_price} for p in execution.positions()}
+        session.positions = {p.symbol: {"shares": p.volume, "avg_price": p.avg_price,
+                                         "entry_date": execution._entry_dates[p.symbol].isoformat()
+                                         if execution._entry_dates.get(p.symbol) else None}
+                             for p in execution.positions()}
         session.equity_curve.append({"date": today_str, "equity": round(execution.portfolio_value, 2), "cash": round(session.cash, 2)})
         if hasattr(execution, '_trade_log'):
             for t in execution._trade_log:
@@ -170,12 +207,13 @@ class PaperTradeEngine(ABC):
         return session
 
     def stop(self, session_id: str) -> Optional[PaperTradeSession]:
-        s = self._load_session(session_id)
-        if s is None:
-            return None
-        s.status = "stopped"
-        self._save_session(s)
-        return s
+        with self._session_lock:
+            s = self._load_session(session_id)
+            if s is None:
+                return None
+            s.status = "stopped"
+            self._save_session(s)
+            return s
 
     def get_status(self, session_id: str) -> Optional[PaperTradeSession]:
         return self._load_session(session_id)
@@ -215,11 +253,17 @@ class PaperTradeEngine(ABC):
                 if isinstance(rd, str):
                     rd = date.fromisoformat(rd)
                 nav = r.get("nav") or r.get("adjusted_nav")
-                if nav is not None and rd <= today:
+                if nav is not None and isfinite(float(nav)) and float(nav) > 0 and rd == today:
                     prev = result.get(sym)
                     if prev is None or rd > prev[0]:
                         result[sym] = (rd, float(nav))
         return {k: v[1] for k, v in result.items()}
+
+    def _risk_for_session(self, session: PaperTradeSession, execution: T1ExecutionEngine) -> RiskPipeline:
+        return self._risk_pipeline
+
+    def _save_risk_state(self, session: PaperTradeSession, pipeline: RiskPipeline) -> None:
+        pass
 
     def set_risk_pipeline(self, pipeline: RiskPipeline):
         self._risk_pipeline = pipeline

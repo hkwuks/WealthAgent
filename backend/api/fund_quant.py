@@ -909,18 +909,9 @@ def _run_backtest_sync(config_dict: dict) -> str:
             nav_dict[code] = [{"date": r["date"], "nav": r.get("nav", 0)}
                               for r in navs if r.get("nav")]
 
-    if not nav_dict:
-        # 模拟数据（与旧行为一致）
-        navs_list = []
-        d = date.fromisoformat(start) if isinstance(start, str) else start
-        ed = date.fromisoformat(end) if isinstance(end, str) else end
-        cur = d
-        while cur <= ed:
-            days = (cur - d).days
-            trend = 1.0 + days * 0.002 if days < 150 else 1.0 + (300 - days) * 0.002
-            navs_list.append({"date": cur.isoformat(), "nav": round(trend, 4)})
-            cur += timedelta(days=1)
-        nav_dict[fund_codes[0] if fund_codes else "000001"] = navs_list
+    missing = [code for code in fund_codes if not nav_dict.get(code)]
+    if not fund_codes or missing:
+        raise ValueError("缺少所选基金的历史净值，无法回测" + ("：" + "、".join(missing) if missing else ""))
 
     # 构建 FundNavPoint 列表
     all_points: list[FundNavPoint] = []
@@ -1040,7 +1031,13 @@ def _run_backtest_sync(config_dict: dict) -> str:
 
 async def _run_backtest_async(config_dict: dict) -> str:
     """异步回测任务 — AuroraCore 统一引擎（线程池执行）"""
-    return await asyncio.to_thread(_run_backtest_sync, config_dict)
+    try:
+        return await asyncio.to_thread(_run_backtest_sync, config_dict)
+    except Exception:
+        config = BacktestConfig(**{k: v for k, v in config_dict.items() if k != "backtest_id"})
+        result = BacktestResult(backtest_id=config_dict["backtest_id"], config=config, status="failed")
+        await asyncio.to_thread(save_backtest_result, result)
+        return config_dict["backtest_id"]
 
 
 @router.post("/backtest/run")
@@ -1062,7 +1059,10 @@ async def run_backtest(req: BacktestRequest):
     # 同步执行（在线程池中避免阻塞事件循环）
     config_dict = config.model_dump()
     config_dict["backtest_id"] = backtest_id
-    await asyncio.to_thread(_run_backtest_sync, config_dict)
+    try:
+        await asyncio.to_thread(_run_backtest_sync, config_dict)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
     # 获取结果
     result = await asyncio.to_thread(get_backtest_result, backtest_id)
@@ -1180,6 +1180,7 @@ async def compare_backtests(req: BacktestRequest):
         result = BacktestResult(backtest_id=bid, config=config, status="pending")
         await asyncio.to_thread(save_backtest_result, result)
         config_dict = config.model_dump()
+        config_dict["backtest_id"] = bid
         asyncio.create_task(_run_backtest_async(config_dict))
         backtest_ids.append({"strategy": sn, "backtest_id": bid})
 
@@ -2078,8 +2079,10 @@ def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
     # 1. 加载多基金净值
     nav_dict = get_nav_histories(req.fund_codes, req.start_date, req.end_date)
 
-    if not nav_dict:
-        raise HTTPException(status_code=400, detail="无净值数据")
+    missing = [code for code in req.fund_codes if not any(row.get("nav") for row in nav_dict.get(code, []))]
+    if not req.fund_codes or missing:
+        raise HTTPException(status_code=400, detail="缺少所选基金的历史净值，无法回测" +
+                            ("：" + "、".join(missing) if missing else ""))
 
     # 2. 按日期交错构造 FundNavPoint 列表
     from datetime import date
@@ -2200,19 +2203,24 @@ async def paper_trade_run(req: PaperTradeRunRequest):
         return {"success": True, "data": {"status": session.status, "message": "已停止"}}
 
     # 获取所有基金净值数据
-    nav_data = {}
-    for code in session.symbols:
-        navs = await asyncio.to_thread(get_nav_history, code)
-        if navs:
-            nav_data[code] = navs
+    histories = await asyncio.gather(*(asyncio.to_thread(get_nav_history, code) for code in session.symbols))
+    nav_data = {code: rows for code, rows in zip(session.symbols, histories) if rows}
 
-    updated = fund_paper_engine.daily_run(req.paper_trade_id, nav_data)
+    dates = [set(row["date"] for row in nav_data.get(code, []) if row.get("date") and row.get("nav"))
+             for code in session.symbols]
+    common = set.intersection(*dates) if dates else set()
+    start = session.last_run_date or session.created_at[:10]
+    candidates = sorted(day for day in common if day <= date.today().isoformat() and
+                        (day > start if session.last_run_date else day >= start))
+    updated = (await asyncio.to_thread(fund_paper_engine.daily_run, req.paper_trade_id, nav_data,
+                                       date.fromisoformat(candidates[0]))) if candidates else session
     return {
         "success": True,
         "data": {
             "paper_trade_id": req.paper_trade_id,
             "status": updated.status if updated else "unknown",
             "equity_count": len(updated.equity_curve) if updated else 0,
+            "message": "已运行" if updated and updated.last_run_date != session.last_run_date else "未产生新记录，请确认当天净值、交易日及策略",
         },
     }
 
@@ -2243,6 +2251,9 @@ async def paper_trade_status(paper_trade_id: str):
         "initial_capital": session.initial_capital,
         "cash": session.cash,
         "positions": {k: v.get("shares", 0) for k, v in session.positions.items()},
+        "pending_orders": session.pending_orders,
+        "last_decisions": session.last_decisions,
+        "trade_log": session.trade_log,
         "equity_curve": session.equity_curve,
         "status": session.status,
         "last_run_date": session.last_run_date,

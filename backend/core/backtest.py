@@ -182,7 +182,9 @@ class T1ExecutionEngine(ExecutionEngine):
     """T+1 确认执行引擎（基金）— 持仓成本平均 + 持有天数跟踪 + 交易日志 + 权益追踪"""
 
     def __init__(self, confirmation_delay: int = 1,
-                 confirmation_delays: dict[str, dict[str, int]] | None = None):
+                 confirmation_delays: dict[str, dict[str, int]] | None = None,
+                 cost_model: CostModel | None = None):
+        self._cost_model = cost_model
         self._delay = confirmation_delay
         self._confirmation_delays = confirmation_delays or {}
         self._orders: dict[str, Order] = {}
@@ -285,15 +287,31 @@ class T1ExecutionEngine(ExecutionEngine):
             fill_volume = signal.volume
             if signal.direction in (Direction.LONG, Direction.SHORT) and price > 0:
                 fill_volume = min(fill_volume, self._capital / price)
+            fee = 0.0
+            if self._cost_model and signal.direction in (Direction.LONG, Direction.SHORT) and price > 0:
+                for _ in range(8):
+                    fee = self._cost_model.calc(signal, Fill(order_id=oid, price=price, volume=fill_volume))
+                    total = fill_volume * price + fee
+                    if total <= self._capital + 1e-9:
+                        break
+                    fill_volume *= self._capital / total
+                if fill_volume * price + fee > self._capital + 1e-9:
+                    fill_volume = 0
+            elif self._cost_model:
+                fee = self._cost_model.calc(signal, Fill(order_id=oid, price=price, volume=fill_volume))
             if fill_volume <= 1e-9:
                 order.status = OrderStatus.REJECTED
                 continue
-            fill = Fill(order_id=oid, price=price, volume=fill_volume)
+            fill = Fill(order_id=oid, price=price, volume=fill_volume, commission=fee)
+            trade_count = len(self._trade_log)
             if not self._apply_fill(signal, fill, price):
                 order.status = OrderStatus.REJECTED
                 continue
+            self._capital -= fee
+            if self._cost_model and len(self._trade_log) > trade_count:
+                self._trade_log[-1]["fee"] = fee
             order.filled_volume = fill_volume
-            order.status = OrderStatus.FILLED
+            order.status = OrderStatus.PARTIAL if fill_volume + 1e-9 < signal.volume else OrderStatus.FILLED
             fills.append(fill)
             self._all_fills.append(fill)
 
