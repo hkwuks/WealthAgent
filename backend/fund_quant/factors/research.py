@@ -520,36 +520,53 @@ class ResearchService:
                   "derived_limit_up", "derived_limit_down"}
 
         def bars_for(day):
-            bars = {s: market.bars[s].get(day) for s in symbols}
-            if any(row is None for row in bars.values()):
-                return None
             return {s: {"date": day.date().isoformat(),
                         **{k: v for k, v in row.items() if k in fields and v is not None and not pd.isna(v)}}
-                    for s, row in bars.items()}
+                    for s in symbols if (row := market.bars[s].get(day)) is not None}
 
         if days and not history:
             index = market.calendar.index(days[0])
-            previous = market.calendar[index - 1] if index else None
-            bars = bars_for(previous) if previous is not None else None
-            if not bars:
+            anchors, known = [], set()
+            for previous in reversed(market.calendar[:index]):
+                bars = bars_for(previous)
+                anchors.append({"day": previous.date().isoformat(), "observed": False, "bars": bars})
+                known.update(bars)
+                if len(known) == len(symbols):
+                    break
+            if len(known) != len(symbols):
                 item.update(live_status="waiting_for_data", error="缺少建仓前一交易日参考价")
                 return
-            history.append({"day": previous.date().isoformat(), "observed": False, "bars": bars})
+            history.extend(reversed(anchors))
         started = bool(history and history[-1]["observed"])
+        previous_closes = {s: row["close"] for entry in history for s, row in entry["bars"].items()}
+        last_complete = next((day for day in reversed(days)
+                              if all(day in market.bars[s] for s in symbols)), None)
         for day in days:
             bars = bars_for(day)
-            if not bars:
-                item.update(live_status="waiting_for_data", error=f"{day.date()} 日线未齐")
+            missing = [s for s in symbols if s not in bars]
+            if missing and (last_complete is None or day > last_complete):
+                item.update(live_status="waiting_for_data", error=f"{day.date()} 日线未齐：{'、'.join(missing)}")
                 break
-            if not started:
+            if not started and not missing:
                 started = all(bars[s]["volume"] > 0 and bars[s].get("tradestatus") != 0
-                              and not _venue_limit(s, bars[s], (history[-1]["bars"][s]["close"] -
-                                                                bars[s]["dividend"]) / bars[s]["split"],
+                              and not _venue_limit(s, bars[s], (previous_closes[s] - bars[s]["dividend"]) / bars[s]["split"],
                                                    False, dated_etf_limits=True)
                               for s in symbols)
-            history.append({"day": day.date().isoformat(), "observed": started, "bars": bars})
+            record = {"day": day.date().isoformat(), "observed": started, "bars": bars}
+            if missing:
+                # shortcut: Keep ledger gaps visible; reconcile them explicitly if historical data is repaired.
+                record["missing_symbols"] = missing
+            history.append(record)
+            previous_closes.update((s, row["close"]) for s, row in bars.items())
         if started and days and item["live_status"] == "waiting_for_market":
-            item["live_status"] = "updated"
+            gaps = [entry for entry in history if entry.get("missing_symbols")]
+            if gaps:
+                latest = gaps[-1]
+                item.update(live_status="updated_with_gaps", error=(
+                    f"历史行情缺口 {len(gaps)} 日，最近 {latest['day']}：{'、'.join(latest['missing_symbols'])}"
+                ))
+            else:
+                item["live_status"] = "updated"
 
     @staticmethod
     def _replay_cash(item):
@@ -558,7 +575,7 @@ class ResearchService:
         if not observed:
             return
         config = item["settings"]
-        market = DailyMarket({s: [r["bars"][s] for r in history] for s in config["symbols"]})
+        market = DailyMarket({s: [r["bars"][s] for r in history if s in r["bars"]] for s in config["symbols"]})
         days = [day for day in market.calendar if day.date().isoformat() in observed]
         for key, definition in item["rules"].items():
             preset = portfolios.PortfolioPreset(**definition)
@@ -598,14 +615,24 @@ class ResearchService:
                 result.append(self._portfolio_track(self._row((self._json(item),))))
         return result
 
-    def _live_error(self, key, error):
+    def _live_error(self, key, error, *, status="waiting_for_data"):
         with self._connect(write=True) as con:
             item = self._read_track(con, key)
             if item["status"] == "running":
-                item.update(live_status="waiting_for_data", error=error)
+                item.update(live_status=status, error=error)
                 con.execute("UPDATE tracks SET data = ? WHERE id = ?", (self._json(item), key))
 
     def run_active(self):
-        for item in self.tracks("all"):
-            if item["status"] == "running":
-                self.run(item["id"])
+        with self._connect() as con:
+            keys = [row[0] for row in con.execute("SELECT id FROM tracks ORDER BY rowid DESC")]
+        status_error = None
+        for key in keys:
+            try:
+                self.run(key)
+            except Exception as error:
+                try:
+                    self._live_error(key, str(error), status="update_failed")
+                except Exception as store_error:
+                    status_error = store_error
+        if status_error is not None:
+            raise status_error

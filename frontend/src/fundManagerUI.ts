@@ -46,6 +46,9 @@ class FundManagerUI {
 
     this.container.innerHTML = `
       <div class="fund-manager fade-in">
+        ${fundManager.loadFailed ? `<p role="status">${funds.length
+          ? '服务器基金池读取失败，当前显示本地缓存。'
+          : '服务器基金池读取失败。'}</p>` : ''}
         <!-- 添加基金卡片 -->
         <div class="card fund-form">
           <div class="card-header">

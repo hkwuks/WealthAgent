@@ -42,19 +42,11 @@ export class StorageService {
 
   // 从后端文件加载基金数据
   static async loadFundsFromFile(): Promise<Fund[]> {
-    try {
-      const response = await fetch('/api/funds');
-      if (!response.ok) {
-        console.error('加载基金数据 HTTP 错误:', response.status);
-        throw new Error('加载基金数据失败');
-      }
-      const data = await response.json();
-      const funds = data.success ? data.data.funds : [];
-      return funds;
-    } catch (error) {
-      console.error('从文件加载基金数据失败:', error);
-      return [];
-    }
+    const response = await fetch('/api/funds');
+    if (!response.ok) throw new Error(`加载基金池失败（HTTP ${response.status}）`);
+    const result = await response.json();
+    if (!result.success) throw new Error(result.message || '加载基金池失败');
+    return result.data.funds;
   }
 
   // 保存刷新间隔到本地存储

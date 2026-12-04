@@ -90,7 +90,7 @@ def test_strategy_api_freezes_conditions_and_tracks_without_report(tmp_path, mon
         assert report.json()["data"]["kind"] == "portfolio"
 
 
-def test_import_resumes_two_budgets_and_keeps_source_and_cursor(tmp_path):
+def test_import_resumes_two_budgets_and_keeps_source_and_cursor(tmp_path, monkeypatch):
     frozen = "2025-01-30"
     days = [frozen, "2025-01-31", "2025-02-03"]
     weights = {"510300": .6, "511010": .3, "518880": .1}
@@ -130,6 +130,45 @@ def test_import_resumes_two_budgets_and_keeps_source_and_cursor(tmp_path):
     assert {r["sessions"] for r in updated["results"].values()} == {3}
     assert updated["last_day"] == next_day
     assert service.run(updated["id"])["results"] == updated["results"]
+
+    gap_day, recovered_day = "2025-03-03", "2025-03-04"
+    partial = {code: [bar(day, 10 + i) for day in [*days, next_day, gap_day, recovered_day]
+                      if day != gap_day or code != "511010"]
+               for i, code in enumerate(symbols)}
+    service.loader = lambda *a, end, **kw: DailyMarket({
+        code: [row for row in rows if row["date"] <= end.isoformat()] for code, rows in partial.items()
+    })
+    service.clock = lambda: datetime.fromisoformat(gap_day + "T16:00:00").replace(tzinfo=EXCHANGE_TZ)
+    waiting = service.run(updated["id"])
+    assert waiting["live_status"] == "waiting_for_data"
+    assert waiting["last_day"] == next_day
+    assert {r["deposits"] for r in waiting["results"].values()} == {1}
+
+    service.clock = lambda: datetime.fromisoformat(recovered_day + "T16:00:00").replace(tzinfo=EXCHANGE_TZ)
+    failed_id = resumed[1]["id"]
+    assert service.tracks("all")[0]["id"] == failed_id
+    original_run = service.run
+
+    def run_with_one_failure(key):
+        if key == failed_id:
+            raise RuntimeError("isolated account failure")
+        return original_run(key)
+
+    monkeypatch.setattr(service, "run", run_with_one_failure)
+    service.run_active()
+    assert service.track(failed_id)["live_status"] == "update_failed"
+    assert service.track(failed_id)["error"] == "isolated account failure"
+    progressed = service.track(updated["id"])
+    assert progressed["last_day"] == recovered_day
+    assert progressed["live_status"] == "updated_with_gaps"
+    assert gap_day in progressed["error"] and "511010" in progressed["error"]
+    for result in progressed["results"].values():
+        assert result["deposits"] == 2
+        assert [(row["date"], row["deposit"]) for row in result["curve"][-2:]] == [
+            (gap_day, 0), (recovered_day, config["monthly_deposits"][0])
+        ]
+        assert all(fill["day"] != gap_day for fill in result["fills"])
+    assert original_run(updated["id"])["results"] == progressed["results"]
 
 
 def test_cash_preset_applies_same_deposit_to_its_comparator(tmp_path):

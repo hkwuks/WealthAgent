@@ -1,0 +1,4 @@
+/start.sh text eol=lf
+/stop.sh text eol=lf
+/restart.sh text eol=lf
+/scripts/local_services.sh text eol=lf

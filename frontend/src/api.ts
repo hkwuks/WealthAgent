@@ -93,10 +93,11 @@ class ApiService {
 
   // 基金管理相关 API
   async getFunds(): Promise<{ funds: Fund[]; total: number }> {
-    const response = await this.request<{ success: boolean; data: { funds: Fund[] } }>('/funds');
+    const response = await this.request<{ success: boolean; message: string; data: { funds: Fund[] } }>('/funds');
+    if (!response.success) throw new Error(response.message || '加载基金池失败');
     return {
-      funds: response.success ? response.data.funds : [],
-      total: response.success ? response.data.funds.length : 0
+      funds: response.data.funds,
+      total: response.data.funds.length
     };
   }
 

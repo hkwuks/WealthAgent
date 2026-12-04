@@ -3,6 +3,7 @@ import { api } from './api';
 import { StorageService } from './storage';
 
 export class FundManager {
+  loadFailed = false;
   private funds: Fund[] = [];
   private valuations: Map<string, ValuationResult> = new Map();
 
@@ -16,6 +17,7 @@ export class FundManager {
     try {
       // 优先从后端文件加载
       const fundsFromFile = await StorageService.loadFundsFromFile();
+      this.loadFailed = false;
       console.log('从后端加载的基金数据:', fundsFromFile.length, '只基金');
 
       // 只有当后端数据非空时才覆盖本地数据，防止数据丢失
@@ -24,26 +26,26 @@ export class FundManager {
         // 补齐历史持仓缺失的交易属性；已有人工维护字段不覆盖。
         const incomplete = this.funds.filter(f => !f.market_type || !f.trade_mode || !f.trading_profile_source);
         if (incomplete.length) {
-          const enriched = await Promise.all(incomplete.map(async fund => {
+          const updates = await Promise.all(incomplete.map(async fund => {
             try {
               const profile = await api.getFundTradingProfile(fund.fund_code, fund.purchase_channel);
-              const merged = { ...fund };
+              const patch: Partial<Fund> = {};
               for (const key of ['market_type', 'trade_mode', 'subscription_confirm_days',
                 'redemption_confirm_days', 'cash_arrival_days', 'trading_profile_source',
                 'trading_profile_confidence', 'trading_profile_needs_confirmation'] as const) {
-                if (merged[key] == null && profile[key] != null) merged[key] = profile[key] as never;
+                if (fund[key] == null && profile[key] != null) patch[key] = profile[key] as never;
               }
-              return merged;
+              if (Object.keys(patch).length) {
+                const result = await api.updateFund(fund.fund_code, patch);
+                if (result.success) return { ...fund, ...patch };
+              }
             } catch {
               return fund;
             }
+            return fund;
           }));
-          const changed = enriched.filter((fund, i) => JSON.stringify(fund) !== JSON.stringify(incomplete[i]));
-          if (changed.length) {
-            await Promise.all(changed.map(fund => api.updateFund(fund.fund_code, fund)));
-            const updates = new Map(changed.map(fund => [fund.fund_code, fund]));
-            this.funds = this.funds.map(fund => updates.get(fund.fund_code) || fund);
-          }
+          const byCode = new Map(updates.map(fund => [fund.fund_code, fund]));
+          this.funds = this.funds.map(fund => byCode.get(fund.fund_code) || fund);
         }
         // 同步到本地存储
         StorageService.saveFunds(this.funds);
@@ -55,6 +57,7 @@ export class FundManager {
         this.funds = localFunds;
       }
     } catch (error) {
+      this.loadFailed = true;
       console.error('加载基金数据失败:', error);
       // 加载失败时从本地存储加载
       const localFunds = StorageService.loadFunds();

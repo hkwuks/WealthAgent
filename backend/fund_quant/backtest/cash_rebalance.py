@@ -137,9 +137,12 @@ def replay(market, days, budget, rule, cost, *, weights, initial, threshold, liq
         return new_account(initial) if as_account else {}
     if rule not in RULES:
         raise ValueError("未知月度入金规则")
-    contribution_days = days[:-1] if liquidate else days
+    first_month = (days[0].year, days[0].month)
+    contribution_days = (
+        day for day in (days[:-1] if liquidate else days)
+        if (day.year, day.month) != first_month and all(day in market.bars[s] for s in weights)
+    )
     deposits = {next(group) for _, group in groupby(contribution_days, key=lambda d: (d.year, d.month))}
-    deposits.discard(days[0])
     terminal = days[-1].date().isoformat()
     exit_day = terminal if liquidate else ""
     config = {**cost, "reference_sizing": True, "dated_etf_limits": True, "liquidation_at": exit_day}
