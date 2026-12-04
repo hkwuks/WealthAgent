@@ -33,3 +33,26 @@
 .qr-listed-dialog::backdrop { background: rgb(0 0 0 / 55%); }
 .qr-listed-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
 .qr-listed-header h2 { font-size: 18px; }
+
+.qr-strategy-conditions:not([hidden]) {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: .75rem;
+}
+
+.qr-condition-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+  margin: .35rem 0;
+}
+
+.qr-condition-row [data-factor] {
+  flex: 1 1 9rem;
+  min-width: 0;
+}
+
+.qr-condition-row [data-value] {
+  width: 5rem;
+}
