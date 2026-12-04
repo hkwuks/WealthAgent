@@ -9,7 +9,9 @@ import pandas as pd
 
 from backend.core import BacktestConfig, BacktestEngine, Strategy, StrategyRegistry
 from backend.core.strategy import TargetWeights
-from ..factors.research_data import validate_symbols
+from ..factors.research_data import asset_type, validate_symbols
+from . import cash_rebalance
+from .strategy_conditions import run_conditions
 from .factor_execution import metrics, new_account, queue_targets, step
 
 
@@ -25,6 +27,10 @@ class PortfolioPreset:
     risk_symbols: tuple[str, ...] = ()
     benchmark: str = ""
     volatility_ddof: int = 1
+    monthly_contribution: int = 0
+    cash_mode: str = ""
+    cash_threshold: float = .05
+    conditions: dict | None = None
 
 
 PRESETS = {
@@ -42,6 +48,14 @@ PRESETS = {
                                 benchmark="hold_gold", volatility_ddof=0),
     "stock_bond_gold": PortfolioPreset("股债金 · 年度 60/30/10",
                                        {"510300": .6, "511010": .3, "518880": .1}, benchmark="hold_300"),
+    "cash_proportional": PortfolioPreset("月投 · 固定比例买入", {"510300": .6, "511010": .3, "518880": .1},
+                                         "month", monthly_contribution=1000, cash_mode="proportional"),
+    "cash_underweight": PortfolioPreset("月投 · 新钱补低配", {"510300": .6, "511010": .3, "518880": .1},
+                                       "month", benchmark="cash_proportional", monthly_contribution=1000,
+                                       cash_mode="underweight"),
+    "cash_threshold": PortfolioPreset("月投 · 补低配后按阈值卖出", {"510300": .6, "511010": .3, "518880": .1},
+                                     "month", benchmark="cash_underweight", monthly_contribution=1000,
+                                     cash_mode="threshold"),
     "stock_bond_gold_quarterly": PortfolioPreset("股债金 · 季度 60/30/10",
                                                  {"510300": .6, "511010": .3, "518880": .1}, "quarter",
                                                  benchmark="stock_bond_gold"),
@@ -133,9 +147,15 @@ def catalog():
 
 
 def resolve(name, overrides=None):
-    if name not in PRESETS:
+    if name == "conditions":
+        if not overrides or not overrides.get("conditions"):
+            raise ValueError("请配置因子买卖条件")
+        preset = PortfolioPreset("因子条件策略", {}, "month")
+    elif name in PRESETS:
+        preset = PRESETS[name]
+    else:
         raise ValueError("策略预设不存在")
-    raw = {**asdict(PRESETS[name]), **(overrides or {})}
+    raw = {**asdict(preset), **(overrides or {})}
     weights = raw["weights"]
     if not isinstance(weights, dict):
         raise ValueError("目标仓位必须是证券代码到权重的映射")
@@ -151,6 +171,17 @@ def resolve(name, overrides=None):
             or not isinstance(target, (float, int)) or isinstance(target, bool) or not 0 < target <= 1
             or raw["period"] not in ("once", "month", "quarter", "year")):
         raise ValueError("调仓周期、估计窗口或波动率目标无效")
+    if raw["cash_mode"]:
+        if (raw["cash_mode"] not in cash_rebalance.RULES
+                or any(asset_type(symbol) != "etf" for symbol in weights)
+                or type(raw["monthly_contribution"]) is not int
+                or not 1 <= raw["monthly_contribution"] <= 1_000_000
+                or type(raw["cash_threshold"]) not in (int, float)
+                or not 0 < raw["cash_threshold"] <= 1):
+            raise ValueError("月投策略仅支持场内 ETF，且月投入和卖出阈值须在有效区间")
+        if sum(weights.values()) > 1:
+            raise ValueError("月投目标权重合计不能超过 100%")
+        raw["weights"] = {symbol: weight for symbol, weight in weights.items() if weight > 0}
     if raw["trend_symbol"] and (raw["trend_symbol"] not in weights
                                 or not set(raw["risk_symbols"]) <= weights.keys()):
         raise ValueError("趋势标的与风险资产必须存在于目标仓位")
@@ -159,6 +190,17 @@ def resolve(name, overrides=None):
 
 def run_portfolio(market, config, preset, days, *, account=None, frozen=None):
     """Run identical execution for historical portfolios and resumable paper portfolios."""
+    if preset.conditions:
+        return run_conditions(market, config, preset, days, account=account, frozen=frozen)
+    if preset.cash_mode:
+        result = cash_rebalance.replay(
+            market, days, preset.monthly_contribution, preset.cash_mode, config, weights=preset.weights,
+            initial=config["initial"], threshold=preset.cash_threshold, liquidate=frozen is None, as_account=True,
+        )
+        if account is not None:
+            account.update(result)
+            return account
+        return result
     engine = BacktestEngine(BacktestConfig(initial_capital=config["initial"]))
     rule = StrategyRegistry.get("session_target_weights")()
     rule.configure(preset, market)
@@ -205,4 +247,8 @@ def summary(account):
     result["cost"] = round(result["cost"] + result["estimated_exit_cost"], 2)
     result["positions"] = account["positions"]
     result["pending"] = account["pending"]
+    if "missing_signals" in account:
+        result["missing_signals"] = account["missing_signals"]
+    if "cash_summary" in account:
+        result.update(account["cash_summary"])
     return result

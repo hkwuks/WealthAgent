@@ -1,11 +1,21 @@
 import { request } from './daily'
+import { ConditionEditor, conditionEditorMarkup, type Conditions, type FactorChoice } from './strategy-conditions'
 
 type Choice = { id: string; label: string }
-type Preset = Choice & { weights: Record<string, number>; volatility_days: number; target_volatility: number }
+type Preset = Choice & {
+  weights: Record<string, number>; volatility_days: number; target_volatility: number
+  cash_mode: string; monthly_contribution: number; cash_threshold: number; conditions?: Conditions
+}
+type Saved = {
+  id: string; version: number; label: string; strategy: string
+  rules: Record<string, Omit<Preset, 'id'>>; settings: Record<string, number>
+}
 type Method = Choice & { mode: 'daily' | 'archive' | 'requires_data'; missing: string[] }
-type Track = { id: string; strategy: string; status: string; live_status: string; last_day?: string; error?: string }
+type Track = { id: string; strategy: string; label?: string; status: string; live_status: string; last_day?: string; error?: string }
 type Result = {
   label?: string; equity: number; max_drawdown: number; cost: number; difference?: number
+  profit?: number; invested?: number; available_cash?: number; weight_error_pp?: number
+  positions?: Record<string, number>; missing_signals?: string[]; current_weights_pct?: Record<string, number>
   fills: Array<{ day: string; signal: string; symbol: string; side: string; quantity: number; price: number; cost: number }>
   blocked: Array<{ day: string; symbol: string; reason: string }>
   curve: Array<{ date: string; equity: number }>
@@ -21,6 +31,8 @@ type Catalog = {
   methods: Method[]
   reports: Array<Choice & { kind: Report['kind'] }>
   tracks: Track[]
+  saved_strategies: Saved[]
+  condition_factors: FactorChoice[]
 }
 
 const cash = (value: number) => value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -35,6 +47,8 @@ export class StrategyWorkbench {
   private catalog?: Catalog
   private busy = false
   private report?: Report
+  private dirty = false
+  private readonly editor: ConditionEditor
   private readonly form: HTMLFormElement
   private readonly select: HTMLSelectElement
   private readonly reports: HTMLSelectElement
@@ -56,9 +70,14 @@ export class StrategyWorkbench {
           <label data-fee>最低佣金（元）<input name="minimum_fee" type="number" min="0" max="100" step=".01" value="5"></label>
           <label data-fee>单边滑点<input name="slippage" type="number" min="0" max=".05" step=".0001" value=".0001"></label>
           <label data-fee>对照策略<select name="benchmark"></select></label>
+          <label data-cash hidden>每月投入（元）<input name="monthly_contribution" type="number" min="1" max="1000000"></label>
+          <label data-threshold hidden>卖出偏离阈值（百分点）<input name="cash_threshold" type="number" min="0.01" max="100" step="0.01"></label>
+          <label data-name hidden>策略名称<input name="strategy_label" maxlength="80"></label>
+          ${conditionEditorMarkup}
           <label data-vol hidden>波动窗口（日）<input name="volatility_days" type="number" min="2" max="252"></label>
           <label data-vol hidden>目标年化波动（%）<input name="target_volatility" type="number" min="1" max="100" step=".1"></label>
           <label data-symbols hidden>证券（用逗号分隔）<input name="symbols" value="510300,510500,515450,512800,600036,600519"></label>
+          <button type="button" class="btn btn-outline" data-save hidden>保存策略</button>
           <button type="submit" class="btn btn-primary">${strategiesOnly ? '运行回测' : '运行研究'}</button>
         </form>
         <p class="qr-description" data-setup></p>
@@ -79,7 +98,14 @@ export class StrategyWorkbench {
     this.setup = root.querySelector('[data-setup]')!
     this.status = root.querySelector('[role=status]')!
     this.result = root.querySelector('[data-result]')!
-    this.select.onchange = () => this.configure()
+    this.editor = new ConditionEditor(this.form.querySelector<HTMLElement>('[data-conditions]')!, () => this.edit())
+    this.select.onchange = () => { this.report = undefined; this.configure() }
+    this.form.oninput = event => {
+      const target = event.target
+      if ((target instanceof HTMLInputElement || target instanceof HTMLSelectElement)
+          && !['choice', 'start', 'end'].includes(target.name)) this.edit()
+    }
+    this.button('save').onclick = () => void this.perform(() => this.save())
     this.reports.onchange = () => {
       const id = this.reports.value
       if (id) void this.perform(async () => this.show(await request<Report>(`/reports/${id}`)))
@@ -91,11 +117,13 @@ export class StrategyWorkbench {
     }
     this.form.onsubmit = event => { event.preventDefault(); void this.perform(() => this.run()) }
     this.button('start').onclick = () => void this.perform(async () => {
-      const item = await request<Track>('/tracks', { report_id: this.report!.id })
+      const saved = this.saved()
+      const source = saved && !this.dirty ? { strategy_id: saved.id, version: saved.version }
+        : { report_id: this.report!.id }
+      const item = await request<Track>('/tracks', source)
       await this.load()
       this.tracks.value = item.id
-      this.buttons()
-      this.status.textContent = '已冻结策略和费用。实际投入 0 元。'
+      this.showTrack(await request<Track & { results: Record<string, Result> }>('/tracks/' + item.id))
     })
     for (const action of ['update', 'stop']) this.button(action).onclick = () => void this.perform(async () => {
       const id = this.tracks.value
@@ -114,6 +142,10 @@ export class StrategyWorkbench {
       this.select.replaceChildren()
       const groups = [
         ['引擎策略', 's', this.catalog.strategies],
+        ['新建', 'c', this.strategiesOnly ? [] : [{ id: 'conditions', label: '因子条件策略' }]],
+        ['已保存策略', 'd', this.catalog.saved_strategies.map(item => ({
+          id: item.id + '/' + item.version, label: item.label + ' · v' + item.version,
+        }))],
         ['研究方法', 'm', this.strategiesOnly ? [] : this.catalog.methods],
       ] as const
       for (const [title, prefix, items] of groups) {
@@ -128,9 +160,8 @@ export class StrategyWorkbench {
         report => !this.strategiesOnly || report.kind === 'portfolio',
       ))
       this.options(this.tracks, '选择纸面账户', this.catalog.tracks.map(item => ({
-        id: item.id, label: this.catalog?.strategies.find(row => row.id === item.strategy)?.label ?? item.strategy,
+        id: item.id, label: item.label ?? this.catalog?.strategies.find(row => row.id === item.strategy)?.label ?? item.strategy,
       })))
-      this.options(this.form.elements.namedItem('benchmark') as HTMLSelectElement, '使用预设对照', this.catalog.strategies)
       if (!old) this.configure()
       this.buttons()
     } catch (error) {
@@ -144,36 +175,133 @@ export class StrategyWorkbench {
     if (items.some(item => item.id === previous)) select.value = previous
   }
 
+  private field(name: string): HTMLInputElement {
+    return this.form.elements.namedItem(name) as HTMLInputElement
+  }
+
+  private saved(): Saved | undefined {
+    if (!this.select.value.startsWith('d:')) return
+    return this.catalog?.saved_strategies.find(item => item.id + '/' + item.version === this.select.value.slice(2))
+  }
+
+  private preset(): Omit<Preset, 'id'> | undefined {
+    const saved = this.saved()
+    return saved ? saved.rules[saved.strategy]
+      : this.catalog?.strategies.find(item => this.select.value === 's:' + item.id)
+  }
+
+  private conditional(): boolean {
+    return this.select.value === 'c:conditions' || this.saved()?.strategy === 'conditions'
+  }
+
+  private edit(): void {
+    this.dirty = true
+    this.report = undefined
+    this.buttons()
+  }
+
   private configure(): void {
-    const [, id] = this.select.value.split(':')
-    const preset = this.catalog?.strategies.find(item => item.id === id)
-    const method = this.catalog?.methods.find(item => item.id === id)
-    for (const label of this.form.querySelectorAll<HTMLElement>('[data-fee]')) label.hidden = !preset
+    const id = this.select.value.slice(2)
+    const preset = this.preset()
+    const saved = this.saved()
+    const condition = this.conditional()
+    const method = this.catalog?.methods.find(item => this.select.value === 'm:' + item.id)
+    this.dirty = false
+    for (const label of this.form.querySelectorAll<HTMLElement>('[data-fee]')) label.hidden = !preset && !condition
     for (const label of this.form.querySelectorAll<HTMLElement>('[data-vol]')) label.hidden = !preset?.volatility_days
     const configurable = !method || method.mode === 'daily' || ['share_classes', 'active_funds', 'cash_flow_styles'].includes(id)
     for (const label of this.form.querySelectorAll<HTMLElement>('[data-window]')) label.hidden = !configurable
-    const weights = this.form.elements.namedItem('weights') as HTMLInputElement
-    weights.value = ''
-    weights.disabled = !preset
     this.form.querySelector<HTMLElement>('[data-symbols]')!.hidden = method?.mode !== 'daily'
+    this.form.querySelector<HTMLElement>('[data-name]')!.hidden = this.strategiesOnly || (!preset && !condition)
+    this.form.querySelector<HTMLElement>('[data-cash]')!.hidden = !preset?.cash_mode
+    this.form.querySelector<HTMLElement>('[data-threshold]')!.hidden = preset?.cash_mode !== 'threshold'
+    this.button('save').hidden = this.strategiesOnly || (!preset && !condition)
+    this.button('save').textContent = saved ? '保存新版本' : '保存策略'
+    this.field('strategy_label').value = saved?.label ?? preset?.label ?? ''
+    this.field('weights').disabled = !preset && !condition
+    this.field('weights').value = preset
+      ? Object.entries(preset.weights).map(([symbol, weight]) => symbol + '=' + Number((100 * weight).toPrecision(12))).join(', ')
+      : condition ? '510300=100' : ''
+    this.field('initial').value = String(saved?.settings.initial ?? 50000)
+    this.field('commission').value = String(saved?.settings.commission ?? .0003)
+    this.field('minimum_fee').value = String(saved?.settings.minimum_fee ?? 5)
+    this.field('slippage').value = String(saved?.settings.slippage ?? .0001)
+    this.field('monthly_contribution').value = String(preset?.monthly_contribution || 1000)
+    this.field('cash_threshold').value = String(100 * (preset?.cash_threshold ?? .05))
+    const benchmark = this.form.elements.namedItem('benchmark') as HTMLSelectElement
+    this.options(benchmark, '使用预设对照', (this.catalog?.strategies ?? []).filter(
+      candidate => Boolean(candidate.cash_mode) === Boolean(preset?.cash_mode),
+    ))
+    benchmark.value = Object.keys(saved?.rules ?? {}).find(key => key !== saved?.strategy) ?? ''
     if (preset?.volatility_days) {
-      ;(this.form.elements.namedItem('volatility_days') as HTMLInputElement).value = String(preset.volatility_days)
-      ;(this.form.elements.namedItem('target_volatility') as HTMLInputElement).value = String(preset.target_volatility * 100)
+      this.field('volatility_days').value = String(preset.volatility_days)
+      this.field('target_volatility').value = String(preset.target_volatility * 100)
     }
-    this.setup.textContent = preset
-      ? Object.entries(preset.weights).map(([code, weight]) => `${code} ${percentage(weight)}`).join(' · ')
-      : method?.missing.length ? `缺少数据：${method.missing.join('、')}`
-      : method?.mode === 'archive' ? '使用本机已核验的公开研究样本。' : ''
+    this.editor.configure(condition, this.catalog?.condition_factors ?? [], preset?.conditions)
+    this.setup.textContent = condition && !saved ? '组合因子条件后保存策略，即可回测或跟踪。'
+      : preset ? Object.entries(preset.weights).map(([code, weight]) => code + ' ' + percentage(weight)).join(' · ')
+        : method?.missing.length ? '缺少数据：' + method.missing.join('、')
+          : method?.mode === 'archive' ? '使用本机已核验的公开研究样本。' : ''
     this.buttons()
+  }
+
+  private parameters(): Record<string, unknown> {
+    const preset = this.preset()
+    const result: Record<string, unknown> = {}
+    if (preset?.volatility_days) {
+      result.volatility_days = Number(this.field('volatility_days').value)
+      result.target_volatility = Number(this.field('target_volatility').value) / 100
+    }
+    const weights = this.field('weights').value.trim()
+    if (weights) {
+      const entries = weights.split(/[,，]/).map(item => item.trim().split('=').map(value => value.trim()))
+      if (entries.some(([code, weight, ...rest]) => !/^\d{6}$/.test(code) || !weight || rest.length
+        || !Number.isFinite(Number(weight))) || new Set(entries.map(entry => entry[0])).size !== entries.length) {
+        throw new Error('权重格式示例：510300=60,511010=30,518880=10')
+      }
+      result.weights = Object.fromEntries(entries.map(([code, weight]) => [code, Number(weight) / 100]))
+    }
+    if (preset?.cash_mode) {
+      result.monthly_contribution = this.field('monthly_contribution').valueAsNumber
+      result.cash_threshold = this.field('cash_threshold').valueAsNumber / 100
+    }
+    return result
+  }
+
+  private costs(): Record<string, number> {
+    return Object.fromEntries(['initial', 'commission', 'minimum_fee', 'slippage'].map(
+      key => [key, this.field(key).valueAsNumber],
+    ))
+  }
+
+  private async save(): Promise<void> {
+    const saved = this.saved()
+    const template = saved?.strategy ?? this.select.value.slice(2)
+    const benchmark = (this.form.elements.namedItem('benchmark') as HTMLSelectElement).value
+    const label = this.field('strategy_label').value.trim()
+    if (!label) throw new Error('请输入策略名称')
+    const item = await request<Saved>('/workbench/definitions', {
+      id: saved?.id, label, template, parameters: this.parameters(), settings: this.costs(),
+      ...(this.conditional() ? { conditions: this.editor.read() } : {}),
+      ...(benchmark ? { benchmarks: [benchmark] } : {}),
+    })
+    await this.load()
+    this.select.value = 'd:' + item.id + '/' + item.version
+    this.report = undefined
+    this.configure()
+    this.status.textContent = '已保存 v' + item.version + '，可直接开启零投入跟踪。'
   }
 
   private buttons(): void {
     const id = this.select.value.slice(2)
-    const method = this.catalog?.methods.find(item => item.id === id)
+    const method = this.catalog?.methods.find(item => this.select.value === 'm:' + item.id)
     const track = this.catalog?.tracks.find(item => item.id === this.tracks.value)
+    const saved = this.saved()
     this.form.querySelector<HTMLButtonElement>('[type=submit]')!.disabled =
-      this.busy || !this.catalog || !id || !!method?.missing.length
-    this.button('start').disabled = this.busy || this.report?.kind !== 'portfolio'
+      this.busy || !this.catalog || !id || !!method?.missing.length || (this.conditional() && !saved)
+      || (Boolean(saved) && this.dirty)
+    this.button('save').disabled = this.busy || !id
+    this.button('start').disabled = this.busy || (this.report?.kind !== 'portfolio' && !(saved && !this.dirty))
     for (const action of ['update', 'stop']) this.button(action).disabled = this.busy || !track || track.status === 'stopped'
   }
 
@@ -198,29 +326,22 @@ export class StrategyWorkbench {
       ['start', 'end'].filter(key => fields.get(key)).map(key => [key, fields.get(key)]),
     ) : {}
     if (useWindow) payload.initial = Number(fields.get('initial'))
-    if (mode === 's') {
-      for (const key of ['commission', 'minimum_fee', 'slippage']) payload[key] = Number(fields.get(key))
+    let endpoint: string
+    const saved = this.saved()
+    if (saved) {
+      endpoint = '/workbench/definitions/' + saved.id + '/' + saved.version + '/run'
+    } else if (mode === 's') {
+      Object.assign(payload, this.costs())
       if (fields.get('benchmark')) payload.benchmarks = [fields.get('benchmark')]
-      const preset = this.catalog!.strategies.find(row => row.id === id)!
-      const parameters: Record<string, unknown> = {}
-      if (preset.volatility_days) {
-        parameters.volatility_days = Number(fields.get('volatility_days'))
-        parameters.target_volatility = Number(fields.get('target_volatility')) / 100
+      payload.parameters = this.parameters()
+      endpoint = '/workbench/strategies/' + id
+    } else {
+      if (this.catalog!.methods.find(row => row.id === id)?.mode === 'daily') {
+        payload.symbols = String(fields.get('symbols')).split(/[\s,，]+/).filter(Boolean)
       }
-      const weights = String(fields.get('weights') ?? '').trim()
-      if (weights) {
-        const entries = weights.split(/[,，]/).map(x => x.trim().split('='))
-        if (entries.some(([code, weight, ...rest]) => !/^\d{6}$/.test(code) || !weight || rest.length
-          || !Number.isFinite(Number(weight))) || new Set(entries.map(entry => entry[0])).size !== entries.length) {
-          throw new Error('权重格式示例：510300=60,511010=30,518880=10')
-        }
-        parameters.weights = Object.fromEntries(entries.map(([code, weight]) => [code, Number(weight) / 100]))
-      }
-      payload.parameters = parameters
-    } else if (this.catalog!.methods.find(row => row.id === id)?.mode === 'daily') {
-      payload.symbols = String(fields.get('symbols')).split(/[\s,，]+/).filter(Boolean)
+      endpoint = '/workbench/methods/' + id
     }
-    const report = await request<Report>(`/workbench/${mode === 's' ? 'strategies' : 'methods'}/${id}`, payload)
+    const report = await request<Report>(endpoint, payload)
     this.show(report)
     await this.load()
     this.reports.value = report.id
@@ -261,6 +382,20 @@ export class StrategyWorkbench {
     this.status.textContent = [statusLabels[track.live_status] ?? track.live_status, track.last_day, track.error, '实际投入 0 元']
       .filter(Boolean).join(' · ')
     this.addResults(track.results, '零投入纸面结果')
+    const strategy = track.results[track.strategy]
+    this.details('当前持仓', Object.entries(strategy.positions ?? {}).map(([symbol, units]) => [
+      symbol, String(units), strategy.current_weights_pct?.[symbol] == null ? '—'
+        : strategy.current_weights_pct[symbol].toFixed(2) + '%',
+    ]), ['证券', '份额', '仓位'])
+    this.details('模拟成交', strategy.fills.map(row => [
+      row.day, row.signal, row.symbol, row.side === 'buy' ? '买' : '卖', String(row.quantity),
+    ]), ['交易日', '信号日', '证券', '方向', '份额'])
+    this.details('未成交记录', strategy.blocked.map(row => [
+      row.day, row.symbol, statusLabels[row.reason] ?? row.reason,
+    ]), ['交易日', '证券', '原因'])
+    if (strategy.missing_signals?.length) {
+      this.status.textContent += ' · 缺因子数据：' + strategy.missing_signals.join('、')
+    }
   }
 
   private addText(tag: 'h3', label: string): void {
@@ -271,9 +406,19 @@ export class StrategyWorkbench {
 
   private addResults(results: Record<string, Result>, label: string): void {
     this.addText('h3', label)
-    this.result.append(this.table(['方案', '费后期末', '最大回撤', '成交费用', '主策略多赚'],
-      Object.entries(results).map(([key, row]) => [row.label ?? this.catalog?.strategies.find(item => item.id === key)?.label ?? key,
-        cash(row.equity), percentage(row.max_drawdown), cash(row.cost), row.difference == null ? '—' : cash(row.difference)])))
+    const cashFlow = Object.values(results).some(row => row.invested != null)
+    const headers = ['方案', '费后期末', '最大回撤', '成交费用', '主策略多赚']
+    if (cashFlow) headers.push('累计模拟入金', '费后盈亏', '可用现金', '平均权重偏差')
+    this.result.append(this.table(headers, Object.entries(results).map(([key, row]) => {
+      const cells = [row.label ?? this.catalog?.strategies.find(item => item.id === key)?.label ?? key,
+        cash(row.equity), percentage(row.max_drawdown), cash(row.cost), row.difference == null ? '—' : cash(row.difference)]
+      if (cashFlow) {
+        cells.push(row.invested == null ? '—' : cash(row.invested), row.profit == null ? '—' : cash(row.profit),
+          row.available_cash == null ? '—' : cash(row.available_cash),
+          row.weight_error_pp == null ? '—' : row.weight_error_pp.toFixed(2) + ' 个百分点')
+      }
+      return cells
+    })))
   }
 
   private details(title: string, rows: string[][], headers: string[]): void {

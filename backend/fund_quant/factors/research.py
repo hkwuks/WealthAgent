@@ -7,18 +7,21 @@ from datetime import date, datetime, time, timedelta
 import json
 from pathlib import Path
 import sqlite3
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pandas as pd
 
-from .research_data import EXCHANGE_TZ, PROJECT, MarketLoader
+from backend.core.factor.registry import FactorRegistry
+from . import load_all
+from .research_data import DailyMarket, EXCHANGE_TZ, PROJECT, MarketLoader
 from .research_evaluation import (
-    FAMILIES, PreparedFactor, brief, definition, relative, run_window, settings,
+    FAMILIES, PreparedFactor, brief, definition, factor_for, relative, run_window, settings,
     signal_weights, templates, windows,
 )
 from .research_validation import AnnualValidation
 from .research_methods import ResearchMethods
-from ..backtest.factor_execution import metrics, new_account, step
+from ..backtest.factor_execution import _venue_limit, metrics, new_account, step
+from ..backtest.strategy_conditions import freeze_conditions
 from ..backtest import portfolio_research as portfolios
 
 
@@ -32,6 +35,9 @@ class ResearchService:
         with self._connect() as con:
             con.executescript("""
                 CREATE TABLE IF NOT EXISTS factors (
+                    id TEXT NOT NULL, version INTEGER NOT NULL, data TEXT NOT NULL,
+                    PRIMARY KEY (id, version));
+                CREATE TABLE IF NOT EXISTS strategies (
                     id TEXT NOT NULL, version INTEGER NOT NULL, data TEXT NOT NULL,
                     PRIMARY KEY (id, version));
                 CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -82,6 +88,69 @@ class ResearchService:
         with self._connect() as con:
             return self._row(con.execute(
                 "SELECT data FROM factors WHERE id = ? AND version = ?", (key, version)).fetchone())
+
+    def strategy_factors(self):
+        load_all()
+        builtin = [dict(id=f"registered:{m.name}", version=0, label=m.display_name)
+                   for m in FactorRegistry.list(domain="fund") if m.category in ("technical", "behavioral")]
+        return builtin + [{key: factor[key] for key in ("id", "version", "label")} for factor in self.factors()]
+
+    def _condition_factor(self, factor_id, version):
+        if factor_id.startswith("registered:"):
+            if version != 0:
+                raise ValueError("注册因子版本无效")
+            if not any(row["id"] == factor_id and row["version"] == version for row in self.strategy_factors()):
+                raise ValueError("该注册因子不适用于日线条件")
+            item = {"formula": factor_id, "label": factor_id, "direction": 1}
+            factor_for(item)
+            return item
+        return self.factor(factor_id, version)
+
+    def save_strategy(self, raw):
+        label = raw.get("label")
+        name = raw.get("template")
+        key = raw.get("id")
+        if (not isinstance(label, str) or not label.strip() or len(label.strip()) > 80
+                or not isinstance(name, str) or (key is not None and not isinstance(key, str))):
+            raise ValueError("请输入有效的策略名称和模板")
+        overrides = self._parameters(raw.get("parameters", {}))
+        if name == "conditions":
+            overrides["conditions"] = freeze_conditions(raw.get("conditions"), self._condition_factor)
+        elif "conditions" in raw:
+            raise ValueError("当前模板不支持因子买卖条件")
+        preset = portfolios.resolve(name, overrides)
+        given = raw.get("settings", {})
+        if not isinstance(given, dict):
+            raise ValueError("资金和费率必须是参数对象")
+        rules = self._declared_rules(name, preset, raw.get("benchmarks"))
+        symbols = sorted({symbol for rule in rules.values() for symbol in rule.weights})
+        config = settings({**given, "start": None, "end": None, "symbols": symbols})
+        with self._connect(write=True) as con:
+            strategy_id = key or uuid4().hex
+            latest = con.execute("SELECT max(version) FROM strategies WHERE id=?", (strategy_id,)).fetchone()[0]
+            if key is not None and latest is None:
+                raise KeyError("策略不存在")
+            version = (latest or 0) + 1
+            item = dict(id=strategy_id, version=version, label=label.strip(), strategy=name,
+                        settings=config, rules={k: asdict(rule) for k, rule in rules.items()})
+            item["rules"][name]["label"] = item["label"]
+            con.execute("INSERT INTO strategies VALUES (?, ?, ?)", (strategy_id, version, self._json(item)))
+        return item
+
+    def strategies(self):
+        with self._connect() as con:
+            return [self._row(r) for r in con.execute("SELECT data FROM strategies ORDER BY rowid DESC")]
+
+    def strategy(self, key, version):
+        with self._connect() as con:
+            return self._row(con.execute(
+                "SELECT data FROM strategies WHERE id=? AND version=?", (key, version)).fetchone())
+
+    def saved_portfolio(self, key, version, raw):
+        item = self.strategy(key, version)
+        config = settings({**item["settings"], "start": raw.get("start"), "end": raw.get("end")})
+        rules = {name: portfolios.PortfolioPreset(**r) for name, r in item["rules"].items()}
+        return self._portfolio_report(item["strategy"], rules, config)
 
     @staticmethod
     def _coverage(market):
@@ -144,26 +213,45 @@ class ResearchService:
                 WHERE json_extract(data, '$.kind') IN ('portfolio', 'method') ORDER BY rowid DESC""")
             return [dict(id=key, label=label, kind=kind) for key, label, kind in rows]
 
-    def portfolio(self, name, raw):
-        allowed = {"weights", "period", "volatility_days", "target_volatility", "trend_days"}
-        overrides = raw.get("parameters", {})
-        if not isinstance(overrides, dict) or overrides.keys() - allowed:
+    @staticmethod
+    def _parameters(raw):
+        allowed = {"weights", "period", "volatility_days", "target_volatility", "trend_days",
+                   "monthly_contribution", "cash_threshold"}
+        if not isinstance(raw, dict) or raw.keys() - allowed:
             raise ValueError("策略参数不受支持")
-        preset = portfolios.resolve(name, overrides)
+        return dict(raw)
+
+    @staticmethod
+    def _declared_rules(name, preset, compare):
         defaults = {
             "vol_300": ["full_300", "half_300"], "vol_500": ["full_500", "half_500"],
             "vol_gold": ["hold_gold", "fixed_gold"],
             "dividend_low_vol": ["stock_bond_gold", "dividend"],
             "dividend_low_vol_trend": ["stock_bond_gold", "dividend_low_vol"],
         }
-        compare = raw.get("benchmarks", defaults.get(name, [preset.benchmark] if preset.benchmark else []))
+        if compare is None:
+            compare = defaults.get(name, [preset.benchmark] if preset.benchmark else [])
         if (not isinstance(compare, list) or len(compare) > 3
                 or any(not isinstance(key, str) or key not in portfolios.PRESETS for key in compare)):
             raise ValueError("对照最多为三个已有策略")
         rules = {name: preset}
-        rules.update((key, portfolios.resolve(key)) for key in dict.fromkeys(compare) if key != name)
+        for key in dict.fromkeys(compare):
+            if key == name:
+                continue
+            if bool(portfolios.PRESETS[key].cash_mode) != bool(preset.cash_mode):
+                raise ValueError("月投策略与对照必须采用相同的入金")
+            same_cash = dict(weights=preset.weights, monthly_contribution=preset.monthly_contribution,
+                             cash_threshold=preset.cash_threshold) if preset.cash_mode else None
+            rules[key] = portfolios.resolve(key, same_cash)
+        return rules
+
+    def portfolio(self, name, raw):
+        preset = portfolios.resolve(name, self._parameters(raw.get("parameters", {})))
+        rules = self._declared_rules(name, preset, raw.get("benchmarks"))
         symbols = sorted({symbol for rule in rules.values() for symbol in rule.weights})
-        config = settings({**raw, "symbols": symbols})
+        return self._portfolio_report(name, rules, settings({**raw, "symbols": symbols}))
+
+    def _portfolio_report(self, name, rules, config):
         if config["start"] is None or config["end"] is None:
             raise ValueError("请选择回测起止日期")
         market = self._market(config)
@@ -248,13 +336,8 @@ class ResearchService:
         before = now.date() - timedelta(days=now.time() < time(15, 15))
         config = report["settings"]
         if report.get("kind") == "portfolio":
-            track = dict(id=uuid4().hex, kind="portfolio", report_id=report_id, strategy=report["strategy"],
-                         rules=report["rules"], settings=config, status="running", created_at=now.isoformat(),
-                         after=before.isoformat(), actual_cash=0, live_status="waiting_for_market",
-                         accounts={key: new_account(config["initial"]) for key in report["rules"]})
-            with self._connect(write=True) as con:
-                con.execute("INSERT INTO tracks VALUES (?, ?)", (track["id"], self._json(track)))
-            return track
+            return self._start_portfolio(report["strategy"], report["rules"], config, now, before,
+                                         report_id=report_id)
         track = dict(id=uuid4().hex, report_id=report_id, factor=report["factor"], settings=config,
                      status="running", created_at=now.isoformat(), after=before.isoformat(),
                      actual_cash=0, live_status="waiting_for_market", session_days=0,
@@ -264,6 +347,37 @@ class ResearchService:
             con.execute("INSERT INTO tracks VALUES (?, ?)", (track["id"], self._json(track)))
         return track
 
+    @staticmethod
+    def _portfolio_state(name, rules, config, now, after, **source):
+        return dict(id=uuid4().hex, kind="portfolio", strategy=name, rules=rules, settings=config,
+                    status="running", created_at=now.isoformat(), after=after.isoformat(), actual_cash=0,
+                    live_status="waiting_for_market", accounts={key: new_account(config["initial"]) for key in rules},
+                    **source)
+
+    def _start_portfolio(self, name, rules, config, now, after, **source):
+        track = self._portfolio_state(name, rules, config, now, after, **source)
+        with self._connect(write=True) as con:
+            con.execute("INSERT INTO tracks VALUES (?, ?)", (track["id"], self._json(track)))
+        return track
+
+    def start_strategy(self, key, version):
+        saved = self.strategy(key, version)
+        now = self.clock().astimezone(EXCHANGE_TZ)
+        source = {"id": key, "version": version}
+        with self._connect(write=True) as con:
+            row = con.execute(
+                """SELECT data FROM tracks WHERE json_extract(data, '$.status')='running'
+                   AND json_extract(data, '$.saved_strategy.id')=?
+                   AND json_extract(data, '$.saved_strategy.version')=?""", (key, version)
+            ).fetchone()
+            if row is not None:
+                item = self._row(row)
+                return {k: v for k, v in item.items() if k != "cash_history"}
+            track = self._portfolio_state(saved["strategy"], saved["rules"], saved["settings"], now, now.date(),
+                                          saved_strategy=source)
+            con.execute("INSERT INTO tracks VALUES (?, ?)", (track["id"], self._json(track)))
+            return track
+
     def tracks(self, kind="factor"):
         with self._connect() as con:
             out = []
@@ -271,7 +385,9 @@ class ResearchService:
                 item = self._row(row)
                 if item.get("kind") == "portfolio":
                     if kind in ("portfolio", "all"):
-                        out.append({k: item[k] for k in ("id", "strategy", "status", "live_status", "after")})
+                        summary = {k: item[k] for k in ("id", "strategy", "status", "live_status", "after")}
+                        summary["label"] = item.get("label", item["rules"][item["strategy"]]["label"])
+                        out.append(summary)
                     continue
                 if kind == "portfolio":
                     continue
@@ -292,8 +408,16 @@ class ResearchService:
 
     @staticmethod
     def _portfolio_track(item):
-        results = {key: portfolios.summary(account) for key, account in item["accounts"].items()}
-        return {**item, "last_day": item["accounts"][item["strategy"]]["last_day"], "results": results}
+        results = {key: {**portfolios.summary(account), "label": item["rules"][key]["label"]}
+                   for key, account in item["accounts"].items()}
+        equity = results[item["strategy"]]["equity"]
+        for key, result in results.items():
+            result["difference"] = round(equity - result["equity"], 2)
+            if item["rules"][key].get("cash_mode") and "invested" not in result:
+                result.update(invested=item["settings"]["initial"], profit=0,
+                              available_cash=item["settings"]["initial"], deposits=0)
+        visible = {k: v for k, v in item.items() if k != "cash_history"}
+        return {**visible, "last_day": item["accounts"][item["strategy"]]["last_day"], "results": results}
 
     def stop(self, key):
         with self._connect(write=True) as con:
@@ -361,6 +485,9 @@ class ResearchService:
             if item["status"] != "running":
                 return self._portfolio_track(item)
             since = item["accounts"][item["strategy"]]["last_day"] or item["after"]
+            history = item.get("cash_history")
+            if history:
+                since = max(since, history[-1]["day"])
             days = [day for day in market.calendar if pd.Timestamp(since) < day <= pd.Timestamp(through)]
             complete = []
             item["live_status"] = "waiting_for_market"
@@ -371,14 +498,105 @@ class ResearchService:
                     item.update(live_status="waiting_for_data", error=f"{day.date()} 日线未齐：{'、'.join(missing)}")
                     break
                 complete.append(day)
-            for name, state in item["accounts"].items():
-                rule = portfolios.PortfolioPreset(**item["rules"][name])
-                portfolios.run_portfolio(market, config, rule, complete, account=state, frozen=item["after"])
-            if complete and item["live_status"] == "waiting_for_market":
-                item["live_status"] = "updated"
+            if any(rule.get("cash_mode") for rule in item["rules"].values()):
+                self._append_cash_history(item, market, complete)
+                self._replay_cash(item)
+            else:
+                for name, state in item["accounts"].items():
+                    rule = portfolios.PortfolioPreset(**item["rules"][name])
+                    portfolios.run_portfolio(market, config, rule, complete, account=state, frozen=item["after"])
+                if complete and item["live_status"] == "waiting_for_market":
+                    item["live_status"] = "updated"
             item["source"] = market.source
             con.execute("UPDATE tracks SET data = ? WHERE id = ?", (self._json(item), key))
         return self._portfolio_track(item)
+
+    @staticmethod
+    def _append_cash_history(item, market, days):
+        history = item.setdefault("cash_history", [])
+        symbols = item["settings"]["symbols"]
+        fields = {"date", "open", "high", "low", "close", "volume", "dividend", "split", "dividend_pay_date",
+                  "split_round_up", "tradestatus", "limit_fraction", "limit_up", "limit_down",
+                  "derived_limit_up", "derived_limit_down"}
+
+        def bars_for(day):
+            bars = {s: market.bars[s].get(day) for s in symbols}
+            if any(row is None for row in bars.values()):
+                return None
+            return {s: {"date": day.date().isoformat(),
+                        **{k: v for k, v in row.items() if k in fields and v is not None and not pd.isna(v)}}
+                    for s, row in bars.items()}
+
+        if days and not history:
+            index = market.calendar.index(days[0])
+            previous = market.calendar[index - 1] if index else None
+            bars = bars_for(previous) if previous is not None else None
+            if not bars:
+                item.update(live_status="waiting_for_data", error="缺少建仓前一交易日参考价")
+                return
+            history.append({"day": previous.date().isoformat(), "observed": False, "bars": bars})
+        started = bool(history and history[-1]["observed"])
+        for day in days:
+            bars = bars_for(day)
+            if not bars:
+                item.update(live_status="waiting_for_data", error=f"{day.date()} 日线未齐")
+                break
+            if not started:
+                started = all(bars[s]["volume"] > 0 and bars[s].get("tradestatus") != 0
+                              and not _venue_limit(s, bars[s], (history[-1]["bars"][s]["close"] -
+                                                                bars[s]["dividend"]) / bars[s]["split"],
+                                                   False, dated_etf_limits=True)
+                              for s in symbols)
+            history.append({"day": day.date().isoformat(), "observed": started, "bars": bars})
+        if started and days and item["live_status"] == "waiting_for_market":
+            item["live_status"] = "updated"
+
+    @staticmethod
+    def _replay_cash(item):
+        history = item.get("cash_history", [])
+        observed = {r["day"] for r in history if r["observed"]}
+        if not observed:
+            return
+        config = item["settings"]
+        market = DailyMarket({s: [r["bars"][s] for r in history] for s in config["symbols"]})
+        days = [day for day in market.calendar if day.date().isoformat() in observed]
+        for key, definition in item["rules"].items():
+            preset = portfolios.PortfolioPreset(**definition)
+            item["accounts"][key] = portfolios.run_portfolio(market, config, preset, days, frozen=item["after"])
+
+    def import_cash_accounts(self, frozen, history, verify):
+        """Resume a validated local paper ledger in one transaction."""
+        now = self.clock().astimezone(EXCHANGE_TZ)
+        mode_names = {"proportional": "cash_proportional", "underweight": "cash_underweight",
+                      "threshold": "cash_threshold"}
+        with self._connect(write=True) as con:
+            result = []
+            for budget in frozen["monthly_deposits"]:
+                source = f'{frozen["strategy"]}:{frozen["frozen_on"]}:{budget}'
+                track_id = uuid5(NAMESPACE_URL, f"wealthagent:local-paper:{source}").hex
+                existing = con.execute("SELECT data FROM tracks WHERE id=?", (track_id,)).fetchone()
+                if existing is not None:
+                    item = self._row(existing)
+                    if item.get("local_origin") != source:
+                        raise ValueError("目标跟踪标识冲突")
+                else:
+                    weights = frozen["weights"]
+                    overrides = dict(weights=weights, cash_threshold=frozen["threshold"], monthly_contribution=budget)
+                    rules = {preset: asdict(portfolios.resolve(preset, overrides)) for preset in mode_names.values()}
+                    config = settings({**frozen["costs"], "initial": frozen["initial_per_account"],
+                                       "symbols": list(weights)})
+                    item = self._portfolio_state("cash_underweight", rules, config, now,
+                                                 date.fromisoformat(frozen["frozen_on"]),
+                                                 local_origin=source, label=f"股债金新钱再平衡 · 每月 {budget} 元")
+                    item.update(id=track_id, cash_history=history)
+                    self._replay_cash(item)
+                    if item["accounts"]["cash_underweight"]["last_day"]:
+                        item["live_status"] = "updated"
+                    if verify is not None:
+                        verify(budget, mode_names, self._portfolio_track(item))
+                    con.execute("INSERT INTO tracks VALUES (?, ?)", (track_id, self._json(item)))
+                result.append(self._portfolio_track(self._row((self._json(item),))))
+        return result
 
     def _live_error(self, key, error):
         with self._connect(write=True) as con:

@@ -28,7 +28,9 @@ class TestRequest(BaseModel):
 
 
 class TrackRequest(BaseModel):
-    report_id: str
+    report_id: str | None = None
+    strategy_id: str | None = None
+    version: int | None = None
 
 
 def _result(method, *args):
@@ -51,12 +53,24 @@ def catalog():
 @router.get("/workbench")
 def workbench():
     return {"success": True, "data": {"strategies": portfolio_catalog(), "methods": service().methods.catalog(),
-                                      "reports": service().workbench_reports(), "tracks": service().tracks("portfolio")}}
+                                      "reports": service().workbench_reports(), "tracks": service().tracks("portfolio"),
+                                      "saved_strategies": service().strategies(),
+                                      "condition_factors": service().strategy_factors()}}
 
 
 @router.post("/workbench/strategies/{name}")
 def test_strategy(name: str, payload: dict):
     return _result(service().portfolio, name, payload)
+
+
+@router.post("/workbench/definitions", status_code=201)
+def save_strategy(payload: dict):
+    return _result(service().save_strategy, payload)
+
+
+@router.post("/workbench/definitions/{strategy_id}/{version}/run")
+def run_saved_strategy(strategy_id: str, version: int, payload: dict):
+    return _result(service().saved_portfolio, strategy_id, version, payload)
 
 
 @router.post("/workbench/methods/{name}")
@@ -96,7 +110,11 @@ def list_tracks():
 
 @router.post("/tracks", status_code=201)
 def start_track(request: TrackRequest):
-    return _result(service().start, request.report_id)
+    if request.report_id and request.strategy_id is None and request.version is None:
+        return _result(service().start, request.report_id)
+    if request.strategy_id and request.report_id is None and request.version is not None and request.version > 0:
+        return _result(service().start_strategy, request.strategy_id, request.version)
+    raise HTTPException(422, "请选择一份已验证报告或一个已保存的策略版本")
 
 
 @router.get("/tracks/{track_id}")
