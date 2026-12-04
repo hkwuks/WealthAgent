@@ -1,8 +1,10 @@
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
 import json
 import sqlite3
+from threading import Barrier, Event
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -149,10 +151,10 @@ def test_import_resumes_two_budgets_and_keeps_source_and_cursor(tmp_path, monkey
     assert service.tracks("all")[0]["id"] == failed_id
     original_run = service.run
 
-    def run_with_one_failure(key):
+    def run_with_one_failure(key, **options):
         if key == failed_id:
             raise RuntimeError("isolated account failure")
-        return original_run(key)
+        return original_run(key, **options)
 
     monkeypatch.setattr(service, "run", run_with_one_failure)
     service.run_active()
@@ -169,6 +171,52 @@ def test_import_resumes_two_budgets_and_keeps_source_and_cursor(tmp_path, monkey
         ]
         assert all(fill["day"] != gap_day for fill in result["fills"])
     assert original_run(updated["id"])["results"] == progressed["results"]
+
+    next_day, stop_day = "2025-03-05", "2025-03-06"
+    for i, code in enumerate(symbols):
+        partial[code].extend(bar(day, 10 + i) for day in (next_day, stop_day))
+    requests = []
+    previous_loader = service.loader
+
+    def record_load(*args, **options):
+        requests.append(args)
+        return previous_loader(*args, **options)
+
+    service.loader = record_load
+    service.clock = lambda: datetime.fromisoformat(next_day + "T16:00:00").replace(tzinfo=EXCHANGE_TZ)
+    monkeypatch.setattr(service, "run", original_run)
+    replay = service._replay_cash
+    calculating = Barrier(2, timeout=3)
+
+    def concurrent_replay(item):
+        calculating.wait()
+        return replay(item)
+
+    monkeypatch.setattr(service, "_replay_cash", concurrent_replay)
+    service.run_active()
+    assert len(requests) == 1
+    assert all(service.track(track["id"])["last_day"] == next_day for track in resumed)
+
+    started, finish = Event(), Event()
+    service.clock = lambda: datetime.fromisoformat(stop_day + "T16:00:00").replace(tzinfo=EXCHANGE_TZ)
+
+    def held_replay(item):
+        started.set()
+        assert finish.wait(4)
+        return replay(item)
+
+    monkeypatch.setattr(service, "_replay_cash", held_replay)
+    key = updated["id"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        updating = pool.submit(service.run, key)
+        try:
+            assert started.wait(2)
+            stopped = pool.submit(service.stop, key).result(timeout=2)
+            assert stopped["status"] == "stopped" and "results" in stopped
+        finally:
+            finish.set()
+        assert updating.result(timeout=2) == stopped
+    assert service.track(key)["last_day"] == next_day
 
 
 def test_cash_preset_applies_same_deposit_to_its_comparator(tmp_path):

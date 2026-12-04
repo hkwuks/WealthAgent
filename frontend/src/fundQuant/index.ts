@@ -27,6 +27,9 @@ export class FundQuantDashboard {
   private layout: LayoutManager | null = null
   private refreshTimer: ReturnType<typeof setInterval> | null = null
   private researchPanel: ResearchPanel | null = null
+  private poolReady?: Promise<void>
+  private active = false
+  private navPreloaded = false
 
   constructor(private readonly openResearch: (context: ResearchContext) => void) {}
 
@@ -76,27 +79,30 @@ export class FundQuantDashboard {
     this.researchPanel = new ResearchPanel(this.openResearch)
     this.researchPanel.init(researchContainer)
 
-    this.loadFundPool().then(() => {
-      // 后台预加载全部基金的净值数据
-      const codes = state.get('fundPool').map(f => f.fund_code)
-      if (codes.length) {
-        fundQuantApi.collectNavData(codes, 5).catch(() => {})
-      }
-      this.layout!.refreshAll()
-      this.startRefreshTimer()
-    })
+    this.poolReady = this.loadFundPool().catch(console.error)
   }
 
   /** 当 tab 切换到基金量化时调用 */
   onActivated(): void {
-    this.startRefreshTimer()
-    this.layout?.refreshAll()
+    this.active = true
     this.layout?.activateAll()
     this.researchPanel?.onActivated()
+    void this.poolReady?.then(() => {
+      if (!this.active) return
+      this.publishFundPool()
+      this.startRefreshTimer()
+      this.layout?.refreshAll()
+      const codes = state.get('fundPool').map(f => f.fund_code)
+      if (!this.navPreloaded && codes.length) {
+        this.navPreloaded = true
+        void fundQuantApi.collectNavData(codes, 5).catch(() => {})
+      }
+    })
   }
 
   /** 当 tab 切离基金量化时调用 */
   onDeactivated(): void {
+    this.active = false
     this.stopRefreshTimer()
   }
 
@@ -113,37 +119,36 @@ export class FundQuantDashboard {
   }
 
   private async loadFundPool(): Promise<void> {
-    try {
-      // 等待基金数据加载完成（重试直到有数据或超时）
-      let funds: any[] = []
-      for (let retry = 0; retry < 10; retry++) {
-        if (fundManager.getFunds().length > 0) break
-        await new Promise(r => setTimeout(r, 200))
-        if (retry === 0) await fundManager.loadFunds()
-      }
-      funds = fundManager.getFunds()
-      state.set('fundPool', funds.map((f: any) => ({
-        fund_code: f.fund_code,
-        fund_name: f.fund_name || '',
-        fund_type: f.fund_type || '',
-        market_type: f.market_type || 'unknown',
-        trade_mode: f.trade_mode,
-        subscription_confirm_days: f.subscription_confirm_days,
-        redemption_confirm_days: f.redemption_confirm_days,
-        cash_arrival_days: f.cash_arrival_days,
-        purchase_channel: f.purchase_channel,
-        trading_profile_source: f.trading_profile_source,
-        trading_profile_confidence: f.trading_profile_confidence,
-        trading_profile_needs_confirmation: f.trading_profile_needs_confirmation,
-      })))
-      if (funds.length > 0 && !state.get('selectedFund')) {
-        state.set('selectedFund', funds[0].fund_code)
-      }
-    } catch { /* fundManager not available */ }
+    await fundManager.init()
+    this.publishFundPool()
+    void fundManager.whenTradingProfilesReady().then(changed => {
+      if (changed) this.publishFundPool()
+    }).catch(console.error)
+  }
+
+  private publishFundPool(): void {
+    const funds = fundManager.getFunds()
+    state.set('fundPool', funds.map(f => ({
+      fund_code: f.fund_code,
+      fund_name: f.fund_name || '',
+      fund_type: f.fund_type || '',
+      market_type: f.market_type || 'unknown',
+      trade_mode: f.trade_mode,
+      subscription_confirm_days: f.subscription_confirm_days,
+      redemption_confirm_days: f.redemption_confirm_days,
+      cash_arrival_days: f.cash_arrival_days,
+      purchase_channel: f.purchase_channel,
+      trading_profile_source: f.trading_profile_source,
+      trading_profile_confidence: f.trading_profile_confidence,
+      trading_profile_needs_confirmation: f.trading_profile_needs_confirmation,
+    })))
+    if (funds.length > 0 && !state.get('selectedFund')) {
+      state.set('selectedFund', funds[0].fund_code)
+    }
   }
 
   destroy(): void {
-    this.stopRefreshTimer()
+    this.onDeactivated()
     this.researchPanel?.destroy()
     this.layout?.destroy()
   }

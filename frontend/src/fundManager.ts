@@ -6,10 +6,16 @@ export class FundManager {
   loadFailed = false;
   private funds: Fund[] = [];
   private valuations: Map<string, ValuationResult> = new Map();
+  private initialLoad?: Promise<void>;
+  private profileRefresh = Promise.resolve(false);
 
   // 初始化时加载基金数据
-  async init(): Promise<void> {
-    await this.loadFunds();
+  init(): Promise<void> {
+    return this.initialLoad ??= this.loadFunds();
+  }
+
+  whenTradingProfilesReady(): Promise<boolean> {
+    return this.profileRefresh;
   }
 
   // 从后端和本地存储加载基金数据
@@ -23,32 +29,9 @@ export class FundManager {
       // 只有当后端数据非空时才覆盖本地数据，防止数据丢失
       if (fundsFromFile.length > 0) {
         this.funds = fundsFromFile;
-        // 补齐历史持仓缺失的交易属性；已有人工维护字段不覆盖。
-        const incomplete = this.funds.filter(f => !f.market_type || !f.trade_mode || !f.trading_profile_source);
-        if (incomplete.length) {
-          const updates = await Promise.all(incomplete.map(async fund => {
-            try {
-              const profile = await api.getFundTradingProfile(fund.fund_code, fund.purchase_channel);
-              const patch: Partial<Fund> = {};
-              for (const key of ['market_type', 'trade_mode', 'subscription_confirm_days',
-                'redemption_confirm_days', 'cash_arrival_days', 'trading_profile_source',
-                'trading_profile_confidence', 'trading_profile_needs_confirmation'] as const) {
-                if (fund[key] == null && profile[key] != null) patch[key] = profile[key] as never;
-              }
-              if (Object.keys(patch).length) {
-                const result = await api.updateFund(fund.fund_code, patch);
-                if (result.success) return { ...fund, ...patch };
-              }
-            } catch {
-              return fund;
-            }
-            return fund;
-          }));
-          const byCode = new Map(updates.map(fund => [fund.fund_code, fund]));
-          this.funds = this.funds.map(fund => byCode.get(fund.fund_code) || fund);
-        }
         // 同步到本地存储
         StorageService.saveFunds(this.funds);
+        this.profileRefresh = this.refreshTradingProfiles(fundsFromFile);
         console.log('已从后端同步数据到本地存储');
       } else {
         // 后端数据为空时，从本地存储加载
@@ -64,6 +47,31 @@ export class FundManager {
       console.log('从本地存储加载:', localFunds.length, '只基金');
       this.funds = localFunds;
     }
+  }
+
+  private async refreshTradingProfiles(funds: Fund[]): Promise<boolean> {
+    const incomplete = funds.filter(f => !f.market_type || !f.trade_mode || !f.trading_profile_source);
+    const changes = await Promise.all(incomplete.map(async fund => {
+      try {
+        const profile = await api.getFundTradingProfile(fund.fund_code, fund.purchase_channel);
+        const patch: Partial<Fund> = {};
+        for (const key of ['market_type', 'trade_mode', 'subscription_confirm_days',
+          'redemption_confirm_days', 'cash_arrival_days', 'trading_profile_source',
+          'trading_profile_confidence', 'trading_profile_needs_confirmation'] as const) {
+          if (fund[key] == null && profile[key] != null) patch[key] = profile[key] as never;
+        }
+        if (!Object.keys(patch).length || this.getFund(fund.fund_code) !== fund) return false;
+        const result = await api.updateFund(fund.fund_code, patch);
+        if (!result.success || this.getFund(fund.fund_code) !== fund) return false;
+        Object.assign(fund, patch);
+        return true;
+      } catch {
+        return false;
+      }
+    }));
+    if (!changes.some(Boolean)) return false;
+    StorageService.saveFunds(this.funds);
+    return true;
   }
 
   // 获取所有基金

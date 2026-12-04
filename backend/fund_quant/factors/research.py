@@ -1,12 +1,14 @@
 """Durable factor definitions, research runs and zero-funded forward accounts."""
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta
 import json
 from pathlib import Path
 import sqlite3
+from threading import Lock
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pandas as pd
@@ -424,92 +426,90 @@ class ResearchService:
             item = self._read_track(con, key)
             item.update(status="stopped", live_status="stopped")
             con.execute("UPDATE tracks SET data = ? WHERE id = ?", (self._json(item), key))
+        if item.get("kind") == "portfolio":
+            return self._portfolio_track(item)
         return item
 
-    def run(self, key):
-        snapshot = self.track(key)
-        if snapshot["status"] == "stopped":
-            return snapshot
+    def run(self, key, *, loader=None):
+        with self._connect() as con:
+            original = con.execute("SELECT data FROM tracks WHERE id = ?", (key,)).fetchone()
+        item = self._row(original)
+        if item["status"] == "stopped":
+            return self.track(key)
         now = self.clock().astimezone(EXCHANGE_TZ)
         through = now.date() - timedelta(days=now.time() < time(15, 15))
-        if snapshot.get("kind") == "portfolio":
-            return self._run_portfolio_track(snapshot, through)
-        config = snapshot["settings"]
-        if through.isoformat() <= (snapshot["account"]["last_day"] or snapshot["after"]):
-            return snapshot
-        try:
-            market = self.loader(config["symbols"], refresh=True, end=through)
-            prepared = PreparedFactor(snapshot["factor"], market)
-        except (OSError, ValueError, KeyError) as error:
-            self._live_error(key, str(error))
+        portfolio = item.get("kind") == "portfolio"
+        account = item["accounts"][item["strategy"]] if portfolio else item["account"]
+        if through.isoformat() <= (account["last_day"] or item["after"]):
             return self.track(key)
-        control = {s: 1 / len(market.symbols) for s in market.symbols}
-        with self._connect(write=True) as con:
-            item = self._read_track(con, key)
-            if item["status"] != "running":
-                return item
-            since = item["account"]["last_day"] or item["after"]
-            through_stamp = pd.Timestamp(through)
-            remaining = [d for d in market.calendar if pd.Timestamp(since) < d <= through_stamp]
-            item["live_status"] = "waiting_for_market"
-            item.pop("error", None)
-            for day in remaining:
-                rows = {s: market.bars[s].get(day) for s in market.symbols}
-                unknown = [s for s, row in rows.items() if row is None and market.frames[s].index[-1] <= day]
-                if unknown:
-                    item["live_status"] = "waiting_for_data"
-                    item["error"] = f"{day.date()} 日线未齐：{'、'.join(unknown)}"
-                    break
-                decide = item["session_days"] % config["horizon"] == 0
-                values = prepared.get(day) if decide else {}
-                weights = signal_weights(values, item["factor"], config["top"]) if values else None
-                step(item["account"], market, day, config, weights, rows=rows)
-                step(item["benchmark"], market, day, config, control if decide else None, rows=rows)
-                item["session_days"] += 1
-                item["live_status"] = "updated" if all(row is not None for row in rows.values()) else "updated_with_gaps"
-            item["source"] = market.source
-            con.execute("UPDATE tracks SET data = ? WHERE id = ?", (self._json(item), key))
+        config = item["settings"]
+        load = self.loader if loader is None else loader
+        try:
+            market = load(config["symbols"], refresh=True, end=through)
+            if not portfolio:
+                prepared = PreparedFactor(item["factor"], market)
+        except (OSError, ValueError, KeyError) as error:
+            self._live_error(key, str(error), expected=original[0])
+            return self.track(key)
+
+        item["live_status"] = "waiting_for_market"
+        item.pop("error", None)
+        if portfolio:
+            self._run_portfolio_track(item, market, through)
+        else:
+            self._run_factor_track(item, market, prepared, through)
+        item["source"] = market.source
+        updated = self._json(item)
+        if updated != original[0]:
+            with self._connect(write=True) as con:
+                # Preserve a stop or refresh committed while this account was being calculated.
+                con.execute("UPDATE tracks SET data = ? WHERE id = ? AND data = ?", (updated, key, original[0]))
         return self.track(key)
 
-    def _run_portfolio_track(self, snapshot, through):
-        key, config = snapshot["id"], snapshot["settings"]
-        if through.isoformat() <= (snapshot["last_day"] or snapshot["after"]):
-            return snapshot
-        try:
-            market = self.loader(config["symbols"], refresh=True, end=through)
-        except (OSError, ValueError, KeyError) as error:
-            self._live_error(key, str(error))
-            return self.track(key)
-        with self._connect(write=True) as con:
-            item = self._read_track(con, key)
-            if item["status"] != "running":
-                return self._portfolio_track(item)
-            since = item["accounts"][item["strategy"]]["last_day"] or item["after"]
-            history = item.get("cash_history")
-            if history:
-                since = max(since, history[-1]["day"])
-            days = [day for day in market.calendar if pd.Timestamp(since) < day <= pd.Timestamp(through)]
-            complete = []
-            item["live_status"] = "waiting_for_market"
-            item.pop("error", None)
-            for day in days:
-                missing = [symbol for symbol in market.symbols if day > market.frames[symbol].index[-1]]
-                if missing:
-                    item.update(live_status="waiting_for_data", error=f"{day.date()} 日线未齐：{'、'.join(missing)}")
-                    break
-                complete.append(day)
-            if any(rule.get("cash_mode") for rule in item["rules"].values()):
-                self._append_cash_history(item, market, complete)
+    @staticmethod
+    def _run_factor_track(item, market, prepared, through):
+        config = item["settings"]
+        control = {s: 1 / len(market.symbols) for s in market.symbols}
+        since = pd.Timestamp(item["account"]["last_day"] or item["after"])
+        through_stamp = pd.Timestamp(through)
+        for day in (d for d in market.calendar if since < d <= through_stamp):
+            rows = {s: market.bars[s].get(day) for s in market.symbols}
+            unknown = [s for s, row in rows.items() if row is None and market.frames[s].index[-1] <= day]
+            if unknown:
+                item.update(live_status="waiting_for_data", error=f"{day.date()} 日线未齐：{'、'.join(unknown)}")
+                break
+            decide = item["session_days"] % config["horizon"] == 0
+            values = prepared.get(day) if decide else {}
+            weights = signal_weights(values, item["factor"], config["top"]) if values else None
+            step(item["account"], market, day, config, weights, rows=rows)
+            step(item["benchmark"], market, day, config, control if decide else None, rows=rows)
+            item["session_days"] += 1
+            item["live_status"] = "updated" if all(row is not None for row in rows.values()) else "updated_with_gaps"
+
+    def _run_portfolio_track(self, item, market, through):
+        since = item["accounts"][item["strategy"]]["last_day"] or item["after"]
+        history = item.get("cash_history")
+        if history:
+            since = max(since, history[-1]["day"])
+        start, end = pd.Timestamp(since), pd.Timestamp(through)
+        complete = []
+        for day in (d for d in market.calendar if start < d <= end):
+            missing = [symbol for symbol in market.symbols if day > market.frames[symbol].index[-1]]
+            if missing:
+                item.update(live_status="waiting_for_data", error=f"{day.date()} 日线未齐：{'、'.join(missing)}")
+                break
+            complete.append(day)
+        if any(rule.get("cash_mode") for rule in item["rules"].values()):
+            previous_length = len(history or ())
+            self._append_cash_history(item, market, complete)
+            if len(item["cash_history"]) > previous_length:
                 self._replay_cash(item)
-            else:
-                for name, state in item["accounts"].items():
-                    rule = portfolios.PortfolioPreset(**item["rules"][name])
-                    portfolios.run_portfolio(market, config, rule, complete, account=state, frozen=item["after"])
-                if complete and item["live_status"] == "waiting_for_market":
-                    item["live_status"] = "updated"
-            item["source"] = market.source
-            con.execute("UPDATE tracks SET data = ? WHERE id = ?", (self._json(item), key))
-        return self._portfolio_track(item)
+        else:
+            for name, state in item["accounts"].items():
+                rule = portfolios.PortfolioPreset(**item["rules"][name])
+                portfolios.run_portfolio(market, item["settings"], rule, complete, account=state, frozen=item["after"])
+            if complete and item["live_status"] == "waiting_for_market":
+                item["live_status"] = "updated"
 
     @staticmethod
     def _append_cash_history(item, market, days):
@@ -615,9 +615,12 @@ class ResearchService:
                 result.append(self._portfolio_track(self._row((self._json(item),))))
         return result
 
-    def _live_error(self, key, error, *, status="waiting_for_data"):
+    def _live_error(self, key, error, *, status="waiting_for_data", expected=None):
         with self._connect(write=True) as con:
-            item = self._read_track(con, key)
+            row = con.execute("SELECT data FROM tracks WHERE id = ?", (key,)).fetchone()
+            item = self._row(row)
+            if expected is not None and row[0] != expected:
+                return
             if item["status"] == "running":
                 item.update(live_status=status, error=error)
                 con.execute("UPDATE tracks SET data = ? WHERE id = ?", (self._json(item), key))
@@ -625,14 +628,35 @@ class ResearchService:
     def run_active(self):
         with self._connect() as con:
             keys = [row[0] for row in con.execute("SELECT id FROM tracks ORDER BY rowid DESC")]
-        status_error = None
-        for key in keys:
-            try:
-                self.run(key)
-            except Exception as error:
+        if not keys:
+            return
+
+        markets = {}
+        lock = Lock()
+        refresh_lock = Lock()
+
+        def load_once(symbols, *, refresh, end):
+            market_key = (tuple(symbols), end)
+            with lock:
+                result = markets.get(market_key)
+                fetch = result is None
+                if fetch:
+                    result = markets[market_key] = Future()
+            if fetch:
                 try:
-                    self._live_error(key, str(error), status="update_failed")
-                except Exception as store_error:
-                    status_error = store_error
-        if status_error is not None:
-            raise status_error
+                    # Different baskets may refresh the same ticker's on-disk cache.
+                    with refresh_lock:
+                        market = self.loader(symbols, refresh=refresh, end=end)
+                    result.set_result(market)
+                except BaseException as error:
+                    result.set_exception(error)
+            return result.result()
+
+        def update(key):
+            try:
+                self.run(key, loader=load_once)
+            except Exception as error:
+                self._live_error(key, str(error), status="update_failed")
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            list(workers.map(update, keys))

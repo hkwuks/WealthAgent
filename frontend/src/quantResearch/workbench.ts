@@ -128,9 +128,12 @@ export class StrategyWorkbench {
     })
     for (const action of ['update', 'stop']) this.button(action).onclick = () => void this.perform(async () => {
       const id = this.tracks.value
-      await request(`/tracks/${id}/${action === 'update' ? 'run' : 'stop'}`, {})
-      await this.load()
-      this.showTrack(await request<Track & { results: Record<string, Result> }>(`/tracks/${id}`))
+      const track = await request<Track & { results: Record<string, Result> }>(
+        `/tracks/${id}/${action === 'update' ? 'run' : 'stop'}`, {},
+      )
+      const entry = this.catalog?.tracks.find(item => item.id === id)
+      if (entry) Object.assign(entry, { status: track.status, live_status: track.live_status })
+      if (this.tracks.value === id) this.showTrack(track)
     })
   }
 
