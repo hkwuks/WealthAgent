@@ -30,11 +30,15 @@ class RateLimiter:
 
     async def __aenter__(self):
         await self._sem.acquire()
-        now = time.monotonic()
-        wait = self._min_interval - (now - self._last_call)
-        if wait > 0:
-            await asyncio.sleep(wait)
-        self._last_call = time.monotonic()
+        try:
+            now = time.monotonic()
+            wait = self._min_interval - (now - self._last_call)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_call = time.monotonic()
+        except BaseException:
+            self._sem.release()
+            raise
         return self
 
     async def __aexit__(self, *args):

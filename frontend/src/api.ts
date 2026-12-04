@@ -60,23 +60,20 @@ class ApiService {
         signal: controller.signal,
       });
 
-      // 请求完成后清理 controller 和超时
-      clearTimeout(timeoutId);
-      this.abortControllers.delete(url);
-
       if (!response.ok) {
         throw new Error(`HTTP error! status: ${response.status}`);
       }
 
-      return response.json();
+      return await response.json();
     } catch (error) {
-      clearTimeout(timeoutId);
-      this.abortControllers.delete(url);
       if (error instanceof Error && error.name === 'AbortError') {
         console.log(`请求已取消: ${API_BASE}${url}`);
         throw new Error('请求已取消');
       }
       throw error;
+    } finally {
+      clearTimeout(timeoutId);
+      if (this.abortControllers.get(url) === controller) this.abortControllers.delete(url);
     }
   }
 
@@ -318,8 +315,8 @@ class ApiService {
     return this.request<{ success: boolean; data: any; message?: string }>(`/market/global-index/${indexCode}`);
   }
 
-  async getSupportedIndices(): Promise<{ success: boolean; data: { domestic: Record<string, string>; global: Record<string, string> }; message?: string }> {
-    return this.request<{ success: boolean; data: { domestic: Record<string, string>; global: Record<string, string> }; message?: string }>('/market/indices');
+  async getSupportedIndices(timeoutMs: number): Promise<{ success: boolean; data: { domestic: Record<string, string>; global: Record<string, string> }; message?: string }> {
+    return this.request<{ success: boolean; data: { domestic: Record<string, string>; global: Record<string, string> }; message?: string }>('/market/indices', undefined, timeoutMs);
   }
 
   async clearCache(): Promise<{ success: boolean; message: string }> {
@@ -414,7 +411,8 @@ class ApiService {
       onComplete?: (summary: { total: number; successCount: number; failedCount: number }) => void;
       onError?: (code: string, message: string) => void;
     },
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    useCache = true
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       // 处理取消信号
@@ -429,7 +427,7 @@ class ApiService {
       signal?.addEventListener('abort', abortHandler);
 
       // 由于 EventSource 不支持 POST，我们使用 fetch + ReadableStream
-      this.fetchSSE(`${API_BASE}/market/index/batch/stream`, {
+      this.fetchSSE(`${API_BASE}/market/index/batch/stream?use_cache=${useCache}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(indexCodes),
@@ -470,7 +468,8 @@ class ApiService {
       onComplete?: (summary: { total: number; successCount: number; failedCount: number }) => void;
       onError?: (code: string, message: string) => void;
     },
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    useCache = true
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       // 处理取消信号
@@ -484,7 +483,7 @@ class ApiService {
       };
       signal?.addEventListener('abort', abortHandler);
 
-      this.fetchSSE(`${API_BASE}/market/global-index/batch/stream`, {
+      this.fetchSSE(`${API_BASE}/market/global-index/batch/stream?use_cache=${useCache}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(indexCodes),
@@ -522,6 +521,7 @@ class ApiService {
   ): Promise<void> {
     const response = await fetch(url, options);
 
+    if (!response.ok) throw new Error(`行情接口错误（HTTP ${response.status}）`);
     if (!response.body) {
       throw new Error('No response body');
     }

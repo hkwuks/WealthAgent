@@ -17,7 +17,7 @@ import re
 import time
 import random
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Dict, List, Optional, Any
 from loguru import logger
@@ -32,6 +32,9 @@ from backend.models import (
     AssetType,
 )
 from backend.rate_limiter import RateLimiter, RateLimiterGroup
+from backend.market_quotes import (
+    dated_close_quote, fetch_tencent_quotes, is_tencent_quote_symbol, market_date, positive_price, tencent_quote,
+)
 from backend.ttl_cache import TtlCache
 
 logger.add(str(Path(__file__).parent.parent / "logs" / "market_data.log"), encoding="utf-8", rotation="10 MB")
@@ -61,64 +64,67 @@ INDEX_MAPPING = {
     "000933": {"name": "中证医药", "code": "sh000933"},
     "000922": {"name": "中证红利", "code": "sh000922"},
     "399989": {"name": "中证医疗", "code": "sz399989"},
-    "931632": {"name": "中证黄金股", "code": "sh931632"},
-    "931152": {"name": "创新药", "code": "sh931152"},
+    "931238": {"name": "中证沪深港黄金产业股票指数", "code": "sh931238", "csi_close": True},
+    "931152": {"name": "创新药", "code": "sh931152", "csi_close": True},
     "000906": {"name": "中证 800", "code": "sh000906"},
     "000991": {"name": "全指医药", "code": "sh000991"},
     # 港股相关指数
-    "hshk_dividend": {"name": "恒生港股通高股息", "code": "hkHSIHKD", "sina": "hkHSIHKD"},
+    "hshk_dividend": {"name": "恒生港股通红利指数", "code": "hkHSSCHKY", "sina": "hkHSSCHKY"},
     "hsi": {"name": "恒生指数", "code": "hkHSI", "sina": "hkHSI"},
-    "hshkdividend": {"name": "恒生港股通高股息", "code": "hkHSIHKD", "sina": "hkHSIHKD"},
+    "hshkdividend": {"name": "恒生港股通红利指数", "code": "hkHSSCHKY", "sina": "hkHSSCHKY"},
     "sphklowvol": {"name": "标普港股通低波红利", "code": "hkSPHKLV", "sina": "hkSPHKLV"},
     "sp_hkconnect": {"name": "标普港股通低波红利", "code": "hkSPHKLV", "sina": "hkSPHKLV"},
-    "hk_tech": {"name": "中证港股通科技", "code": "hk_hktech"},
+    "hk_tech": {"name": "中证港股通科技指数（人民币）", "code": "931573CNY00", "csi_close": True},
     # 富时指数
-    "ftse_cashflow": {"name": "富时中国 A50", "code": "hkFTAI", "sina": "hkFTAI"},
+    "ftse_cashflow": {"name": "富时中国 A 股自由现金流聚焦指数", "code": "ftse_cashflow", "source": "unavailable"},
     "ftai": {"name": "富时中国 A50", "code": "hkFTAI", "sina": "hkFTAI"},
     # 标普中国 A 股红利低波指数
     "sp_china_a_dividend": {"name": "标普中国 A 股大盘红利低波 50", "code": "sp_china_a_dividend"},
     # 债券指数 - 中债系列
-    "bond_index": {"name": "中债综合指数", "code": "CBA00101", "type": "bond", "source": "chinabond"},
-    "CBA00101": {"name": "中债综合指数", "code": "CBA00101", "type": "bond", "source": "chinabond"},
+    "bond_index": {"name": "中债新综合财富指数", "code": "CBA00101", "type": "bond", "source": "chinabond"},
+    "CBA00101": {"name": "中债新综合财富指数", "code": "CBA00101", "type": "bond", "source": "chinabond"},
     "CBA00201": {"name": "中债总指数", "code": "CBA00201", "type": "bond", "source": "chinabond"},
     "CBA00401": {"name": "中债国债总指数", "code": "CBA00401", "type": "bond", "source": "chinabond"},
     "CBA00501": {"name": "中债政策性金融债指数", "code": "CBA00501", "type": "bond", "source": "chinabond"},
     "CBA00601": {"name": "中债企业债总指数", "code": "CBA00601", "type": "bond", "source": "chinabond"},
-    "中债综合指数": {"name": "中债综合指数", "code": "CBA00101", "type": "bond", "source": "chinabond"},
+    "中债综合指数": {"name": "中债新综合财富指数", "code": "CBA00101", "type": "bond", "source": "chinabond"},
     "中债总指数": {"name": "中债总指数", "code": "CBA00201", "type": "bond", "source": "chinabond"},
     # 债券指数 - 中证系列
-    "csi_bond": {"name": "中证国债指数", "code": "H11070", "type": "bond", "source": "csi"},
-    "H11070": {"name": "中证国债指数", "code": "H11070", "type": "bond", "source": "csi"},
-    "H11071": {"name": "中证金融债指数", "code": "H11071", "type": "bond", "source": "csi"},
-    "H11072": {"name": "中证企业债指数", "code": "H11072", "type": "bond", "source": "csi"},
+    "csi_bond": {"name": "中证国债指数", "code": "H11006", "type": "bond", "source": "csi"},
+    "H11006": {"name": "中证国债指数", "code": "H11006", "type": "bond", "source": "csi"},
+    "H11070": {"name": "中证短融50指数", "code": "H11070", "type": "bond", "source": "csi"},
+    "H11071": {"name": "中证1-10年国债指数", "code": "H11071", "type": "bond", "source": "csi"},
+    "H11072": {"name": "中证中票50指数", "code": "H11072", "type": "bond", "source": "csi"},
     "csi_dividend": {"name": "中证红利", "code": "sh000922"},
 }
 
 GLOBAL_INDEX_MAPPING = {
     # 美股指数 - yfinance 使用 ^ 前缀
     "nasdaq": {"name": "纳斯达克指数", "code": "^IXIC", "secid": "100.NDX", "sina": "gb_$nasdaq", "qq": "us.IXIC", "yf": "^IXIC", "investing": "14958"},
-    "nasdaq100": {"name": "纳斯达克 100", "code": "^NDX", "secid": "100.NDX", "sina": "gb_$nasdaq", "qq": "us.IXIC", "yf": "^NDX", "investing": "20"},
-    "sp500": {"name": "标普 500", "code": "^SPX", "secid": "100.SPX", "sina": "gb_$spx", "qq": "us.INX", "yf": "^SPX", "investing": "166"},
+    "nasdaq100": {"name": "纳斯达克 100", "code": "^NDX", "secid": "100.NDX", "qq": "us.NDX", "yf": "^NDX", "investing": "20"},
+    "sp500": {"name": "标普 500", "code": "^SPX", "secid": "100.SPX", "sina": "gb_$spx", "qq": "us.INX", "yf": "^GSPC", "investing": "166"},
     "dji": {"name": "道琼斯", "code": "^DJI", "secid": "100.DJIA", "sina": "gb_$dji", "qq": "us.DJI", "yf": "^DJI", "investing": "169"},
     # 港股指数
     "hsi": {"name": "恒生指数", "code": "HSI", "secid": "100.HSI", "sina": "hkHSI", "qq": "hkHSI", "yf": "^HSI", "investing": "179"},
-    "hshk_dividend": {"name": "恒生港股通高股息", "code": "HSIHKD", "secid": "100.HSIHKD", "sina": "hkHSIHKD", "qq": "hkHSIHKD", "yf": "^HSIHKD"},
+    "hshk_dividend": {"name": "恒生港股通红利指数", "code": "HSSCHKY", "sina": "hkHSSCHKY", "qq": "hkHSSCHKY", "yf": "^HSSCHKY"},
     "sp_hkconnect": {"name": "标普港股通低波红利", "code": "SPHKLV", "secid": "100.SPHKLV", "sina": "hkSPHKLV", "qq": "hkSPHKLV", "yf": "^SPHKLV"},
     # 港股通科技指数
-    "hstech": {"name": "恒生港股通科技", "code": "HSTECH", "secid": "100.HSTECH", "sina": "hkHSTECH", "qq": "hkHSTECH", "yf": "^HSTECH"},
+    "hstech": {"name": "恒生科技指数", "code": "HSTECH", "secid": "100.HSTECH", "sina": "hkHSTECH", "qq": "hkHSTECH", "yf": "^HSTECH"},
+    "hsi_internet": {"name": "恒生互联网科技业指数", "code": "hsi_internet", "source": "unavailable"},
+    "hshylv": {"name": "恒生港股通红利低波动指数", "code": "HSHYLV", "source": "unavailable"},
     # 日本指数
     "nikkei": {"name": "日经 225", "code": "N225", "secid": "100.N225", "sina": "gb_$n225", "qq": "us.N225", "yf": "^N225", "investing": "178"},
     # 黄金/商品
     "au": {"name": "黄金现货", "code": "GC=F", "secid": "100.XAU", "sina": "gb_$xau", "qq": "us.GC", "yf": "GC=F", "investing": "68"},
     # 英国 FTSE 指数
-    "ftse_cashflow": {"name": "富时中国 A50", "code": "FTAI", "secid": "100.FTAI", "sina": "hkFTAI", "qq": "hk.FTAI", "yf": "^FTAI"},
+    "ftse_cashflow": {"name": "富时中国 A 股自由现金流聚焦指数", "code": "ftse_cashflow", "source": "unavailable"},
     "a50": {"name": "富时中国 A50", "code": "FTAI", "secid": "100.FTAI", "sina": "hkFTAI", "qq": "hk.FTAI", "yf": "^FTAI"},
     # 德国 DAX
-    "dax": {"name": "德国 DAX", "code": "^GDAXI", "secid": "100.GDAXI", "sina": "gb_$dax", "qq": "de.GDAXI", "yf": "^GDAXI", "investing": "172"},
+    "dax": {"name": "德国 DAX", "code": "^GDAXI", "secid": "100.GDAXI", "sina_daily": "DAX", "qq": "de.GDAXI", "yf": "^GDAXI", "investing": "172"},
     # 英国富 100
     "ftse100": {"name": "英国富时 100", "code": "^FTSE", "secid": "100.UKX", "sina": "gb_$ftse", "qq": "uk.FTSE", "yf": "^FTSE", "investing": "27"},
     # 法国 CAC40
-    "cac40": {"name": "法国 CAC40", "code": "^FCHI", "secid": "100.PX1", "sina": "gb_$px1", "qq": "fr.PX1", "yf": "^FCHI", "investing": "167"},
+    "cac40": {"name": "法国 CAC40", "code": "^FCHI", "secid": "100.PX1", "sina_daily": "CAC", "qq": "fr.PX1", "yf": "^FCHI", "investing": "167"},
     # 韩国 Kospi
     "kospi": {"name": "韩国综合股价", "code": "^KS11", "secid": "100.KS11", "sina": "gb_$ks11", "qq": "kr.KS11", "yf": "^KS11", "investing": "39496"},
     # 台湾加权
@@ -131,14 +137,13 @@ GLOBAL_INDEX_MAPPING = {
 # 格式：ETF 代码 -> 指数名称关键字列表
 ETF_TRACKING_INDEX = {
     # 港股 ETF
-    "513210": ["恒生红利", "恒生港股通高股息", "港股通高股息"],
-    "513130": ["恒生红利", "恒生港股通高股息", "港股通高股息"],
+    "159545": ["恒生港股通红利低波动", "恒生港股通高股息低波动"],
     "159369": ["国证港股通创新药", "港股通创新药", "创新药"],
     "513860": ["中证港股通 50", "港股通 50"],
-    "513010": ["恒生科技", "港股通科技"],
-    "513330": ["恒生互联网", "港股通互联网"],
+    "513010": ["恒生科技"],
+    "513330": ["恒生互联网"],
     "513050": ["中概互联", "中证海外中国互联网 50"],
-    "513370": ["标普港股通低波红利", "港股通低波红利"],
+    "513630": ["标普港股通低波红利", "港股通低波红利"],
     # A 股 ETF
     "510300": ["沪深 300"],
     "510500": ["中证 500"],
@@ -1332,10 +1337,12 @@ class IndexPriceAPI:
 
         return None
 
-    async def get_index_price(self, code: str) -> Optional[MarketData]:
+    async def get_index_price(self, code: str, *, skip_tencent=False) -> Optional[MarketData]:
         """获取指数价格"""
         index_info = INDEX_MAPPING.get(code)
         if not index_info:
+            return None
+        if index_info.get("source") == "unavailable":
             return None
 
         # 债券指数不支持
@@ -1349,46 +1356,47 @@ class IndexPriceAPI:
         if cached:
             return cached
 
-        # ===== 数据源 1: 腾讯财经 API (最稳定) =====
-        try:
-            index_code = index_info["code"]
-            # 腾讯 API 格式：sh000300, sz399006
-            url = f"https://qt.gtimg.cn/q={index_code}"
-            content = await self._request_with_retry("GET", url, timeout=aiohttp.ClientTimeout(total=5.0))
-            if content:
-                # 解析腾讯格式：v_sh000300="1~沪深 300~000300~4660.44~..."
-                match = re.search(r'"([^"]+)"', content)
-                if match:
-                    parts = match.group(1).split("~")
-                    if len(parts) >= 5:
-                        # 腾讯格式详解：
-                        # 0: 未知标识
-                        # 1: 名称
-                        # 2: 代码
-                        # 3: 当前价
-                        # 4: 昨收价
-                        # 5: 开盘价
-                        # ...
-                        # 6: 涨跌幅 (百分比)
-                        name = parts[1] if len(parts) > 1 else index_info["name"]
-                        price = float(parts[3]) if len(parts) > 3 and parts[3] else 0
-                        previous_close = float(parts[4]) if len(parts) > 4 and parts[4] else 0
-                        change = price - previous_close
-                        change_percent = (change / previous_close * 100) if previous_close else 0
+        if not skip_tencent:
+            # ===== 数据源 1: 腾讯财经 API (最稳定) =====
+            try:
+                index_code = index_info["code"]
+                # 腾讯 API 格式：sh000300, sz399006
+                url = f"https://qt.gtimg.cn/q={index_code}"
+                content = await self._request_with_retry("GET", url, timeout=aiohttp.ClientTimeout(total=5.0))
+                if content:
+                    # 解析腾讯格式：v_sh000300="1~沪深 300~000300~4660.44~..."
+                    match = re.search(r'"([^"]+)"', content)
+                    if match:
+                        parts = match.group(1).split("~")
+                        if len(parts) >= 5:
+                            # 腾讯格式详解：
+                            # 0: 未知标识
+                            # 1: 名称
+                            # 2: 代码
+                            # 3: 当前价
+                            # 4: 昨收价
+                            # 5: 开盘价
+                            # ...
+                            # 6: 涨跌幅 (百分比)
+                            name = parts[1] if len(parts) > 1 else index_info["name"]
+                            price = float(parts[3]) if len(parts) > 3 and parts[3] else 0
+                            previous_close = float(parts[4]) if len(parts) > 4 and parts[4] else 0
+                            change = price - previous_close
+                            change_percent = (change / previous_close * 100) if previous_close else 0
 
-                        logger.debug(f"腾讯指数 {code} 成功：price={price}, change_percent={change_percent}%")
-                        md = MarketData(
-                            code=code,
-                            name=name,
-                            price=price,
-                            change=change,
-                            change_percent=round(change_percent, 2),
-                            timestamp=datetime.now(),
-                        )
-                        self._cache.set(cache_key, md)
-                        return md
-        except Exception as e:
-            logger.debug(f"Tencent index API error: {e}")
+                            logger.debug(f"腾讯指数 {code} 成功：price={price}, change_percent={change_percent}%")
+                            md = MarketData(
+                                code=code,
+                                name=name,
+                                price=price,
+                                change=change,
+                                change_percent=round(change_percent, 2),
+                                timestamp=datetime.now(),
+                            )
+                            self._cache.set(cache_key, md)
+                            return md
+            except Exception as e:
+                logger.debug(f"Tencent index API error: {e}")
 
         # ===== 数据源 2: 新浪财经 API (支持港股指数) =====
         try:
@@ -1501,9 +1509,9 @@ class IndexPriceAPI:
 
         return None
 
-    async def get_index_realtime_data(self, index_code: str) -> Optional[Dict[str, Any]]:
+    async def get_index_realtime_data(self, index_code: str, *, skip_tencent=False) -> Optional[Dict[str, Any]]:
         """获取指数实时数据（返回字典格式）"""
-        market_data = await self.get_index_price(index_code)
+        market_data = await self.get_index_price(index_code, skip_tencent=skip_tencent)
         if market_data:
             return {
                 "code": index_code,
@@ -1525,25 +1533,7 @@ class IndexPriceAPI:
 # ==================== 债券指数 API ====================
 
 class BondIndexAPI:
-    """
-    债券指数价格 API
-
-    数据源：
-    1. 中债估值中心 (chinabond.com.cn) - 官方权威数据
-    2. 中证指数公司 (csindex.com.cn) - 中证债券指数
-    3. 东方财富债券指数 API
-    4. AkShare 债券指数接口
-
-    支持的指数：
-    - 中债综合指数 (CBA00101)
-    - 中债总指数 (CBA00201)
-    - 中债国债总指数 (CBA00401)
-    - 中债政策性金融债指数 (CBA00501)
-    - 中债企业债总指数 (CBA00601)
-    - 中证国债指数 (H11070)
-    - 中证金融债指数 (H11071)
-    - 中证企业债指数 (H11072)
-    """
+    """Dated closes from ChinaBond and CSI for the requested index series."""
 
     def __init__(self):
         self.session = None
@@ -1602,192 +1592,53 @@ class BondIndexAPI:
             logger.debug(f"债券指数 {index_code} 使用缓存数据")
             return cached_data
 
-        index_info = INDEX_MAPPING.get(index_code)
-        if not index_info or index_info.get("type") != "bond":
-            # 尝试从代码判断是否为债券指数
-            if not (index_code.startswith("CBA") or index_code.startswith("H110")):
-                return None
-            index_info = {"name": "债券指数", "code": index_code, "type": "bond"}
+        index_info = INDEX_MAPPING.get(index_code, {})
+        code = index_info.get("code", index_code)
+        name = index_info.get("name", code)
+        result = None
+        if code == "CBA00101":
+            result = await self._get_chinabond_index_data(code, name)
+        elif index_info.get("source") == "csi" or (code.startswith("H") and len(code) == 6):
+            result = await self.get_csi_index_close(code, name)
+        if result:
+            self._cache.set(cache_key, result)
+        return result
 
-        # ===== 数据源 1: 中债估值中心 API =====
-        if index_info.get("source") == "chinabond" or index_code.startswith("CBA"):
-            data = await self._get_chinabond_index_data(index_code)
-            if data:
-                self._cache.set(cache_key, data)
-                return data
-
-        # ===== 数据源 2: 中证指数公司 API =====
-        if index_info.get("source") == "csi" or index_code.startswith("H110"):
-            data = await self._get_csi_bond_index_data(index_code)
-            if data:
-                self._cache.set(cache_key, data)
-                return data
-
-        # ===== 数据源 3: 东方财富债券指数 API =====
-        data = await self._get_eastmoney_bond_index_data(index_code)
-        if data:
-            self._cache.set(cache_key, data)
-            return data
-
-        # ===== 数据源 4: AkShare (最后备用) =====
-        data = await self._get_akshare_bond_index_data(index_code)
-        if data:
-            self._cache.set(cache_key, data)
-            return data
-
-        logger.warning(f"债券指数 {index_code} 所有数据源均失败")
-        return None
-
-    async def _get_chinabond_index_data(self, index_code: str) -> Optional[Dict[str, Any]]:
-        """
-        从中债估值中心获取数据
-
-        中债指数通过 yield.chinabond.com.cn 提供数据
-        由于官方 API 需要授权，这里使用网页爬虫方式获取公开数据
-        """
-        # 获取指数信息
-        index_info = INDEX_MAPPING.get(index_code, {"name": "中债指数", "code": index_code})
-
+    async def _get_chinabond_index_data(self, code, name):
+        content = await self._request_with_retry(
+            "POST", "https://yield.chinabond.com.cn/cbweb-mn/indices/singleIndexQuery",
+            params={
+                "indexid": "8a8b2ca0332abed20134ea76d8885831",
+                "qxlxt": "00", "zslxt": "CFZS", "lx": "1", "locale": "",
+            },
+            max_retries=1, timeout=aiohttp.ClientTimeout(total=5),
+        )
         try:
-            # 中债估值中心的指数详情页面
-            url = f"https://yield.chinabond.com.cn/cbweb-mn/yc/ycDetail?curveCode={index_code}&curveType=0"
-            headers = {
-                "User-Agent": random.choice(self.user_agents),
-                "Referer": "https://yield.chinabond.com.cn/",
-            }
+            points = json.loads(content or "{}").get("CFZS_00", {})
+            zone = timezone(timedelta(hours=8))
+            return dated_close_quote(code, name, (
+                (datetime.fromtimestamp(int(ms) / 1000, zone).date(), value)
+                for ms, value in points.items()
+            ), "chinabond_close")
+        except (AttributeError, TypeError, ValueError, OSError, OverflowError):
+            return None
 
-            # 注意：中债网站可能需要 JavaScript 渲染，直接请求可能无法获取数据
-            # 这里作为尝试，如果失败则使用其他数据源
-            content = await self._request_with_retry("GET", url, headers=headers, max_retries=2)
-            if content:
-                # 尝试从 HTML 中提取指数数据
-                # 中债格式通常包含指数值、涨跌幅等
-                match = re.search(r"指数值 [\s\S]*?(\d+\.\d+)", content)
-                if match:
-                    index_value = float(match.group(1))
-                    logger.debug(f"中债指数 {index_code} 成功：index_value={index_value}")
-                    return {
-                        "code": index_code,
-                        "name": index_info.get("name", "中债指数"),
-                        "price": index_value,
-                        "change_percent": 0.0,  # 中债指数日内波动极小，近似为 0
-                        "source": "chinabond",
-                    }
-        except Exception as e:
-            logger.debug(f"中债估值中心 API error: {e}")
-
-        # 如果实时数据获取失败，返回一个估算值
-        # 债券指数日内波动通常小于 0.05%，可以用 0 近似
-        logger.info(f"中债指数 {index_code} 使用估算数据（债券日内波动极小）")
-        return {
-            "code": index_code,
-            "name": index_info.get("name", "中债指数"),
-            "price": 0,  # 价格指数不需要
-            "change_percent": 0.0,
-            "source": "chinabond_estimate",
-            "note": "债券指数日内波动极小，涨跌幅近似为 0",
-        }
-
-    async def _get_csi_bond_index_data(self, index_code: str) -> Optional[Dict[str, Any]]:
-        """
-        从中证指数公司获取债券指数数据
-
-        中证指数公司官网：www.csindex.com.cn
-        """
-        # 获取指数信息
-        index_info = INDEX_MAPPING.get(index_code, {"name": "中证债券指数", "code": index_code})
-
+    async def get_csi_index_close(self, code, name):
+        today = datetime.now()
+        content = await self._request_with_retry(
+            "GET", "https://www.csindex.com.cn/csindex-home/perf/index-perf",
+            params={"indexCode": code, "startDate": (today - timedelta(days=14)).strftime("%Y%m%d"),
+                    "endDate": today.strftime("%Y%m%d")},
+            max_retries=1, timeout=aiohttp.ClientTimeout(total=5),
+        )
         try:
-            # 中证指数公司 API
-            url = f"https://www.csindex.com.cn/csindex-home/quote/index-detail/{index_code}"
-            content = await self._request_with_retry("GET", url, max_retries=2)
-            if content:
-                # 解析中证指数数据
-                match = re.search(r"最新价 [\s\S]*?(\d+\.\d+)", content)
-                if match:
-                    price = float(match.group(1))
-                    logger.debug(f"中证债券指数 {index_code} 成功：price={price}")
-                    return {
-                        "code": index_code,
-                        "name": index_info.get("name", "中证债券指数"),
-                        "price": price,
-                        "change_percent": 0.0,
-                        "source": "csi",
-                    }
-        except Exception as e:
-            logger.debug(f"中证指数公司 API error: {e}")
-
-        return None
-
-    async def _get_eastmoney_bond_index_data(self, index_code: str) -> Optional[Dict[str, Any]]:
-        """从东方财富获取债券指数数据"""
-        try:
-            # 东方财富债券指数 API
-            # 格式：md511.CBA00101
-            secid = f"md5{index_code}"
-            url = "https://push2.eastmoney.com/api/qt/stock/get"
-            params = {
-                "secid": secid,
-                "fields": "f43,f44,f45,f46,f47,f48,f49,f14,f169,f170",
-            }
-
-            content = await self._request_with_retry("GET", url, params=params, max_retries=2)
-            if content:
-                data = json.loads(content)
-                if data.get("data"):
-                    tick = data["data"]
-                    price = float(tick.get("f43", 0)) / 100
-                    change_percent = float(tick.get("f170", 0)) / 100
-
-                    logger.debug(f"东方财富债券指数 {index_code} 成功：price={price}, change_percent={change_percent}%")
-                    return {
-                        "code": index_code,
-                        "name": tick.get("f14", "债券指数"),
-                        "price": price,
-                        "change_percent": round(change_percent, 4),
-                        "source": "eastmoney",
-                    }
-        except Exception as e:
-            logger.debug(f"东方财富债券指数 API error: {e}")
-
-        return None
-
-    async def _get_akshare_bond_index_data(self, index_code: str) -> Optional[Dict[str, Any]]:
-        """从 AkShare 获取债券指数数据"""
-        try:
-            # AkShare 债券指数接口
-            import akshare as ak
-
-            # 中债综合指数
-            if index_code in ["CBA00101", "bond_index", "中债综合指数"]:
-                def _fetch_bond_index():
-                    data = ak.bond_composite_index_cbond()
-                    if data is not None and len(data) > 0:
-                        return data.iloc[-1]
-                    return None
-
-                # 使用 to_thread 运行同步代码，并设置超时
-                latest = await asyncio.wait_for(
-                    asyncio.to_thread(_fetch_bond_index),
-                    timeout=15.0
-                )
-
-                if latest is not None:
-                    logger.debug(f"AkShare 债券指数成功：data={latest}")
-                    return {
-                        "code": index_code,
-                        "name": "中债综合指数",
-                        "price": float(latest.get("指数值", 0)),
-                        "change_percent": 0.0,  # AkShare 提供的是日频数据，无法计算日内涨跌
-                        "source": "akshare",
-                        "note": "AkShare 提供的是日频数据，非实时",
-                    }
-        except asyncio.TimeoutError:
-            logger.debug(f"AkShare 债券指数 API timeout for {index_code}")
-        except Exception as e:
-            logger.debug(f"AkShare 债券指数 API error: {e}")
-
-        return None
+            data = json.loads(content or "{}").get("data") or []
+            return dated_close_quote(code, name, (
+                (market_date(row.get("tradeDate")), row.get("close"))
+                for row in data if row.get("indexCode") == code
+            ), "csi_close")
+        except (AttributeError, TypeError, ValueError):
+            return None
 
 
 # ==================== 海外指数 API ====================
@@ -1799,9 +1650,7 @@ class GlobalIndexAPI:
     数据源（按指数路由）：
     - US 指数: 腾讯API (qt.gtimg.cn) → yfinance
     - HK 指数: 新浪 (hq.sinajs.cn) → 腾讯API → yfinance
-    - 欧/亚/其他: yfinance (Yahoo Finance)
-
-    ponytail: 已移除失效的新浪美股(gb_$)、Investing.com、东方财富海外源
+    - 欧洲等市场: 新浪同指数日线（有映射时） → Yahoo Finance 日线
     """
 
     def __init__(self):
@@ -1854,6 +1703,8 @@ class GlobalIndexAPI:
                 session = await self._ensure_session()
                 headers = kwargs.pop("headers", {})
                 headers.update(self._get_random_headers())
+                if url.startswith("https://hq.sinajs.cn/"):
+                    headers["Referer"] = "https://finance.sina.com.cn/"
                 timeout = kwargs.pop("timeout", aiohttp.ClientTimeout(total=8.0))
 
                 # 指数退避 + 随机抖动
@@ -1893,7 +1744,7 @@ class GlobalIndexAPI:
 
         return None
 
-    async def get_global_index_realtime_data(self, index_code: str) -> Optional[Dict[str, Any]]:
+    async def get_global_index_realtime_data(self, index_code: str, *, skip_tencent=False) -> Optional[Dict[str, Any]]:
         """
         获取海外指数实时数据
 
@@ -1908,100 +1759,70 @@ class GlobalIndexAPI:
         index_info = GLOBAL_INDEX_MAPPING.get(index_code)
         if not index_info:
             return None
+        if index_info.get("source") == "unavailable":
+            return None
 
         qq_code = index_info.get("qq", "")
         sina_code = index_info.get("sina", "")
         yf_code = index_info.get("yf", index_info.get("code", ""))
 
         # ===== 美股: 腾讯API (us.*) 最快，<1s =====
-        if qq_code and qq_code.startswith("us."):
+        if not skip_tencent and qq_code and qq_code.startswith("us."):
             data = await self._get_tencent_index_data(qq_code, index_info["name"])
             if data:
                 return data
 
         # ===== 港股: 新浪HK (延迟低，格式稳定) =====
         if sina_code and sina_code.startswith("hk"):
-            data = await self._get_sina_hk_index_data(sina_code, index_info["name"])
+            try:
+                data = await asyncio.wait_for(
+                    self._get_sina_hk_index_data(sina_code, index_info["name"]), timeout=2,
+                )
+            except asyncio.TimeoutError:
+                data = None
             if data:
                 return data
 
         # ===== 港股/其他: 腾讯HK (新浪兜底后) =====
-        if qq_code and not qq_code.startswith("us."):
+        if not skip_tencent and qq_code and not qq_code.startswith("us."):
             data = await self._get_tencent_index_data(qq_code, index_info["name"])
             if data:
                 return data
 
-        # ===== 通用兜底: yfinance (2~5s, 覆盖所有指数) =====
+        sina_daily = index_info.get("sina_daily")
+        if sina_daily:
+            close = await self._get_sina_daily_close(index_code, sina_daily, index_info["name"])
+            if close:
+                return close
         if yf_code:
-            data = await self._get_yfinance_index_data(yf_code, index_info["name"])
-            if data:
-                return data
-
-        logger.warning(f"海外指数 {index_code} 所有数据源均失败")
-
-        # ===== 指数回退机制 =====
-        fallback_map = {
-            "hshk_dividend": "hsi",
-            "sp_hkconnect": "hsi",
-        }
-        if index_code in fallback_map:
-            fallback_code = fallback_map[index_code]
-            logger.info(f"指数 {index_code} 尝试使用替代指数 {fallback_code}")
-            fallback_data = await self.get_global_index_realtime_data(fallback_code)
-            if fallback_data:
-                fallback_data["code"] = index_code
-                fallback_data["name"] = index_info["name"]
-                fallback_data["fallback_from"] = fallback_code
-                return fallback_data
-
+            return await self._get_yfinance_index_data(yf_code, index_info["name"])
         return None
 
     async def _get_tencent_index_data(self, qq_code: str, index_name: str) -> Optional[Dict[str, Any]]:
-        """腾讯财经 API - 美股/港股指数，最快数据源"""
+        rows = await fetch_tencent_quotes(self._request_with_retry, [qq_code])
+        quote = tencent_quote(qq_code, qq_code, rows.get(qq_code, []))
+        if quote and not quote["name"]:
+            quote["name"] = index_name
+        return quote
+
+    async def _get_sina_daily_close(self, code, symbol, name):
+        text = await self._request_with_retry(
+            "GET", "https://gi.finance.sina.com.cn/hq/daily", params={"symbol": symbol, "num": "5"},
+            max_retries=1, timeout=aiohttp.ClientTimeout(total=4),
+        )
         try:
-            url = f"https://qt.gtimg.cn/q={qq_code}"
-            content = await self._request_with_retry("GET", url, max_retries=2, timeout=aiohttp.ClientTimeout(total=5.0))
-            if not content:
-                return None
-
-            match = re.search(r'"([^"]+)"', content)
-            if not match:
-                return None
-
-            parts = match.group(1).split("~")
-            if len(parts) < 6:
-                return None
-
-            name = parts[1] if len(parts) > 1 else index_name
-            price_str = parts[3] if len(parts) > 3 else ""
-            prev_close_str = parts[4] if len(parts) > 4 else ""
-            change_pct_str = parts[32] if len(parts) > 32 else ""
-
-            if not price_str:
-                return None
-
-            price = float(price_str)
-            previous_close = float(prev_close_str) if prev_close_str else 0
-            change_percent = float(change_pct_str) if change_pct_str else 0
-            change = price - previous_close if previous_close else 0
-
-            return {
-                "code": qq_code,
-                "name": name,
-                "price": price,
-                "change_percent": round(change_percent, 2),
-                "change": round(change, 2),
-                "source": "tencent",
-            }
-        except Exception as e:
-            logger.debug(f"Tencent index API error ({qq_code}): {e}")
-        return None
+            rows = json.loads(text or "{}").get("result", {}).get("data") or []
+            return dated_close_quote(code, name, (
+                (market_date(row.get("d")), row.get("c")) for row in rows
+            ), "sina_close")
+        except (AttributeError, TypeError, ValueError):
+            return None
 
     async def _get_sina_hk_index_data(self, sina_code: str, index_name: str) -> Optional[Dict[str, Any]]:
         """新浪财经港股指数 API"""
         try:
             url = f"https://hq.sinajs.cn/list={sina_code}"
-            content = await self._request_with_retry("GET", url, max_retries=2, timeout=aiohttp.ClientTimeout(total=5.0))
+            content = await self._request_with_retry("GET", url, max_retries=1, timeout=aiohttp.ClientTimeout(total=2))
             if not content:
                 return None
 
@@ -2010,14 +1831,14 @@ class GlobalIndexAPI:
                 return None
 
             parts = match.group(1).split(",")
-            if len(parts) < 7:
+            if len(parts) < 18 or parts[0].upper() != sina_code[2:].upper():
                 return None
 
-            name = parts[0] or index_name
-            previous_close = float(parts[2]) if parts[2] else 0
-            price = float(parts[3]) if parts[3] else 0
-
-            if price == 0:
+            day = market_date(parts[17])
+            today = datetime.now(timezone(timedelta(hours=8))).date()
+            previous_close = positive_price(parts[2])
+            price = positive_price(parts[3])
+            if not day or not today - timedelta(days=7) <= day <= today or not price or not previous_close:
                 return None
 
             change = price - previous_close
@@ -2025,51 +1846,32 @@ class GlobalIndexAPI:
 
             return {
                 "code": sina_code,
-                "name": name,
+                "name": parts[1] or index_name,
                 "price": price,
                 "change_percent": round(change_percent, 2),
                 "change": round(change, 2),
                 "source": "sina",
+                "quote_date": day.isoformat(),
             }
         except Exception as e:
             logger.debug(f"Sina HK index API error ({sina_code}): {e}")
         return None
 
     async def _get_yfinance_index_data(self, yf_code: str, index_name: str) -> Optional[Dict[str, Any]]:
-        """yfinance (Yahoo Finance) - 通用兜底"""
+        """Return dated daily closes without an additional ticker.info request."""
+        def fetch():
+            hist = yf.Ticker(yf_code).history(period="5d", auto_adjust=False, timeout=5)
+            series = hist.get("Close")
+            if series is None:
+                return None
+            today = datetime.now(timezone(timedelta(hours=8))).date()
+            return dated_close_quote(yf_code, index_name, (
+                (day.date(), close) for day, close in series.items() if day.date() < today
+            ), "yfinance_close")
         try:
-            def _fetch():
-                ticker = yf.Ticker(yf_code)
-                hist = ticker.history(period="1d")
-                if not hist.empty:
-                    price = float(hist["Close"].iloc[-1])
-                    info = ticker.info
-                    return price, info
-                return None, None
-
-            price, info = await asyncio.wait_for(
-                asyncio.to_thread(_fetch),
-                timeout=10.0
-            )
-
-            if price is not None and info is not None:
-                prev_close = info.get("previousClose", price)
-                change = price - prev_close
-                change_percent = (change / prev_close * 100) if prev_close else 0
-
-                return {
-                    "code": yf_code,
-                    "name": index_name,
-                    "price": round(price, 2),
-                    "change_percent": round(change_percent, 2),
-                    "change": round(change, 2),
-                    "source": "yfinance",
-                }
-        except asyncio.TimeoutError:
-            logger.debug(f"yfinance {yf_code} 超时")
-        except Exception as e:
-            logger.debug(f"yfinance error ({yf_code}): {e}")
-        return None
+            return await asyncio.wait_for(asyncio.to_thread(fetch), timeout=7)
+        except Exception:
+            return None
 
     async def __aenter__(self):
         await self._ensure_session()
@@ -2207,7 +2009,16 @@ class ETFPriceAPI:
                 await asyncio.sleep(0.5 * (attempt + 1))
         return None
 
-    async def get_etf_realtime_data(self, code: str) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _tencent_etf_quote(symbol, code, parts):
+        result = tencent_quote(symbol, code, parts)
+        if result is not None:
+            iopv = positive_price(parts[78]) if len(parts) > 78 else None
+            result["iopv"] = iopv
+            result["premium_percent"] = round((result["price"] / iopv - 1) * 100, 2) if iopv else None
+        return result
+
+    async def get_etf_realtime_data(self, code: str, *, skip_tencent=False) -> Optional[Dict[str, Any]]:
         """
         获取 ETF 实时数据
 
@@ -2247,51 +2058,14 @@ class ETFPriceAPI:
             logger.debug(f"ETF {code} 使用缓存数据（TTL={ttl}s）")
             return cached_data
 
-        # ===== 数据源 1: 腾讯财经 API (最稳定，且自带 IOPV 可算折溢价) =====
-        try:
-            # 腾讯 API 格式：sh510300, sz159915
-            exchange = 'sh' if code.startswith('51') or code.startswith('50') else 'sz'
-            url = f"https://qt.gtimg.cn/q={exchange}{code}"
-            content = await self._request_with_retry("GET", url, timeout=aiohttp.ClientTimeout(total=5.0))
-            if content:
-                # 解析腾讯格式：v_sh510300="1~名称~代码~price~previous_close~..."
-                # ETF 完整 88 字段格式中，位置 78 为 IOPV 实时估值（如无则跳过折溢价）
-                match = re.search(r'"([^"]+)"', content)
-                if match:
-                    parts = match.group(1).split("~")
-                    if len(parts) >= 5:
-                        name = parts[1] if len(parts) > 1 else code
-                        price = float(parts[3]) if len(parts) > 3 and parts[3] else 0
-                        previous_close = float(parts[4]) if len(parts) > 4 and parts[4] else 0
-                        change = price - previous_close
-                        change_percent = (change / previous_close * 100) if previous_close else 0
-
-                        # IOPV → 折溢价率（溢价为正 = 市价高于净值）
-                        iopv = None
-                        premium_percent = None
-                        if len(parts) > 78 and parts[78]:
-                            try:
-                                iopv = float(parts[78])
-                                if iopv > 0:
-                                    premium_percent = round((price - iopv) / iopv * 100, 2)
-                            except ValueError:
-                                pass
-
-                        result = {
-                            "code": code,
-                            "name": name,
-                            "price": price,
-                            "change": change,
-                            "change_percent": round(change_percent, 2),
-                            "previous_close": previous_close,
-                            "iopv": iopv,
-                            "premium_percent": premium_percent,
-                        }
-                        logger.debug(f"ETF {code} 数据获取成功（腾讯）：price={price}, change={change_percent}%")
-                        self._cache.set(cache_key, result, ttl)
-                        return result
-        except Exception as e:
-            logger.debug(f"Tencent ETF API error for {code}: {e}")
+        if not skip_tencent:
+            exchange = "sh" if code.startswith("5") else "sz"
+            symbol = exchange + code
+            rows = await fetch_tencent_quotes(self._request_with_retry, [symbol])
+            result = self._tencent_etf_quote(symbol, code, rows.get(symbol, []))
+            if result:
+                self._cache.set(cache_key, result, ttl)
+                return result
 
         # ===== 数据源 2: 东方财富 Push API =====
         try:
@@ -2597,6 +2371,28 @@ class MacroIndicatorAPI:
 
 # ==================== 统一市场数据服务 ====================
 
+def tencent_batch_symbols(kind, codes):
+    symbols = {}
+    if kind == "stock":
+        for code in codes:
+            if len(code) == 6 and code.isdigit():
+                symbols[code] = ("sh" if code.startswith("6") else "sz") + code
+            elif len(code) == 5 and code.isdigit():
+                symbols[code] = "hk" + code
+            elif code.isascii() and code.isalpha() and code.isupper() and len(code) <= 5:
+                symbols[code] = "us" + code
+    elif kind == "etf":
+        symbols = {code: ("sh" if code.startswith("5") else "sz") + code
+                   for code in codes if len(code) == 6 and code.isdigit()}
+    elif kind == "index":
+        symbols = {code: INDEX_MAPPING[code]["code"] for code in codes
+                   if code in INDEX_MAPPING and INDEX_MAPPING[code].get("type") != "bond"}
+    elif kind == "global_index":
+        symbols = {code: GLOBAL_INDEX_MAPPING[code]["qq"] for code in codes
+                   if GLOBAL_INDEX_MAPPING.get(code, {}).get("qq")}
+    return {code: symbol for code, symbol in symbols.items() if is_tencent_quote_symbol(symbol)}
+
+
 class MarketDataService:
     """
     统一市场数据服务
@@ -2626,26 +2422,66 @@ class MarketDataService:
         """获取基金持仓"""
         return await self.fund_holdings_api.get_fund_holdings(fund_code)
 
+    @staticmethod
+    async def _quote_batch(provider, symbols, parse=tencent_quote):
+        rows = await fetch_tencent_quotes(provider._request_with_retry, symbols.values())
+        return {code: quote for code, symbol in symbols.items()
+                if (quote := parse(symbol, code, rows.get(symbol, []))) is not None}
+
+    async def get_stock_price_batch(self, codes):
+        return await self._quote_batch(self.stock_price_api, tencent_batch_symbols("stock", codes))
+
+    async def get_etf_price_batch(self, codes):
+        symbols = tencent_batch_symbols("etf", codes)
+        return await self._quote_batch(self.etf_price_api, symbols, self.etf_price_api._tencent_etf_quote)
+
+    async def get_index_price_batch(self, codes):
+        return await self._quote_batch(self.index_price_api, tencent_batch_symbols("index", codes))
+
+    async def get_global_index_price_batch(self, codes):
+        return await self._quote_batch(self.global_index_api, tencent_batch_symbols("global_index", codes))
+
     async def get_index_price(self, code: str) -> Optional[MarketData]:
         """获取指数价格"""
         return await self.index_price_api.get_index_price(code)
 
-    async def get_index_realtime_data(self, index_code: str) -> Optional[Dict[str, Any]]:
+    async def get_index_market_quote(self, index_code: str, *, skip_tencent=False) -> Optional[Dict[str, Any]]:
+        index_info = INDEX_MAPPING.get(index_code, {})
+        shared_indices = {
+            "hkHSSCHKY": "hshk_dividend",
+            "hkSPHKLV": "sp_hkconnect",
+            "hkFTAI": "a50",
+        }
+        shared_code = shared_indices.get(index_info.get("code"))
+        if shared_code:
+            return await self.global_index_api.get_global_index_realtime_data(shared_code, skip_tencent=skip_tencent)
+        if index_info.get("csi_close"):
+            if not skip_tencent:
+                live_quotes = await self.get_index_price_batch([index_code])
+                if index_code in live_quotes:
+                    return live_quotes[index_code]
+            close = await self.bond_index_api.get_csi_index_close(index_info["code"].removeprefix("sh").removeprefix("sz"), index_info["name"])
+            if close:
+                close["code"] = index_code
+                return close
+            skip_tencent = True
+        return await self.get_index_realtime_data(index_code, skip_tencent=skip_tencent)
+
+    async def get_index_realtime_data(self, index_code: str, *, skip_tencent=False) -> Optional[Dict[str, Any]]:
         """获取指数实时数据"""
         # 检查是否为债券指数代码
-        if index_code.startswith("CBA") or index_code.startswith("H110") or index_code == "bond_index":
-            bond_data = await self.bond_index_api.get_bond_index_data(index_code)
-            if bond_data:
-                return bond_data
-        return await self.index_price_api.get_index_realtime_data(index_code)
+        if (INDEX_MAPPING.get(index_code, {}).get("type") == "bond"
+                or index_code.startswith(("CBA", "H110"))):
+            return await self.bond_index_api.get_bond_index_data(index_code)
+        return await self.index_price_api.get_index_realtime_data(index_code, skip_tencent=skip_tencent)
 
-    async def get_global_index_realtime_data(self, index_code: str) -> Optional[Dict[str, Any]]:
+    async def get_global_index_realtime_data(self, index_code: str, *, skip_tencent=False) -> Optional[Dict[str, Any]]:
         """获取海外指数实时数据"""
-        return await self.global_index_api.get_global_index_realtime_data(index_code)
+        return await self.global_index_api.get_global_index_realtime_data(index_code, skip_tencent=skip_tencent)
 
-    async def get_etf_realtime_data(self, code: str) -> Optional[Dict[str, Any]]:
+    async def get_etf_realtime_data(self, code: str, *, skip_tencent=False) -> Optional[Dict[str, Any]]:
         """获取 ETF 实时数据"""
-        return await self.etf_price_api.get_etf_realtime_data(code)
+        return await self.etf_price_api.get_etf_realtime_data(code, skip_tencent=skip_tencent)
 
     async def get_macro_indicators(self) -> Dict[str, Optional[float]]:
         """获取宏观指标 (DXY, VIX, US10Y, TIPS, Breakeven)"""

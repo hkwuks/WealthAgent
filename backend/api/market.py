@@ -1,15 +1,17 @@
-from fastapi import APIRouter, Query, Body
-from typing import Optional, List, Tuple, Dict
-from backend.market_data import market_data_service, INDEX_MAPPING, GLOBAL_INDEX_MAPPING
+from fastapi import APIRouter, BackgroundTasks, Query, Body
+from typing import Optional, List, Dict
+from backend.market_data import market_data_service, INDEX_MAPPING, GLOBAL_INDEX_MAPPING, tencent_batch_symbols
 from backend.cache_service import data_cache_service
+from backend.market_quotes import TENCENT_BATCH_SIZE, positive_price
 from backend.api.schemas import (
     MarketDataResponse,
     IndexDataResponse,
     EtfDataResponse,
 )
-from asyncio import Queue
+from collections import Counter
+from contextlib import aclosing
+from datetime import date, datetime
 from fastapi.responses import StreamingResponse
-from typing import AsyncGenerator
 import asyncio
 import json
 from backend.models import AssetType, MarketData
@@ -138,7 +140,7 @@ async def get_index_price(index_code: str, use_cache: bool = True):
         # 尝试从缓存获取
         if use_cache:
             cached_data = await data_cache_service.get_cached_market_data(index_code, "index", ttl=60)
-            if cached_data:
+            if _valid_market_quote(cached_data):
                 logger.debug(f"指数 {index_code} 使用缓存数据")
                 return IndexDataResponse(
                     success=True,
@@ -146,9 +148,9 @@ async def get_index_price(index_code: str, use_cache: bool = True):
                     data=cached_data
                 )
 
-        data = await market_data_service.get_index_realtime_data(index_code)
+        data = await market_data_service.get_index_market_quote(index_code)
 
-        if not data:
+        if not _valid_market_quote(data):
             return IndexDataResponse(
                 success=False,
                 message=f"未找到指数 {index_code} 的行情数据",
@@ -189,7 +191,7 @@ async def get_global_index_price(index_code: str, use_cache: bool = True):
         # 尝试从缓存获取
         if use_cache:
             cached_data = await data_cache_service.get_cached_market_data(index_code, "global_index", ttl=60)
-            if cached_data:
+            if _valid_market_quote(cached_data):
                 logger.debug(f"海外指数 {index_code} 使用缓存数据")
                 return IndexDataResponse(
                     success=True,
@@ -199,7 +201,7 @@ async def get_global_index_price(index_code: str, use_cache: bool = True):
 
         data = await market_data_service.get_global_index_realtime_data(index_code)
 
-        if not data:
+        if not _valid_market_quote(data):
             return IndexDataResponse(
                 success=False,
                 message=f"未找到海外指数 {index_code} 的行情数据",
@@ -230,15 +232,19 @@ async def get_global_index_price(index_code: str, use_cache: bool = True):
 )
 async def get_supported_indices():
     """获取支持的指数列表"""
+    domestic_hidden = {
+        "hsi", "hshk_dividend", "hshkdividend", "sphklowvol", "sp_hkconnect", "ftai",
+        "bond_index", "中债综合指数", "中债总指数", "csi_bond", "csi_dividend",
+    }
     return {
         "success": True,
         "message": "获取成功",
         "data": {
             "domestic": {
-                code: info["name"] for code, info in INDEX_MAPPING.items()
+                code: info["name"] for code, info in INDEX_MAPPING.items() if code not in domestic_hidden
             },
             "global": {
-                code: info["name"] for code, info in GLOBAL_INDEX_MAPPING.items()
+                code: info["name"] for code, info in GLOBAL_INDEX_MAPPING.items() if code != "ftse_cashflow"
             }
         }
     }
@@ -284,398 +290,231 @@ async def get_cache_info():
 
 # ==================== 批量查询 API ====================
 
-async def _check_cache_batch(codes: List[str], data_type: str) -> Tuple[List[Dict], List[str]]:
-    """并发检查缓存，返回 (命中结果, 需获取列表)"""
-    async with asyncio.TaskGroup() as tg:
-        tasks = {code: tg.create_task(data_cache_service.get_cached_market_data(code, data_type, ttl=60)) for code in codes}
-    results, to_fetch = [], []
+_MARKET_BATCH_TIMEOUT = 8
+_MARKET_TIMEOUT_MESSAGE = "本次查询超时"
+
+_BATCH_PROVIDERS = {
+    "stock": ("get_stock_price_batch", "get_stock_price"),
+    "etf": ("get_etf_price_batch", "get_etf_realtime_data"),
+    "index": ("get_index_price_batch", "get_index_market_quote"),
+    "global_index": ("get_global_index_price_batch", "get_global_index_realtime_data"),
+}
+
+
+def _valid_market_quote(data):
+    return (
+        isinstance(data, dict) and positive_price(data.get("price")) is not None
+        and not data.get("fallback_from") and data.get("source") != "chinabond_estimate"
+    )
+
+
+async def _check_cache_batch(codes, kind):
+    async with asyncio.TaskGroup() as group:
+        tasks = {code: group.create_task(data_cache_service.get_cached_market_data(code, kind)) for code in codes}
+    return {code: data for code, task in tasks.items() if _valid_market_quote(data := task.result())}
+
+
+def _group_quote_codes(codes, kind):
+    mapping = {"index": INDEX_MAPPING, "global_index": GLOBAL_INDEX_MAPPING}.get(kind, {})
+    groups = {}
     for code in codes:
-        cached = tasks[code].result()
-        if cached:
-            results.append({"code": code, "success": True, "data": cached, "cached": True})
-        else:
-            to_fetch.append(code)
-    return results, to_fetch
+        identity = (code in mapping, mapping.get(code, {}).get("code", code))
+        groups.setdefault(identity, []).append(code)
+    return {aliases[0]: aliases for aliases in groups.values()}
 
 
-@router.post(
-    "/stock/batch",
-    summary="批量获取股票行情",
-    description="批量获取多个股票的实时行情，优先使用批量接口，失败的单独查询补缺"
-)
+async def _market_batch(codes, kind, use_cache):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _MARKET_BATCH_TIMEOUT
+    counts = Counter(codes)
+    pending = _group_quote_codes(counts, kind)
+
+    async def settle(code, data=None, message=None, *, cached=False, source_code=None):
+        for alias in pending.pop(code):
+            quote = data
+            if data is not None and alias != source_code and data.get("code") == source_code:
+                quote = {**data, "code": alias}
+            if quote is not None and not cached:
+                await data_cache_service.update_market_cache(alias, quote, kind)
+            result = {"code": alias, "success": quote is not None, "data": quote}
+            if quote is not None:
+                result["cached"] = cached
+            else:
+                result["message"] = message
+            for _ in range(counts[alias]):
+                yield result
+
+    if use_cache:
+        try:
+            async with asyncio.timeout_at(deadline):
+                cached = await _check_cache_batch(counts, kind)
+        except TimeoutError:
+            cached = {}
+        for code, aliases in list(pending.items()):
+            hit = next((alias for alias in aliases if alias in cached), None)
+            if hit is not None:
+                async for result in settle(code, cached[hit], cached=True, source_code=hit):
+                    yield result
+
+    if not pending:
+        return
+
+    batch_name, single_name = _BATCH_PROVIDERS[kind]
+    batch_provider = getattr(market_data_service, batch_name)
+    single_provider = getattr(market_data_service, single_name)
+    slots = asyncio.Semaphore(4)
+
+    async def fetch_batch(group):
+        try:
+            return await batch_provider(group)
+        except Exception:
+            return {}
+
+    async def fetch_single(code):
+        try:
+            options = {} if kind == "stock" else {"skip_tencent": True}
+            async with slots:
+                data = await single_provider(code, **options)
+            if isinstance(data, MarketData):
+                data = data.model_dump(mode="json")
+            if _valid_market_quote(data):
+                return data, None
+            return None, "暂无可核验行情"
+        except TimeoutError:
+            return None, _MARKET_TIMEOUT_MESSAGE
+        except Exception:
+            return None, "行情获取失败"
+
+    def prioritize(codes):
+        if kind == "global_index":
+            return sorted(codes, key=lambda code: not GLOBAL_INDEX_MAPPING.get(code, {}).get("sina_daily"))
+        if kind == "index":
+            return sorted(codes, key=lambda code: not (
+                INDEX_MAPPING.get(code, {}).get("type") == "bond"
+                or INDEX_MAPPING.get(code, {}).get("csi_close")
+            ))
+        return codes
+
+    batch_codes = list(tencent_batch_symbols(kind, pending))
+    batch_set = set(batch_codes)
+    batches = {}
+    for start in range(0, len(batch_codes), TENCENT_BATCH_SIZE):
+        group = batch_codes[start:start + TENCENT_BATCH_SIZE]
+        batches[asyncio.create_task(fetch_batch(group))] = group
+    singles = {
+        asyncio.create_task(fetch_single(code)): code
+        for code in prioritize([code for code in pending if code not in batch_set])
+    }
+    try:
+        while (batches or singles) and (remaining := deadline - loop.time()) > 0:
+            done, _ = await asyncio.wait(
+                batches.keys() | singles.keys(), timeout=remaining, return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            for task in done:
+                if task in batches:
+                    batch = task.result()
+                    missing = []
+                    for code in batches.pop(task):
+                        data = batch.get(code)
+                        if _valid_market_quote(data):
+                            async for result in settle(code, data, source_code=code):
+                                yield result
+                        else:
+                            missing.append(code)
+                    for code in prioritize(missing):
+                        singles[asyncio.create_task(fetch_single(code))] = code
+                else:
+                    code = singles.pop(task)
+                    data, message = task.result()
+                    async for result in settle(code, data, message, source_code=code):
+                        yield result
+    finally:
+        unfinished = batches.keys() | singles.keys()
+        for task in unfinished:
+            task.cancel()
+        if unfinished:
+            # Provider cleanup must not hold open the response after the deadline.
+            asyncio.gather(*unfinished, return_exceptions=True)
+
+    for code in list(pending):
+        async for result in settle(code, message=_MARKET_TIMEOUT_MESSAGE):
+            yield result
+
+
+async def _batch_response(codes, kind, use_cache):
+    results = [result async for result in _market_batch(codes, kind, use_cache)]
+    succeeded = sum(result["success"] for result in results)
+    return {"success": True, "message": f"批量获取完成，成功 {succeeded}/{len(codes)}", "data": results}
+
+
+@router.post("/stock/batch", summary="批量获取股票行情")
 async def get_stock_price_batch(stock_codes: List[str] = Body(...), use_cache: bool = True):
-    """
-    批量获取股票行情
-
-    - **stock_codes**: 股票代码列表
-    - **use_cache**: 是否使用缓存（默认True）
-    """
-    try:
-        results = []
-        codes_to_fetch = []
-
-        # 首先检查缓存
-        if use_cache:
-            results, codes_to_fetch = await _check_cache_batch(stock_codes, "stock")
-        else:
-            codes_to_fetch = stock_codes
-
-        # 批量获取未缓存的股票数据
-        if codes_to_fetch:
-            batch_results = await market_data_service.get_stock_price_batch(codes_to_fetch)
-            for code in codes_to_fetch:
-                if code in batch_results:
-                    data = batch_results[code]
-                    results.append({"code": code, "success": True, "data": data.model_dump(), "cached": False})
-                    # 更新缓存
-                    await data_cache_service.update_market_cache(code, data.model_dump(), "stock")
-                else:
-                    results.append({"code": code, "success": False, "message": "获取失败", "data": None})
-
-        return {
-            "success": True,
-            "message": f"批量获取完成，成功 {len([r for r in results if r.get('success')])}/{len(stock_codes)}",
-            "data": results
-        }
-    except Exception as e:
-        logger.error(f"批量获取股票行情失败: {e}")
-        return {
-            "success": False,
-            "message": f"批量获取股票行情失败: {str(e)}",
-            "data": []
-        }
+    return await _batch_response(stock_codes, "stock", use_cache)
 
 
-@router.post(
-    "/index/batch",
-    summary="批量获取指数行情",
-    description="批量获取多个指数的实时行情，优先使用批量接口，失败的单独查询补缺"
-)
+@router.post("/index/batch", summary="批量获取指数行情")
 async def get_index_price_batch(index_codes: List[str] = Body(...), use_cache: bool = True):
-    """
-    批量获取指数行情
-
-    - **index_codes**: 指数代码列表
-    - **use_cache**: 是否使用缓存（默认True）
-    """
-    try:
-        results = []
-        codes_to_fetch = []
-
-        # 首先检查缓存
-        if use_cache:
-            results, codes_to_fetch = await _check_cache_batch(index_codes, "index")
-        else:
-            codes_to_fetch = index_codes
-
-        # 批量获取未缓存的指数数据
-        if codes_to_fetch:
-            batch_results = await market_data_service.get_index_price_batch(codes_to_fetch)
-            for code in codes_to_fetch:
-                if code in batch_results:
-                    data = batch_results[code]
-                    results.append({"code": code, "success": True, "data": data, "cached": False})
-                    # 更新缓存
-                    await data_cache_service.update_market_cache(code, data, "index")
-                else:
-                    results.append({"code": code, "success": False, "message": "获取失败", "data": None})
-
-        return {
-            "success": True,
-            "message": f"批量获取完成，成功 {len([r for r in results if r.get('success')])}/{len(index_codes)}",
-            "data": results
-        }
-    except Exception as e:
-        logger.error(f"批量获取指数行情失败: {e}")
-        return {
-            "success": False,
-            "message": f"批量获取指数行情失败: {str(e)}",
-            "data": []
-        }
+    return await _batch_response(index_codes, "index", use_cache)
 
 
-@router.post(
-    "/global-index/batch",
-    summary="批量获取海外指数行情",
-    description="批量获取多个海外指数的实时行情，优先使用批量接口，失败的单独查询补缺"
-)
+@router.post("/global-index/batch", summary="批量获取海外指数行情")
 async def get_global_index_price_batch(index_codes: List[str] = Body(...), use_cache: bool = True):
-    """
-    批量获取海外指数行情
-
-    - **index_codes**: 指数代码列表
-    - **use_cache**: 是否使用缓存（默认True）
-    """
-    try:
-        results = []
-        codes_to_fetch = []
-
-        # 首先检查缓存
-        if use_cache:
-            results, codes_to_fetch = await _check_cache_batch(index_codes, "global_index")
-        else:
-            codes_to_fetch = index_codes
-
-        # 批量获取未缓存的海外指数数据
-        if codes_to_fetch:
-            batch_results = await market_data_service.get_global_index_price_batch(codes_to_fetch)
-            for code in codes_to_fetch:
-                if code in batch_results:
-                    data = batch_results[code]
-                    results.append({"code": code, "success": True, "data": data, "cached": False})
-                    # 更新缓存
-                    await data_cache_service.update_market_cache(code, data, "global_index")
-                else:
-                    results.append({"code": code, "success": False, "message": "获取失败", "data": None})
-
-        return {
-            "success": True,
-            "message": f"批量获取完成，成功 {len([r for r in results if r.get('success')])}/{len(index_codes)}",
-            "data": results
-        }
-    except Exception as e:
-        logger.error(f"批量获取海外指数行情失败: {e}")
-        return {
-            "success": False,
-            "message": f"批量获取海外指数行情失败: {str(e)}",
-            "data": []
-        }
+    return await _batch_response(index_codes, "global_index", use_cache)
 
 
-@router.post(
-    "/etf/batch",
-    summary="批量获取ETF行情",
-    description="批量获取多个ETF的实时行情，优先使用批量接口，失败的单独查询补缺"
-)
+@router.post("/etf/batch", summary="批量获取ETF行情")
 async def get_etf_price_batch(etf_codes: List[str] = Body(...), use_cache: bool = True):
-    """
-    批量获取ETF行情
-
-    - **etf_codes**: ETF代码列表
-    - **use_cache**: 是否使用缓存（默认True）
-    """
-    try:
-        results = []
-        codes_to_fetch = []
-
-        # 首先检查缓存
-        if use_cache:
-            results, codes_to_fetch = await _check_cache_batch(etf_codes, "etf")
-        else:
-            codes_to_fetch = etf_codes
-
-        # 批量获取未缓存的ETF数据
-        if codes_to_fetch:
-            batch_results = await market_data_service.get_etf_price_batch(codes_to_fetch)
-            for code in codes_to_fetch:
-                if code in batch_results:
-                    data = batch_results[code]
-                    results.append({"code": code, "success": True, "data": data, "cached": False})
-                    # 更新缓存
-                    await data_cache_service.update_market_cache(code, data, "etf")
-                else:
-                    results.append({"code": code, "success": False, "message": "获取失败", "data": None})
-
-        return {
-            "success": True,
-            "message": f"批量获取完成，成功 {len([r for r in results if r.get('success')])}/{len(etf_codes)}",
-            "data": results
-        }
-    except Exception as e:
-        logger.error(f"批量获取ETF行情失败: {e}")
-        return {
-            "success": False,
-            "message": f"批量获取ETF行情失败: {str(e)}",
-            "data": []
-        }
+    return await _batch_response(etf_codes, "etf", use_cache)
 
 
-# ==================== SSE 流式批量查询 API ====================
-async def fetch_index_with_fallback(code: str, index_type: str = "domestic") -> dict:
-    """获取指数数据，带缓存检查、批量接口、单独查询降级"""
-    cache_type = "index" if index_type == "domestic" else "global_index"
+def _stream_market_batch(codes, kind, use_cache):
+    history = BackgroundTasks()
 
-    # 1. 检查缓存
-    cached_data = await data_cache_service.get_cached_market_data(code, cache_type, ttl=60)
-    if cached_data:
-        return {"code": code, "success": True, "data": cached_data, "cached": True}
+    def event(name, payload):
+        return f"event: {name}\ndata: {json.dumps(payload)}\n\n"
 
-    # 2. 尝试批量接口获取（单个）
-    try:
-        if index_type == "domestic":
-            batch_results = await market_data_service.get_index_price_batch([code])
-        else:
-            batch_results = await market_data_service.get_global_index_price_batch([code])
-
-        if code in batch_results:
-            data = batch_results[code]
-            await data_cache_service.update_market_cache(code, data, cache_type)
-            # 保存到历史价格缓存
-            if isinstance(data, dict) and "price" in data:
-                await data_cache_service.save_price_history(code, data["price"], cache_type)
-            return {"code": code, "success": True, "data": data, "cached": False}
-    except Exception as e:
-        logger.debug(f"批量获取 {code} 失败: {e}")
-
-    # 3. 尝试单独查询
-    try:
-        if index_type == "domestic":
-            data = await market_data_service.get_index_realtime_data(code)
-        else:
-            data = await market_data_service.get_global_index_realtime_data(code)
-
-        if data:
-            await data_cache_service.update_market_cache(code, data, cache_type)
-            # 保存到历史价格缓存
-            if hasattr(data, 'price'):
-                await data_cache_service.save_price_history(code, data.price, cache_type)
-            elif isinstance(data, dict) and "price" in data:
-                await data_cache_service.save_price_history(code, data["price"], cache_type)
-            return {"code": code, "success": True, "data": data, "cached": False}
-    except Exception as e:
-        logger.debug(f"单独获取 {code} 失败: {e}")
-
-    # 4. 所有方法都失败
-    return {"code": code, "success": False, "message": "所有数据源均失败", "data": None}
-
-
-@router.post(
-    "/index/batch/stream",
-    summary="流式批量获取指数行情",
-    description="使用 SSE 流式返回指数行情数据，并发获取，不保证顺序，前端根据 code 匹配"
-)
-async def get_index_price_batch_stream(
-    index_codes: List[str] = Body(...),
-    use_cache: bool = True
-):
-    """流式批量获取指数行情 - 真正并行，立即返回"""
-    async def fetch_single_with_queue(code: str, queue: Queue):
-        """获取单个指数并放入队列"""
-        try:
-            result = await asyncio.wait_for(
-                fetch_index_with_fallback(code, "domestic"),
-                timeout=15.0,
-            )
-            await queue.put(("result", code, result))
-        except asyncio.TimeoutError:
-            logger.warning(f"获取国内指数 {code} 超时(15s)")
-            await queue.put(("error", code, "获取超时"))
-        except Exception as e:
-            logger.warning(f"获取指数 {code} 失败: {e}")
-            await queue.put(("error", code, str(e)))
-
-    async def generate_stream():
-        total = len(index_codes)
-        queue = Queue()
-
-        # 发送开始事件
-        yield f"event: start\ndata: {json.dumps({'total': total})}\n\n"
-
-        # 使用 TaskGroup 并发执行所有任务
-        async with asyncio.TaskGroup() as tg:
-            for code in index_codes:
-                tg.create_task(fetch_single_with_queue(code, queue))
-
-            # 实时读取队列结果（不保证顺序）
-            completed = 0
-            success_count = 0
-            failed_count = 0
-
-            while completed < total:
-                msg_type, code, data = await queue.get()
+    async def stream():
+        total = len(codes)
+        yield event("start", {"total": total})
+        completed = succeeded = 0
+        async with aclosing(_market_batch(codes, kind, use_cache)) as results:
+            async for result in results:
                 completed += 1
-
-                if msg_type == "result":
-                    if data.get("success"):
-                        success_count += 1
-                    else:
-                        failed_count += 1
-                    yield f"event: index\ndata: {json.dumps(data)}\n\n"
-                elif msg_type == "error":
-                    failed_count += 1
-                    yield f"event: index\ndata: {json.dumps({'code': code, 'success': False, 'message': data})}\n\n"
-
-                # 发送进度
+                succeeded += result["success"]
+                data = result["data"]
+                if (
+                    data and not result["cached"] and data.get("quote_type") != "close"
+                    and data.get("quote_date") in (None, date.today().isoformat())
+                ):
+                    history.add_task(
+                        data_cache_service.save_price_history, result["code"], data["price"], kind,
+                        observed_at=datetime.now(),
+                    )
+                yield event("index", result)
                 if completed % 5 == 0 or completed == total:
-                    data_json = json.dumps({'current': completed, 'total': total, 'success_count': success_count, 'failed_count': failed_count})
-                    yield f"event: progress\ndata: {data_json}\n\n"
-
-        # 完成事件
-        complete_json = json.dumps({'total': total, 'success_count': success_count, 'failed_count': failed_count})
-        yield f"event: complete\ndata: {complete_json}\n\n"
+                    yield event("progress", {
+                        "current": completed, "total": total,
+                        "success_count": succeeded, "failed_count": completed - succeeded,
+                    })
+        yield event("complete", {"total": total, "success_count": succeeded, "failed_count": total - succeeded})
 
     return StreamingResponse(
-        generate_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
+        stream(), media_type="text/event-stream", background=history,
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
 
 
-@router.post(
-    "/global-index/batch/stream",
-    summary="流式批量获取海外指数行情",
-    description="使用 SSE 流式返回海外指数行情数据，并发获取，不保证顺序"
-)
-async def get_global_index_price_batch_stream(
-    index_codes: List[str] = Body(...),
-    use_cache: bool = True
-):
-    """流式批量获取海外指数行情"""
-    async def fetch_single_with_queue(code: str, queue: Queue):
-        try:
-            # ponytail: 单个指数最多等15s，防止某个源拖死整个流
-            result = await asyncio.wait_for(
-                fetch_index_with_fallback(code, "global"),
-                timeout=15.0,
-            )
-            await queue.put(("result", code, result))
-        except asyncio.TimeoutError:
-            logger.warning(f"获取海外指数 {code} 超时(15s)")
-            await queue.put(("error", code, "获取超时"))
-        except Exception as e:
-            logger.warning(f"获取海外指数 {code} 失败: {e}")
-            await queue.put(("error", code, str(e)))
+@router.post("/index/batch/stream", summary="流式批量获取指数行情")
+async def get_index_price_batch_stream(index_codes: List[str] = Body(...), use_cache: bool = True):
+    return _stream_market_batch(index_codes, "index", use_cache)
 
-    async def generate_stream():
-        total = len(index_codes)
-        queue = Queue()
 
-        yield f"event: start\ndata: {json.dumps({'total': total})}\n\n"
+@router.post("/global-index/batch/stream", summary="流式批量获取海外指数行情")
+async def get_global_index_price_batch_stream(index_codes: List[str] = Body(...), use_cache: bool = True):
+    return _stream_market_batch(index_codes, "global_index", use_cache)
 
-        async with asyncio.TaskGroup() as tg:
-            for code in index_codes:
-                tg.create_task(fetch_single_with_queue(code, queue))
-
-            completed = 0
-            success_count = 0
-            failed_count = 0
-
-            while completed < total:
-                msg_type, code, data = await queue.get()
-                completed += 1
-
-                if msg_type == "result":
-                    if data.get("success"):
-                        success_count += 1
-                    else:
-                        failed_count += 1
-                    yield f"event: index\ndata: {json.dumps(data)}\n\n"
-                elif msg_type == "error":
-                    failed_count += 1
-                    yield f"event: index\ndata: {json.dumps({'code': code, 'success': False, 'message': data})}\n\n"
-
-                if completed % 5 == 0 or completed == total:
-                    data_json = json.dumps({'current': completed, 'total': total, 'success_count': success_count, 'failed_count': failed_count})
-                    yield f"event: progress\ndata: {data_json}\n\n"
-
-        complete_json = json.dumps({'total': total, 'success_count': success_count, 'failed_count': failed_count})
-        yield f"event: complete\ndata: {complete_json}\n\n"
-
-    return StreamingResponse(
-        generate_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
-    )
 
 # ==================== 历史价格 API ====================
 
@@ -697,7 +536,10 @@ async def get_price_history(
     - **days**: 天数（1-365）
     """
     try:
-        history = await data_cache_service.get_price_history(code, data_type, days)
+        history = [
+            row for row in await data_cache_service.get_price_history(code, data_type, days)
+            if positive_price(row.get("price")) is not None
+        ]
         return {
             "success": True,
             "message": f"获取成功，共 {len(history)} 条记录",
