@@ -18,14 +18,7 @@
 ## 修复基金池持久化、策略跟踪中断和启动端口冲突
 
 - ID: TF-20261204-2b0004
-- Status: in_progress
-- Priority: normal
-- Owner: Unknown
-- Source: 用户批准第 1、3、4 项修复
-- Kind: defect
-- Added: 2026-12-04
-- Updated: 2026-12-04
+- Status: done
 - Goal: 修复基金池持久化、策略跟踪中断和启动端口冲突
-- Task: `TaskFlowDocs/2026-12-04-system-reliability/`
-- Initial files: plan.md=24cdb0ebfa301c7f718312daf3798c493b4703d8686653c1f3221ab502a8f49d prd.md=afe9dabd7c1ce83a243f7a61a0e390a52824a6e3e68321ce40fdca1edae07a08
-- Next action: Complete PRD / Spec / Plan and request approval.
+- Task: `TaskFlowDocs/achieved/2026-12-04-system-reliability/`
+- Next action: None — completed and archived.
