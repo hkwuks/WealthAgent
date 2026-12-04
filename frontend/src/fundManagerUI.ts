@@ -29,12 +29,19 @@ class FundManagerUI {
     await fundManager.init();
     await this.render();
     this.bindEvents();
+    this.refreshTradingProfileRows();
 
     // 开始刷新估值（实时更新 UI）
     await this.refreshValuations();
 
     this.startAutoRefresh();
     this.isInitialized = true;
+  }
+
+  private refreshTradingProfileRows(): void {
+    void fundManager.whenTradingProfilesReady().then(changed => {
+      if (changed) this.sortAndRender();
+    }).catch(console.error);
   }
 
   async render(): Promise<void> {
@@ -46,6 +53,9 @@ class FundManagerUI {
 
     this.container.innerHTML = `
       <div class="fund-manager fade-in">
+        ${fundManager.loadFailed ? `<p role="status">${funds.length
+          ? '服务器基金池读取失败，当前显示本地缓存。'
+          : '服务器基金池读取失败。'}</p>` : ''}
         <!-- 添加基金卡片 -->
         <div class="card fund-form">
           <div class="card-header">
@@ -580,6 +590,7 @@ class FundManagerUI {
 
         // 渲染表格
         await this.render();
+        this.refreshTradingProfileRows();
 
         // 恢复自动刷新（新基金会在下次轮询时自动获得估值）
         this.startAutoRefresh();

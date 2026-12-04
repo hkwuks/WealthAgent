@@ -2002,28 +2002,23 @@ class VectorizedBacktestRequest(BaseModel):
 
 @router.post("/backtest/run-vectorized")
 async def run_vectorized_backtest(req: VectorizedBacktestRequest):
-    """向量化回测（公式策略全 numpy 计算，无事件循环）"""
-    from ..fund_quant.data.storage import get_nav_history
+    """运行同步向量化引擎，释放 API 事件循环。"""
+    return await asyncio.to_thread(_run_vectorized_backtest, req)
+
+
+def _run_vectorized_backtest(req: VectorizedBacktestRequest):
+    from ..fund_quant.data.storage import get_nav_histories
     import numpy as np
 
-    nav_dict: dict[str, list[float]] = {}
-    for code in req.fund_codes:
-        navs = await asyncio.to_thread(
-            get_nav_history, code, req.start_date, req.end_date
-        )
-        if navs:
-            nav_dict[code] = [r.get("nav", 0) for r in navs if r.get("nav")]
+    nav_dict = get_nav_histories(req.fund_codes, req.start_date, req.end_date)
 
     if not nav_dict:
         raise HTTPException(status_code=400, detail="无净值数据")
 
     # 对齐日期：取所有基金的交集（简化版：按最短截断）
-    min_len = min(len(v) for v in nav_dict.values())
-    nav_matrix = np.array([v[-min_len:] for v in nav_dict.values()])
-
-    @np.vectorize
-    def equal_weight_signal(nav: float) -> float:
-        return 1.0  # placeholder: 等权重
+    series = [[r["nav"] for r in records if r.get("nav")] for records in nav_dict.values()]
+    min_len = min(len(values) for values in series)
+    nav_matrix = np.array([values[-min_len:] for values in series])
 
     # 等权重策略 (weight_func: n_funds x n_days → 每期求和=1)
     def equal_weight_strategy(nm: np.ndarray) -> np.ndarray:
@@ -2053,9 +2048,7 @@ async def run_vectorized_backtest(req: VectorizedBacktestRequest):
 @router.post("/backtest/aurora-run")
 async def run_aurora_backtest(req: VectorizedBacktestRequest):
     """AuroraCore 统一引擎回测（配置策略用）"""
-    funds = []
     from .funds import load_funds_from_file
-    from ..fund_quant.data.storage import get_nav_history
     managed_funds = {f.get("fund_code"): f for f in await load_funds_from_file()}
     missing = [code for code in req.fund_codes if code not in managed_funds]
     if missing:
@@ -2064,24 +2057,26 @@ async def run_aurora_backtest(req: VectorizedBacktestRequest):
             "fund_codes": missing,
         })
     funds = [managed_funds[code] for code in req.fund_codes]
+    return await asyncio.to_thread(_run_aurora_backtest, req, funds)
+
+
+def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
+    from ..fund_quant.data.storage import get_nav_histories
+
     issues = validate_strategy_funds(req.strategy_name, funds)
     if issues:
         raise HTTPException(status_code=400, detail={
             "message": "持仓基金不符合当前策略，请调整持仓或更换策略",
             "issues": issues,
         })
-    from backend.core import BacktestEngine, BacktestConfig, BacktestReport
-    from backend.core import T1ExecutionEngine, FundNavPoint, Direction
+    from backend.core import BacktestEngine, BacktestConfig
+    from backend.core import T1ExecutionEngine, FundNavPoint
     from backend.core.strategy import StrategyRegistry
     from ..fund_quant.adapter import FundCostModelAdapter
     import numpy as np
 
     # 1. 加载多基金净值
-    nav_dict: dict[str, list[dict]] = {}
-    for code in req.fund_codes:
-        navs = await asyncio.to_thread(get_nav_history, code, req.start_date, req.end_date)
-        if navs:
-            nav_dict[code] = [{"date": r["date"], "nav": r.get("nav", 0)} for r in navs if r.get("nav")]
+    nav_dict = get_nav_histories(req.fund_codes, req.start_date, req.end_date)
 
     if not nav_dict:
         raise HTTPException(status_code=400, detail="无净值数据")
@@ -2091,6 +2086,8 @@ async def run_aurora_backtest(req: VectorizedBacktestRequest):
     all_points: list[FundNavPoint] = []
     for code, records in nav_dict.items():
         for r in records:
+            if not r.get("nav"):
+                continue
             all_points.append(FundNavPoint(
                 fund_code=code,
                 date=date.fromisoformat(r["date"]),
@@ -2124,7 +2121,6 @@ async def run_aurora_backtest(req: VectorizedBacktestRequest):
     # 4. 运行
     report = engine.run()
     eq = report.equity_curve
-    prices = [e.get("close", 0) for e in eq]
     equities = [e.get("equity", 0) for e in eq]
 
     # 5. 计算指标

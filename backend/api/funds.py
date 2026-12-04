@@ -1,8 +1,11 @@
 import asyncio
+from contextlib import closing, suppress
 from fastapi import APIRouter, Body, Query
 from typing import List, Dict, Any
 import json
 import os
+import sqlite3
+from tempfile import mkstemp
 from backend.market_data import market_data_service
 from backend.fund_quant.core.trading import infer_trading_profile
 from loguru import logger
@@ -21,45 +24,44 @@ def ensure_data_dir():
 
 async def load_funds_from_file() -> List[Dict[str, Any]]:
     """从文件加载基金数据"""
-    ensure_data_dir()
     return await asyncio.to_thread(_load_funds_sync)
 
 
 def _load_funds_sync() -> List[Dict[str, Any]]:
-    if not os.path.exists(FUNDS_FILE_PATH):
-        return []
     try:
         with open(FUNDS_FILE_PATH, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except Exception as e:
-        logger.error(f"加载基金文件失败: {e}")
+            funds = json.load(f)
+    except FileNotFoundError:
         return []
-
-
-async def save_funds_to_file(funds: List[Dict[str, Any]]):
-    """保存基金数据到文件"""
-    ensure_data_dir()
-    await asyncio.to_thread(_save_funds_sync, funds)
+    if not isinstance(funds, list) or any(not isinstance(fund, dict) for fund in funds):
+        raise ValueError("基金池文件应为基金对象列表")
+    return funds
 
 
 def _save_funds_sync(funds: List[Dict[str, Any]]):
-    # 先写临时文件再原子替换。
-    # 原来直接 open(...,'w') 会先截断再写，中途失败/并发就会留下
-    # 半截 JSON（实测出现过尾部多出一段旧内容的 "Extra data" 解析错误，
-    # 导致 /api/funds 静默返回空列表，整个基金池消失）。
-    tmp = f"{FUNDS_FILE_PATH}.tmp"
+    fd, tmp = mkstemp(dir=os.path.dirname(FUNDS_FILE_PATH), prefix='funds-', suffix='.tmp')
     try:
-        with open(tmp, 'w', encoding='utf-8') as f:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(funds, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, FUNDS_FILE_PATH)
-    except Exception as e:
-        logger.error(f"保存基金文件失败: {e}")
-        try:
-            os.path.exists(tmp) and os.remove(tmp)
-        except OSError:
-            pass
+    finally:
+        with suppress(OSError):
+            os.unlink(tmp)
+
+
+def _change_funds_sync(change, success_message):
+    ensure_data_dir()
+    # Use a SQLite write lock to serialize JSON changes across server workers.
+    with closing(sqlite3.connect(f"{FUNDS_FILE_PATH}.lock")) as lock, lock:
+        lock.execute("BEGIN IMMEDIATE")
+        funds = _load_funds_sync()
+        error = change(funds)
+        if error is not None:
+            return {"success": False, "message": error}
+        _save_funds_sync(funds)
+    return {"success": True, "message": success_message}
 
 
 @router.get(
@@ -103,8 +105,6 @@ async def add_fund(fund: Dict[str, Any] = Body(...)):
     - **fund**: 基金数据，包含 fund_code、fund_name、fund_type、total_shares 等字段
     """
     try:
-        logger.info(f"收到添加基金请求: {fund}")
-
         # 验证必填字段
         required_fields = ['fund_code', 'fund_name', 'fund_type', 'total_shares']
         for field in required_fields:
@@ -139,16 +139,13 @@ async def add_fund(fund: Dict[str, Any] = Body(...)):
                 fund.get("purchase_channel"),
             ))
 
-        # 添加新基金
-        funds.append(fund)
+        def append(current):
+            code = fund["fund_code"]
+            if any(existing.get("fund_code") == code for existing in current):
+                return f"基金已存在: {code}"
+            current.append(fund)
 
-        # 保存到文件
-        await save_funds_to_file(funds)
-
-        return {
-            "success": True,
-            "message": "基金添加成功"
-        }
+        return await asyncio.to_thread(_change_funds_sync, append, "基金添加成功")
     except Exception as e:
         logger.error(f"添加基金失败: {e}")
         return {
@@ -169,27 +166,13 @@ async def delete_fund(fund_code: str):
     - **fund_code**: 基金代码
     """
     try:
-        # 加载现有基金
-        funds = await load_funds_from_file()
+        def remove(funds):
+            remaining = [f for f in funds if f.get("fund_code") != fund_code]
+            if len(remaining) == len(funds):
+                return f"基金不存在: {fund_code}"
+            funds[:] = remaining
 
-        # 检查基金是否存在
-        fund_exists = any(f.get('fund_code') == fund_code for f in funds)
-        if not fund_exists:
-            return {
-                "success": False,
-                "message": f"基金不存在: {fund_code}"
-            }
-
-        # 删除基金
-        funds = [f for f in funds if f.get('fund_code') != fund_code]
-
-        # 保存到文件
-        await save_funds_to_file(funds)
-
-        return {
-            "success": True,
-            "message": "基金删除成功"
-        }
+        return await asyncio.to_thread(_change_funds_sync, remove, "基金删除成功")
     except Exception as e:
         logger.error(f"删除基金失败: {e}")
         return {
@@ -211,32 +194,14 @@ async def update_fund(fund_code: str, fund: Dict[str, Any] = Body(...)):
     - **fund**: 基金数据
     """
     try:
-        # 加载现有基金
-        funds = await load_funds_from_file()
+        def update(funds):
+            for existing in funds:
+                if existing.get("fund_code") == fund_code:
+                    existing.update(fund)
+                    return None
+            return f"基金不存在: {fund_code}"
 
-        # 查找基金
-        fund_index = None
-        for i, f in enumerate(funds):
-            if f.get('fund_code') == fund_code:
-                fund_index = i
-                break
-
-        if fund_index is None:
-            return {
-                "success": False,
-                "message": f"基金不存在: {fund_code}"
-            }
-
-        # 更新基金
-        funds[fund_index].update(fund)
-
-        # 保存到文件
-        await save_funds_to_file(funds)
-
-        return {
-            "success": True,
-            "message": "基金更新成功"
-        }
+        return await asyncio.to_thread(_change_funds_sync, update, "基金更新成功")
     except Exception as e:
         logger.error(f"更新基金失败: {e}")
         return {
@@ -396,13 +361,7 @@ async def clear_funds():
     清空基金列表
     """
     try:
-        # 保存空列表
-        await save_funds_to_file([])
-
-        return {
-            "success": True,
-            "message": "基金列表清空成功"
-        }
+        return await asyncio.to_thread(_change_funds_sync, list.clear, "基金列表清空成功")
     except Exception as e:
         logger.error(f"清空基金列表失败: {e}")
         return {

@@ -80,7 +80,7 @@ const familyNames: Record<string, string> = {
 }
 const statusNames: Record<string, string> = {
   updated: '已更新', updated_with_gaps: '已更新，部分报价缺失', waiting_for_market: '等待新交易日',
-  waiting_for_data: '等待行情', stopped: '已停止',
+  waiting_for_data: '等待行情', update_failed: '更新失败', stopped: '已停止',
   missing_fields: '缺少字段', insufficient_observations: '有效观察不足', outside_top_12: '搜索排名超出前 12',
   missing_bar: '缺少当日报价', zero_volume: '无成交量', price_limit_or_guard: '限价或保护阈值',
   cash_or_lot: '可用现金或整手不足',
