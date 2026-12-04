@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+from datetime import datetime
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Optional
 
 from backend.core import PaperTradeEngine, PaperTradeSession, RiskPipeline
@@ -30,6 +33,22 @@ class FundPaperEngine(PaperTradeEngine):
         pipeline.add(CashReserveCheck(min_cash_pct=0.05))
         self.set_risk_pipeline(pipeline)
         self.set_cost_model(FundCostModelAdapter())
+
+    def _risk_for_session(self, session, execution):
+        pipeline = deepcopy(self._risk_pipeline)
+        for check in pipeline.checks:
+            if isinstance(check, CooldownCheck):
+                check._signal_history = {code: [datetime.fromisoformat(stamp) for stamp in stamps]
+                                         for code, stamps in session.risk_state.get("cooldown", {}).items()}
+            elif isinstance(check, MinHoldingCheck):
+                check._holding_start = dict(execution._entry_dates)
+        return pipeline
+
+    def _save_risk_state(self, session, pipeline):
+        for check in pipeline.checks:
+            if isinstance(check, CooldownCheck):
+                session.risk_state["cooldown"] = {code: [stamp.isoformat() for stamp in stamps]
+                                                   for code, stamps in check._signal_history.items()}
 
     def _session_path(self, session_id: str) -> Path:
         return Path(self._state_dir) / f"{session_id}.json"
@@ -59,8 +78,21 @@ class FundPaperEngine(PaperTradeEngine):
             "created_at": session.created_at,
             "status": session.status,
             "params": session.params,
+            "pending_orders": session.pending_orders,
+            "strategy_state": session.strategy_state,
+            "risk_state": session.risk_state,
+            "last_decisions": session.last_decisions,
         }
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.write(payload)
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
 
     def _list_sessions(self) -> list[PaperTradeSession]:
         sessions: list[PaperTradeSession] = []

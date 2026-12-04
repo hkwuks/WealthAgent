@@ -45,7 +45,7 @@ export class StrategyBacktest extends PanelBase {
           <button class="btn btn-sm btn-ghost sb-params-reset" hidden>重置</button>
           <button class="btn btn-sm btn-ghost sb-walk-forward" style="font-weight:600;">OOS验证</button>
           <button class="btn btn-sm btn-primary sb-run" style="font-weight:600;">▶ 回测</button>
-          <button type="button" class="btn btn-sm btn-outline sb-listed">场内组合回测</button>
+          <button type="button" class="btn btn-sm btn-outline sb-listed">研究策略模拟与回测</button>
         </div>
       </div>
       <div class="sb-params-body" hidden></div>

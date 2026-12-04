@@ -1,6 +1,6 @@
 # Plan — 市场行情批量查询和多源兜底
 > Task version: v1
-> Status: checking
+> Status: completed
 
 No spec required — small, self-contained task.
 

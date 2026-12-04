@@ -66,12 +66,11 @@ class LiveExecutor:
         sim_trade = None
         if executed and market_price > 0:
             sim_trade = self.sim.simulate_fill(signal, market_price)
-            if sim_trade:
-                self.om.fill(order.order_id, sim_trade.price, sim_trade.volume)
 
         return {
             "order": order.model_dump(),
             "executed": executed,
+            "reason": None if executed else "交易接口未接受委托，请检查连接和交易时段",
             "ctp_ref": ref,
             "ctp_status": ctp_status,
             "sim_trade": sim_trade.model_dump() if sim_trade else None,

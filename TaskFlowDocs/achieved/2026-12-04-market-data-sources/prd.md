@@ -1,6 +1,6 @@
 # 补齐市场行情批量查询和多源兜底
 > Task version: v1
-> Status: checking
+> Status: completed
 
 ## Goal
 股票、ETF、国内外指数和债券指数批量请求能正常执行，无法获取实时报价时清楚说明来源和日期。

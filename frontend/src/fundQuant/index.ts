@@ -45,7 +45,7 @@ export class FundQuantDashboard {
     listed.setAttribute('aria-label', '场内组合策略')
     listed.innerHTML = `
       <form method="dialog" class="qr-listed-header">
-        <h2>场内组合策略</h2>
+        <h2>研究策略模拟、回测与跟踪</h2>
         <button type="submit" class="btn btn-outline">关闭</button>
       </form>
       <div data-listed-workbench></div>`

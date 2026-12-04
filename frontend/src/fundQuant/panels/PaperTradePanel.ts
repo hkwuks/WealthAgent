@@ -2,6 +2,7 @@ import * as echarts from 'echarts'
 import { PanelBase } from '../layout'
 import { fundQuantApi } from '../api'
 import { state } from '../state'
+import { toast } from '../../toast'
 
 export class PaperTradePanel extends PanelBase {
   private activeId: string | null = null
@@ -24,6 +25,7 @@ export class PaperTradePanel extends PanelBase {
           <button class="btn btn-sm btn-outline pt-refresh" title="刷新列表">🔄</button>
         </div>
       </div>
+      <div style="font-size:11px;color:var(--text-secondary);padding:4px 8px;">费用按基金费率估算、统一 T+1 确认；部分组合风控尚未接入，场内 ETF 请使用场内纸面账户。</div>
       <div class="pt-body" style="display:flex;flex:1;overflow:hidden;">
         <div class="pt-left" style="width:200px;border-right:1px solid var(--border-light);display:flex;flex-direction:column;flex-shrink:0;">
           <div class="pt-start-area" style="padding:6px 8px;border-bottom:1px solid var(--border-light);">
@@ -89,14 +91,19 @@ export class PaperTradePanel extends PanelBase {
     const fundCodes = fundSel ? Array.from(fundSel.selectedOptions).map(o => o.value) : []
     const capital = parseFloat((this.el?.querySelector('.pt-capital') as HTMLInputElement)?.value || '100000')
 
-    if (!strategyName || !fundCodes.length) return
+    if (!strategyName || !fundCodes.length) {
+      toast.error('请选择策略和基金')
+      return
+    }
 
     try {
-      await fundQuantApi.paperTradeStart({
+      const res = await fundQuantApi.paperTradeStart({
         strategy_name: strategyName, fund_codes: fundCodes, initial_capital: capital,
       })
-      this.refreshList()
-    } catch {}
+      this.activeId = res.data.paper_trade_id
+      await this.refreshList()
+      await this.loadDetail(this.activeId)
+    } catch { toast.error('启动失败，请检查策略、基金和服务状态') }
   }
 
   private async refreshList(): Promise<void> {
@@ -110,9 +117,9 @@ export class PaperTradePanel extends PanelBase {
         return
       }
       listEl.innerHTML = sessions.map(s => `
-        <div class="pt-list-item ${this.activeId === s.paper_trade_id ? 'pt-item-active' : ''}"
-             data-id="${s.paper_trade_id}"
-             style="padding:6px 8px;cursor:pointer;border-bottom:1px solid var(--border-light);font-size:11px;${this.activeId === s.paper_trade_id ? 'background:var(--bg-tertiary);border-left:2px solid var(--danger-color);' : ''}">
+        <div class="pt-list-item ${this.activeId === s.session_id ? 'pt-item-active' : ''}"
+             data-id="${s.session_id}"
+             style="padding:6px 8px;cursor:pointer;border-bottom:1px solid var(--border-light);font-size:11px;${this.activeId === s.session_id ? 'background:var(--bg-tertiary);border-left:2px solid var(--danger-color);' : ''}">
           <div style="display:flex;justify-content:space-between;">
             <span style="font-weight:600;">${s.strategy_name}</span>
             <span style="color:${s.status === 'running' ? 'var(--success-color)' : 'var(--text-tertiary)'}">${s.status === 'running' ? '●' : '○'}</span>
@@ -161,6 +168,20 @@ export class PaperTradePanel extends PanelBase {
         </div>
         <div class="pt-mini-chart" style="height:60px;"></div>`
 
+      const decisionEl = document.createElement('div')
+      decisionEl.style.cssText = 'font-size:11px;color:var(--text-secondary);margin-bottom:6px'
+      decisionEl.textContent = s.last_run_date
+        ? (s.last_decisions.length ? s.last_decisions.map(d =>
+          `${d.symbol} ${d.status === 'pending' ? '待确认' : '未提交：' + d.reason}`).join('；') : '本交易日没有新信号')
+        : '等待第一个可用交易日'
+      detailEl.prepend(decisionEl)
+      if (s.trade_log.length) {
+        const trades = document.createElement('div')
+        trades.style.cssText = 'font-size:11px;color:var(--text-secondary);margin-bottom:6px'
+        const last = s.trade_log[s.trade_log.length - 1]
+        trades.textContent = `最近模拟成交：${last.date} ${last.symbol} ${last.action === 'sell' ? '卖出' : '买入'} ${last.volume.toFixed(2)} 份，净值 ${last.price.toFixed(4)}，费用 ${(last.fee ?? 0).toFixed(2)} 元`
+        decisionEl.after(trades)
+      }
       detailEl.querySelector('.pt-step-btn')?.addEventListener('click', () => this.stepRun())
       detailEl.querySelector('.pt-stop-btn')?.addEventListener('click', () => this.stopSession())
 
@@ -174,10 +195,11 @@ export class PaperTradePanel extends PanelBase {
   private async stepRun(): Promise<void> {
     if (!this.activeId) return
     try {
-      await fundQuantApi.paperTradeRun(this.activeId)
+      const result = await fundQuantApi.paperTradeRun(this.activeId)
+      if (result.data.message !== '已运行') toast.info('未产生新记录，请确认当天净值、交易日及策略')
       this.loadDetail(this.activeId)
       this.refreshList()
-    } catch {}
+    } catch { toast.error('模拟运行失败，请检查行情和服务状态') }
   }
 
   private async stopSession(): Promise<void> {
@@ -189,10 +211,10 @@ export class PaperTradePanel extends PanelBase {
     } catch {}
   }
 
-  private renderMiniChart(chartEl: HTMLElement, equity: { date?: string; total_value?: number; cash?: number }[]): void {
+  private renderMiniChart(chartEl: HTMLElement, equity: { date?: string; equity?: number; cash?: number }[]): void {
     this.miniChart?.dispose()
     this.miniChart = echarts.init(chartEl)
-    const values = equity.map(e => e.total_value || 0)
+    const values = equity.map(e => e.equity || 0)
     const base = values[0] || 1
     const pct = values.map(v => ((v - base) / base * 100))
 

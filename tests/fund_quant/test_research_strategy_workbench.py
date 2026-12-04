@@ -6,6 +6,7 @@ import json
 import sqlite3
 from threading import Barrier, Event
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -19,10 +20,11 @@ def bar(day, price, volume=300000):
     return dict(date=day, open=price, close=price, high=price, low=price, volume=volume)
 
 
-def test_strategy_api_freezes_conditions_and_tracks_without_report(tmp_path, monkeypatch):
+@pytest.mark.parametrize("symbol", ["510300", "518880"])
+def test_strategy_api_freezes_conditions_and_tracks_without_report(tmp_path, monkeypatch, symbol):
     days = ["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09"]
     prices = [10, 10.1, 10.2, 10.3, 10.4, 10.5]
-    market = DailyMarket({"510300": [bar(day, price) for day, price in zip(days, prices)]})
+    market = DailyMarket({symbol: [bar(day, price) for day, price in zip(days, prices)]})
     now = [datetime.fromisoformat(days[0] + "T16:00:00").replace(tzinfo=EXCHANGE_TZ)]
     db = tmp_path / "research.sqlite3"
 
@@ -46,7 +48,7 @@ def test_strategy_api_freezes_conditions_and_tracks_without_report(tmp_path, mon
             return dict(factor_id=factor["id"], version=factor["version"], op=op, threshold=threshold)
 
         definition = dict(
-            label="量价条件", template="conditions", parameters={"weights": {"510300": 1}},
+            label="量价条件", template="conditions", parameters={"weights": {symbol: 1}},
             conditions={"buy": {"match": "all", "tests": [test(price, ">", 10.15), test(volume, ">=", 300000)]},
                         "sell": {"match": "any", "tests": [test(price, ">=", 10.4), test(volume, "<", 0)]}},
             settings={"initial": 5000, "minimum_fee": .1},
@@ -59,6 +61,7 @@ def test_strategy_api_freezes_conditions_and_tracks_without_report(tmp_path, mon
         start = {"strategy_id": key, "version": 1}
         created = client.post(f"{api}/tracks", json=start).json()["data"]
         track_id = created["id"]
+        assert service().tracks("portfolio")[0]["symbols"] == [symbol]
         assert created["actual_cash"] == 0
         assert client.post(f"{api}/tracks", json=start).json()["data"]["id"] == track_id
 

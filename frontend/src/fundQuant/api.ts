@@ -19,7 +19,13 @@ async function post<T>(path: string, body?: any): Promise<T> {
     headers: { 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
   })
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${path}`)
+  if (!res.ok) {
+    if (path === '/backtest/aurora-run') {
+      const data = await res.json().catch(() => null)
+      if (typeof data?.detail === 'string') throw new Error(data.detail)
+    }
+    throw new Error(`HTTP ${res.status}: ${path}`)
+  }
   return res.json()
 }
 
@@ -304,14 +310,16 @@ export interface PaperTradeSession {
   cash: number
   positions: Record<string, number>
   pending_orders: Record<string, any>[]
-  equity_curve: { date: string; total_value: number; cash: number }[]
+  equity_curve: { date: string; equity: number; cash: number }[]
+  last_decisions: { symbol: string; direction: string; status: string; reason: string | null }[]
+  trade_log: { date: string; symbol: string; action: string; price: number; volume: number; fee?: number }[]
   status: string
   last_run_date: string | null
   created_at: string
 }
 
 export interface PaperTradeSummary {
-  paper_trade_id: string
+  session_id: string
   strategy_name: string
   status: string
   days_run: number
