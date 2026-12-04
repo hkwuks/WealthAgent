@@ -1,5 +1,6 @@
 import { api } from './api'
 import { toast } from './toast'
+import { StrategyWorkbench } from './quantResearch/workbench'
 import {
   createChart, ColorType,
   CandlestickSeries, LineSeries, HistogramSeries,
@@ -262,6 +263,18 @@ export class GoldTradingUI {
         <!-- 策略对比（当前市场环境） -->
         <div class="quant-section">
           <div class="section-title-bar">
+            <h3>黄金 ETF 策略模拟</h3>
+            <button type="button" class="btn btn-outline" id="gold-etf-research-open">选择研究策略</button>
+          </div>
+          <dialog id="gold-etf-research-dialog">
+            <form method="dialog"><button type="submit" class="btn btn-outline">关闭</button></form>
+            <div id="gold-etf-research-workbench"></div>
+          </dialog>
+        </div>
+
+        <!-- 策略对比（当前市场环境） -->
+        <div class="quant-section">
+          <div class="section-title-bar">
             <h3>⚔️ 策略对比 — 当前市场适配度</h3>
             <span class="regime-badge" id="regime-badge">--</span>
           </div>
@@ -480,6 +493,16 @@ export class GoldTradingUI {
 
   // ===== 事件绑定 =====
   private bindEvents() {
+    const goldDialog = this.container?.querySelector<HTMLDialogElement>('#gold-etf-research-dialog')
+    const goldWorkbench = this.container?.querySelector<HTMLElement>('#gold-etf-research-workbench')
+    let workbench: StrategyWorkbench | undefined
+    this.container?.querySelector('#gold-etf-research-open')?.addEventListener('click', () => {
+      if (!goldDialog || !goldWorkbench) return
+      if (!goldDialog.open) goldDialog.showModal()
+      workbench ??= new StrategyWorkbench(goldWorkbench, true, true)
+      void workbench.load()
+    })
+
     // K线周期切换
     document.querySelectorAll('.chart-period-btn').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -1017,7 +1040,7 @@ export class GoldTradingUI {
       if (resp.success && resp.data) {
         this.displaySignal(resp.data, autoExecute)
         if (autoExecute && resp.data.execution?.executed) {
-          toast.success('信号已自动执行')
+          toast.success('委托已提交，请查看委托状态')
           // 执行后刷新 CTP 数据
           this.loadCtpData()
         } else if (autoExecute) {
@@ -1072,8 +1095,8 @@ export class GoldTradingUI {
         </div>` : ''}
         <div class="scc-row" style="margin-top:6px;gap:8px">
           ${executed
-            ? `<span class="scc-item" style="color:#10b981">✅ 已执行 ref=${exec.ctp_ref}</span>
-               ${exec.sim_trade ? `<span class="scc-item">模拟成交 @¥${formatPrice(exec.sim_trade.price)}</span>` : ''}`
+            ? `<span class="scc-item" style="color:#10b981">委托已提交 ref=${exec.ctp_ref}</span>
+               ${exec.sim_trade ? `<span class="scc-item">内部估算成交 @¥${formatPrice(exec.sim_trade.price)}</span>` : ''}`
             : !autoExecute && riskOK
               ? `<button class="btn btn-primary btn-xs" data-sig-execute="${data.signal_id || data.signal?.signal_id || ''}" style="font-size:11px;padding:2px 8px">▶ 执行到 SimNow</button>`
               : `<span class="scc-item" style="color:#64748b">${exec?.reason || (riskOK ? '等待执行' : '风控未通过')}</span>`
@@ -1094,7 +1117,7 @@ export class GoldTradingUI {
     try {
       const resp = await api.executeTradingSignal(signalId)
       if (resp.success && resp.data.executed) {
-        toast.success('已执行到 SimNow')
+        toast.success('委托已提交，请查看委托状态')
         this.loadCtpData()
         // 更新当前信号卡片显示执行结果，不重新生成信号
         this._updateSignalCardWithExecution(resp.data)
@@ -1114,9 +1137,9 @@ export class GoldTradingUI {
     const row = card.querySelector('.scc-row:last-child')
     if (row) {
       row.innerHTML = exec.sim_trade
-        ? `<span class="scc-item" style="color:#10b981">✅ 已执行 ref=${exec.ctp_ref}</span>
-           <span class="scc-item">模拟成交 @¥${formatPrice(exec.sim_trade.price)}</span>`
-        : `<span class="scc-item" style="color:#10b981">✅ 已执行 ref=${exec.ctp_ref}</span>`
+        ? `<span class="scc-item" style="color:#10b981">委托已提交 ref=${exec.ctp_ref}</span>
+           <span class="scc-item">内部估算成交 @¥${formatPrice(exec.sim_trade.price)}</span>`
+        : `<span class="scc-item" style="color:#10b981">委托已提交 ref=${exec.ctp_ref}</span>`
     }
   }
 

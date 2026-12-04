@@ -11,11 +11,12 @@ type Saved = {
   rules: Record<string, Omit<Preset, 'id'>>; settings: Record<string, number>
 }
 type Method = Choice & { mode: 'daily' | 'archive' | 'requires_data'; missing: string[] }
-type Track = { id: string; strategy: string; label?: string; status: string; live_status: string; last_day?: string; error?: string }
+type Track = { id: string; strategy: string; label?: string; status: string; live_status: string; last_day?: string; error?: string; symbols?: string[] }
 type Result = {
   label?: string; equity: number; max_drawdown: number; cost: number; difference?: number
   profit?: number; invested?: number; available_cash?: number; weight_error_pp?: number
   positions?: Record<string, number>; missing_signals?: string[]; current_weights_pct?: Record<string, number>
+  pending?: { signal: string; weights: Record<string, number> } | null
   fills: Array<{ day: string; signal: string; symbol: string; side: string; quantity: number; price: number; cost: number }>
   blocked: Array<{ day: string; symbol: string; reason: string }>
   curve: Array<{ date: string; equity: number }>
@@ -37,6 +38,11 @@ type Catalog = {
 
 const cash = (value: number) => value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const percentage = (value: number) => `${(100 * value).toFixed(2)}%`
+const goldEtfs = new Set(['518880', '518800', '159934'])
+const goldOnly = (weights: Record<string, number>) => {
+  const codes = Object.entries(weights).filter(([, weight]) => weight > 0).map(([code]) => code)
+  return codes.length > 0 && codes.every(code => goldEtfs.has(code))
+}
 const statusLabels: Record<string, string> = {
   waiting_for_market: '等待新交易日', waiting_for_data: '等待行情', updated: '已更新',
   updated_with_gaps: '已更新，历史行情有缺口', update_failed: '更新失败',
@@ -58,7 +64,7 @@ export class StrategyWorkbench {
   private readonly result: HTMLElement
   private readonly setup: HTMLElement
 
-  constructor(private readonly root: HTMLElement, private readonly strategiesOnly = false) {
+  constructor(private readonly root: HTMLElement, private readonly strategiesOnly = false, private readonly goldEtfOnly = false) {
     root.innerHTML = `
       <div class="qr-card">
         <form class="qr-form qr-workbench-form">
@@ -143,6 +149,14 @@ export class StrategyWorkbench {
     try {
       const old = this.select.value
       this.catalog = await request<Catalog>('/workbench')
+      if (this.goldEtfOnly) {
+        this.catalog.strategies = this.catalog.strategies.filter(item => goldOnly(item.weights))
+        this.catalog.saved_strategies = this.catalog.saved_strategies.filter(item =>
+          Object.values(item.rules).every(rule => goldOnly(rule.weights)))
+        this.catalog.reports = []
+        this.catalog.tracks = this.catalog.tracks.filter(item =>
+          item.symbols?.length && item.symbols.every(code => goldEtfs.has(code)))
+      }
       this.select.replaceChildren()
       const groups = [
         ['引擎策略', 's', this.catalog.strategies],
@@ -159,7 +173,7 @@ export class StrategyWorkbench {
         for (const item of items) group.append(new Option(item.label, `${prefix}:${item.id}`))
         this.select.append(group)
       }
-      this.select.value = old || 's:dividend_low_vol'
+      this.select.value = old || (this.goldEtfOnly ? 's:hold_gold' : 's:dividend_low_vol')
       this.options(this.reports, '选择历史报告', this.catalog.reports.filter(
         report => !this.strategiesOnly || report.kind === 'portfolio',
       ))
@@ -201,6 +215,8 @@ export class StrategyWorkbench {
   private edit(): void {
     this.dirty = true
     this.report = undefined
+    if (this.saved()) this.status.textContent = this.strategiesOnly
+      ? "参数已修改，请在量化研究中保存新版本后再运行。" : "参数已修改，请先保存新版本。"
     this.buttons()
   }
 
@@ -234,7 +250,8 @@ export class StrategyWorkbench {
     this.field('cash_threshold').value = String(100 * (preset?.cash_threshold ?? .05))
     const benchmark = this.form.elements.namedItem('benchmark') as HTMLSelectElement
     this.options(benchmark, '使用预设对照', (this.catalog?.strategies ?? []).filter(
-      candidate => Boolean(candidate.cash_mode) === Boolean(preset?.cash_mode),
+      candidate => Boolean(candidate.cash_mode) === Boolean(preset?.cash_mode)
+        && (!this.goldEtfOnly || goldOnly(candidate.weights)),
     ))
     benchmark.value = Object.keys(saved?.rules ?? {}).find(key => key !== saved?.strategy) ?? ''
     if (preset?.volatility_days) {
@@ -264,6 +281,9 @@ export class StrategyWorkbench {
         throw new Error('权重格式示例：510300=60,511010=30,518880=10')
       }
       result.weights = Object.fromEntries(entries.map(([code, weight]) => [code, Number(weight) / 100]))
+      if (this.goldEtfOnly && !goldOnly(result.weights as Record<string, number>)) {
+        throw new Error('黄金 ETF 模拟只支持黄金 ETF 标的')
+      }
     }
     if (preset?.cash_mode) {
       result.monthly_contribution = this.field('monthly_contribution').valueAsNumber
@@ -387,6 +407,14 @@ export class StrategyWorkbench {
       .filter(Boolean).join(' · ')
     this.addResults(track.results, '零投入纸面结果')
     const strategy = track.results[track.strategy]
+    const pending = strategy.pending
+    if (pending) {
+      this.details('待执行模拟信号', Object.entries(pending.weights).map(([symbol, weight]) => [
+        pending.signal, symbol, weight === 0 ? '卖出' : '目标仓位', percentage(weight),
+      ]), ['信号日', '证券', '方向', '目标权重'])
+    } else {
+      this.status.textContent += ' · 当前没有待执行模拟信号'
+    }
     this.details('当前持仓', Object.entries(strategy.positions ?? {}).map(([symbol, units]) => [
       symbol, String(units), strategy.current_weights_pct?.[symbol] == null ? '—'
         : strategy.current_weights_pct[symbol].toFixed(2) + '%',

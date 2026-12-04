@@ -777,6 +777,7 @@ async def _execute_signal_to_ctp(store, signal: GoldSignal) -> dict:
         result = executor.execute(signal, market_price=signal.price)
         return {
             "executed": result["executed"],
+            "reason": result.get("reason"),
             "ctp_ref": result.get("ctp_ref"),
             "ctp_status": result.get("ctp_status"),
             "order_id": result.get("order", {}).get("order_id"),

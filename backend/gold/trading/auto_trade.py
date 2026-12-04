@@ -280,7 +280,6 @@ class AutoTradeEngine:
 
             # 执行到CTP
             await self._execute(signal, current_price)
-            logger.info(f"[AutoTrade] 信号已执行: {direction} {current_price} conf={signal_data.get('confidence', 0):.2%}")
 
         except Exception as e:
             logger.error(f"[AutoTrade] 信号生成/执行失败: {e}")
@@ -294,7 +293,7 @@ class AutoTradeEngine:
             result = executor.execute(signal, market_price=market_price)
             if result["executed"]:
                 self._risk_checker.record_signal(signal)
-                logger.info(f"[AutoTrade] 执行成功: ref={result.get('ctp_ref')}")
+                logger.info(f"[AutoTrade] 委托请求已提交: ref={result.get('ctp_ref')}")
             else:
                 logger.warning(f"[AutoTrade] 执行失败: {result.get('reason')}")
         except Exception as e:

@@ -389,6 +389,9 @@ class ResearchService:
                     if kind in ("portfolio", "all"):
                         summary = {k: item[k] for k in ("id", "strategy", "status", "live_status", "after")}
                         summary["label"] = item.get("label", item["rules"][item["strategy"]]["label"])
+                        summary["symbols"] = sorted({
+                            symbol for rule in item["rules"].values() for symbol in rule["weights"]
+                        })
                         out.append(summary)
                     continue
                 if kind == "portfolio":

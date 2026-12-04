@@ -453,11 +453,11 @@ class CtpClient:
 
         result = self._td_api.ReqOrderInsert(field, ref)
         if result == 0:
-            logger.info(f"[CTP] 下单成功: {symbol} {direction.value} {volume}手 @{price} ref={ref}")
+            logger.info(f"[CTP] 委托请求已提交: {symbol} {direction.value} {volume}手 @{price} ref={ref}")
         else:
             logger.error(f"[CTP] 下单失败: result={result}")
 
-        return ref
+        return ref if result == 0 else -1
 
     def cancel_order(self, symbol: str, order_ref: int,
                      front_id: int = 0, session_id: int = 0) -> int:
