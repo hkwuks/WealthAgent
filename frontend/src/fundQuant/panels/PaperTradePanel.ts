@@ -25,7 +25,7 @@ export class PaperTradePanel extends PanelBase {
           <button class="btn btn-sm btn-outline pt-refresh" title="刷新列表">🔄</button>
         </div>
       </div>
-      <div style="font-size:11px;color:var(--text-secondary);padding:4px 8px;">费用按基金费率估算、统一 T+1 确认；部分组合风控尚未接入，场内 ETF 请使用场内纸面账户。</div>
+      <div style="font-size:11px;color:var(--text-secondary);padding:4px 8px;">费用按基金费率估算、统一 T+1 确认；场内 ETF 请使用场内纸面账户。</div>
       <div class="pt-body" style="display:flex;flex:1;overflow:hidden;">
         <div class="pt-left" style="width:200px;border-right:1px solid var(--border-light);display:flex;flex-direction:column;flex-shrink:0;">
           <div class="pt-start-area" style="padding:6px 8px;border-bottom:1px solid var(--border-light);">

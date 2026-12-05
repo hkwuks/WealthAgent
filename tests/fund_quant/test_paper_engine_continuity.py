@@ -186,3 +186,74 @@ def test_minimum_holding_period_survives_restart(tmp_path, monkeypatch):
     assert not result.pending_orders
     assert result.last_decisions[0]["status"] == "rejected"
     assert "最低" in result.last_decisions[0]["reason"]
+
+
+def test_rejected_large_buy_does_not_cooldown_next_valid_buy(tmp_path, monkeypatch):
+    class VaryingBuy(Strategy):
+        def on_data(self, point):
+            self.ctx.emit(Signal(id="", strategy="test", symbol=point.fund_code, direction=Direction.LONG,
+                                 price=point.nav, volume=80 if point.date.day == 2 else 20, confidence=1))
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: VaryingBuy))
+    e = FundPaperEngine(str(tmp_path))
+    session = e.start("test", ["A"], 100)
+    nav = {"A": [{"date": "2025-01-02", "nav": 1}, {"date": "2025-01-03", "nav": 1}]}
+    first = e.daily_run(session.session_id, nav, date(2025, 1, 2))
+    assert first.last_decisions[0]["status"] == "rejected"
+    assert "单基金" in first.last_decisions[0]["reason"]
+    second = e.daily_run(session.session_id, nav, date(2025, 1, 3))
+    assert second.last_decisions[0]["status"] == "pending"
+    assert len(second.pending_orders) == 1
+
+
+def test_multiple_buys_reserve_cash_across_signals(tmp_path, monkeypatch):
+    from backend.fund_quant.risk.risk_checks import CashReserveCheck
+    class Buys(Strategy):
+        def on_data(self, point):
+            volume = 60 if point.fund_code == "A" else 36
+            self.ctx.emit(Signal(id="", strategy="test", symbol=point.fund_code, direction=Direction.LONG,
+                                 price=1, volume=volume, confidence=1))
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: Buys))
+    e = FundPaperEngine(str(tmp_path))
+    pipeline = RiskPipeline()
+    pipeline.add(CashReserveCheck(.05))
+    e.set_risk_pipeline(pipeline)
+    session = e.start("test", ["A", "B"], 100)
+    nav = {code: [{"date": "2025-01-02", "nav": 1}] for code in ("A", "B")}
+    result = e.daily_run(session.session_id, nav, date(2025, 1, 2))
+    assert [row["status"] for row in result.last_decisions] == ["pending", "rejected"]
+    assert "现金" in result.last_decisions[1]["reason"]
+    assert len(result.pending_orders) == 1
+
+
+def test_atomic_save_retries_transient_replace_failure(tmp_path, monkeypatch):
+    import os
+    from backend.fund_quant.paper import paper_engine
+    e = FundPaperEngine(str(tmp_path))
+    session = e.start("test", ["A"], 100)
+    original_replace = os.replace
+    attempts = []
+    def replace_once_busy(src, dst):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise PermissionError("temporarily busy")
+        return original_replace(src, dst)
+    monkeypatch.setattr(paper_engine.os, "replace", replace_once_busy)
+    session.cash = 80
+    e._save_session(session)
+    assert len(attempts) == 2
+    assert e.get_status(session.session_id).cash == 80
+
+
+def test_atomic_save_failure_preserves_existing_account(tmp_path, monkeypatch):
+    import pytest
+    from backend.fund_quant.paper import paper_engine
+    e = FundPaperEngine(str(tmp_path))
+    session = e.start("test", ["A"], 100)
+    def denied(src, dst):
+        raise PermissionError("busy")
+    monkeypatch.setattr(paper_engine.os, "replace", denied)
+    session.cash = 80
+    with pytest.raises(PermissionError):
+        e._save_session(session)
+    assert e.get_status(session.session_id).cash == 100
+    assert len(list(tmp_path.iterdir())) == 1

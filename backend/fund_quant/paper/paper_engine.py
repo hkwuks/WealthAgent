@@ -5,6 +5,7 @@ import json
 from copy import deepcopy
 from datetime import datetime
 import os
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Optional
@@ -89,7 +90,14 @@ class FundPaperEngine(PaperTradeEngine):
             with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
                 temporary = Path(handle.name)
                 handle.write(payload)
-            os.replace(temporary, path)
+            for attempt in range(5):
+                try:
+                    os.replace(temporary, path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02)
         finally:
             if temporary is not None and temporary.exists():
                 temporary.unlink()

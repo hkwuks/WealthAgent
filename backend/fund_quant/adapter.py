@@ -316,6 +316,7 @@ class AuroraEtfRotation(Strategy):
       - 每 rebalance_days 个交易日调仓，emit LONG/CLOSE_LONG 信号
       - 目标金额 = 权重 × ctx.portfolio_value（引擎每 bar 更新）
     """
+    requires_complete_session = True
     name = "etf_rotation_aurora"
     strategy_type = "allocation"
     description = "ETF全球资产轮动: 动量评分(年化收益×R²) + Top-N 轮动"
@@ -358,7 +359,8 @@ class AuroraEtfRotation(Strategy):
             return
         self._hist.setdefault(code, []).append((date_str, nav))
 
-        # 新交易日 → 计数 + 判断是否调仓
+    def on_session_end(self, session_date):
+        date_str = str(session_date)
         if date_str != self._cur_date:
             self._cur_date = date_str
             self._day_count += 1
@@ -609,6 +611,7 @@ class AllWeatherAurora(Strategy):
     on_data 逐点积累多基金净值，每月调用 AllWeatherStrategy.optimize() 算权重，
     然后 emit LONG/CLOSE_LONG 信号使持仓回到目标权重。
     """
+    requires_complete_session = True
     name = "all_weather_aurora"
     strategy_type = "allocation"
     description = "全天候策略: 四象限风险平价 + 月度再平衡, 走统一引擎"
@@ -670,6 +673,8 @@ class AllWeatherAurora(Strategy):
             return
         self._hist.setdefault(code, []).append((date_str, nav))
 
+    def on_session_end(self, session_date):
+        date_str = str(session_date)
         if date_str != self._cur_date:
             self._cur_date = date_str
             self._check_rebalance(date_str)
@@ -945,6 +950,7 @@ class AuroraBlQuadrant(Strategy):
     算权重，然后 emit LONG/CLOSE_LONG 信号使持仓回到目标权重。
     优化只用截至当日的净值（nav_series），无前视偏差。
     """
+    requires_complete_session = True
     name = "bl_quadrant_aurora"
     strategy_type = "allocation"
     description = "BL+四象限观点: 桥水30/40/15/15比例作为相对观点 + 月度再平衡, 走统一引擎"
@@ -1028,6 +1034,8 @@ class AuroraBlQuadrant(Strategy):
             return
         self._hist.setdefault(code, []).append((date_str, nav))
 
+    def on_session_end(self, session_date):
+        date_str = str(session_date)
         if date_str != self._cur_date:
             self._cur_date = date_str
             self._check_rebalance(date_str)
@@ -1134,6 +1142,7 @@ class _AuroraAllocationBase(Strategy):
     逐点积累多基金净值（只用已到数据，无前视），跨月调用 optimize 算权重，
     然后 emit LONG/CLOSE_LONG 使持仓回到目标权重。
     """
+    requires_complete_session = True
     min_history_days = 60
 
     def __init__(self):
@@ -1155,6 +1164,8 @@ class _AuroraAllocationBase(Strategy):
             return
         self._hist.setdefault(code, []).append((date_str, nav))
 
+    def on_session_end(self, session_date):
+        date_str = str(session_date)
         if date_str != self._cur_date:
             self._cur_date = date_str
             self._check_rebalance(date_str)
@@ -1834,6 +1845,7 @@ class _AuroraSelectionAdapter(Strategy):
     不再静默（此前为避开全库未来读取而关停）。_state 注入字段（如指数跟踪误差）
     由子类 _preload_state() 提供，API 调用方也走同一入口。
     """
+    requires_complete_session = True
     selection_cls = None
 
     def __init__(self):
@@ -1954,8 +1966,8 @@ class _AuroraSelectionAdapter(Strategy):
         # meta 只经调用方预载（API/回测 runner 在 run 前 set _meta），此处永不读 storage
         self._meta.setdefault(code, {})
 
-        # 历史回测与实时共用同一截面重放：新交易日计数，每 rebalance_days 调仓日
-        # 用截至当日的基金截面（nav 全来自 bar 流）重算 Top-N 并 emit。
+    def on_session_end(self, session_date):
+        date_str = str(session_date)
         if date_str != self._cur_date:
             self._cur_date = date_str
             self._day_count += 1

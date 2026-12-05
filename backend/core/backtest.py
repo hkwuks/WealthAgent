@@ -8,10 +8,11 @@ from typing import TYPE_CHECKING, Any, Callable
 from .signal import Direction, Order, OrderStatus, Fill, Position, Signal
 from .strategy import Strategy, StrategyContext
 from .event import Event, EventType, EventBus
+from .data import FundNavPoint
 
 if TYPE_CHECKING:
     from .event import EventBus, EventType
-    from .data import Bar, FundNavPoint
+    from .data import Bar
     from .strategy import Strategy, StrategyContext
     from .config import BacktestConfig
 
@@ -285,7 +286,11 @@ class T1ExecutionEngine(ExecutionEngine):
             if signal.direction in (Direction.CLOSE_LONG, Direction.CLOSE_SHORT):
                 signal.extra["holding_days"] = self.get_holding_days(signal.symbol)
             fill_volume = signal.volume
-            if signal.direction in (Direction.LONG, Direction.SHORT) and price > 0:
+            if signal.direction in (Direction.CLOSE_LONG, Direction.CLOSE_SHORT):
+                position = self._positions.get(signal.symbol)
+                direction = Direction.LONG if signal.direction == Direction.CLOSE_LONG else Direction.SHORT
+                fill_volume = min(fill_volume, position.volume) if position and position.direction == direction else 0
+            elif signal.direction in (Direction.LONG, Direction.SHORT) and price > 0:
                 fill_volume = min(fill_volume, self._capital / price)
             fee = 0.0
             if self._cost_model and signal.direction in (Direction.LONG, Direction.SHORT) and price > 0:
@@ -664,6 +669,8 @@ class BacktestEngine:
         cost_model = self._cost_model or NoCost()
         risk_pipeline = self._risk  # Optional[RiskPipeline]
         bars = self._data or []
+        if bars and all(isinstance(bar, FundNavPoint) for bar in bars):
+            bars = sorted(bars, key=lambda bar: bar.date)
         if not strategy:
             raise RuntimeError("Strategy not set")
 
@@ -700,7 +707,58 @@ class BacktestEngine:
         def _bar_date(value: Any) -> str:
             return str(getattr(value, "date", getattr(value, "datetime", "")))
 
+        def _risk_portfolio():
+            prices = getattr(execution, "_current_prices", {})
+            portfolio = {
+                "total_value": execution.portfolio_value,
+                "cash": getattr(execution, "_capital", 0.0),
+                "prices": prices,
+                "positions": {p.symbol: p.volume * prices.get(p.symbol, p.avg_price)
+                              for p in execution.positions() if p.volume > 0},
+            }
+            if isinstance(execution, T1ExecutionEngine):
+                for pending, _, _ in execution._pending.values():
+                    if pending.direction == Direction.LONG:
+                        value = (prices.get(pending.symbol) or pending.price) * pending.volume
+                        portfolio["cash"] -= value
+                        portfolio["positions"][pending.symbol] = portfolio["positions"].get(pending.symbol, 0) + value
+            return portfolio
+
+        def _submit_signals(bar):
+            for signal in _signals_published:
+                if risk_pipeline:
+                    risk_ctx.daily_signal_count += 1
+                    signal_results = risk_pipeline.run_signal(signal, risk_ctx)
+                    if any(r.level == RiskLevel.REJECT for r in signal_results):
+                        bus.publish(Event(EventType.SIGNAL_RISK_REJECT, signal, source="risk"))
+                        continue
+                    bus.publish(Event(EventType.SIGNAL_RISK_PASS, signal, source="risk"))
+                signal.extra.setdefault("submit_date", _bar_date(bar))
+                if hasattr(execution, 'get_holding_days'):
+                    signal.extra["holding_days"] = execution.get_holding_days(signal.symbol)
+                order = execution.submit(signal) if execution else None
+                if order:
+                    _pending_signal_map[order.id] = signal
+                    if risk_pipeline:
+                        risk_pipeline.signal_submitted(signal, risk_ctx)
+                    portfolio = risk_ctx.extra.get("portfolio")
+                    if portfolio and signal.direction == Direction.LONG:
+                        value = (signal.price or portfolio["prices"].get(signal.symbol, 0)) * signal.volume
+                        portfolio["cash"] -= value
+                        portfolio["positions"][signal.symbol] = portfolio["positions"].get(signal.symbol, 0) + value
+            _signals_published.clear()
+
+
+        first_seen = {}
+        for item in bars:
+            if isinstance(item, FundNavPoint):
+                first_seen.setdefault(item.fund_code, _bar_date(item))
+        session_symbols = set()
         for i, bar in enumerate(bars):
+            if i == 0 or _bar_date(bars[i - 1]) != _bar_date(bar):
+                session_symbols.clear()
+            if isinstance(bar, FundNavPoint):
+                session_symbols.add(bar.fund_code)
             is_day_end = i == len(bars) - 1 or _bar_date(bars[i + 1]) != _bar_date(bar)
             if i == 0 or _bar_date(bars[i - 1]) != _bar_date(bar):
                 risk_ctx.daily_signal_count = 0
@@ -718,16 +776,7 @@ class BacktestEngine:
             # 组合级风控（每日一次）
             risk_ctx.extra["as_of_date"] = getattr(bar, "date", getattr(bar, "datetime", None))
             if hasattr(execution, "portfolio_value"):
-                positions = {
-                    p.symbol: p.volume * p.avg_price
-                    for p in (execution.positions() if execution else [])
-                    if p.volume > 0
-                }
-                risk_ctx.extra["portfolio"] = {
-                    "total_value": execution.portfolio_value,
-                    "cash": getattr(execution, "_capital", 0.0),
-                    "positions": positions,
-                }
+                risk_ctx.extra["portfolio"] = _risk_portfolio()
             if risk_pipeline:
                 # 使用期货引擎的总权益（如有）
                 if hasattr(execution, 'portfolio_value'):
@@ -749,31 +798,7 @@ class BacktestEngine:
 
             # Strategy 处理数据
             strategy.on_data(bar)
-
-            # 信号级风控 + 执行
-            allowed_signals: list[Signal] = []
-            for signal in _signals_published:
-                # 信号级风控
-                if risk_pipeline:
-                    risk_ctx.daily_signal_count += 1
-                    signal_results = risk_pipeline.run_signal(signal, risk_ctx)
-                    if any(r.level == RiskLevel.REJECT for r in signal_results):
-                        bus.publish(Event(EventType.SIGNAL_RISK_REJECT, signal, source="risk"))
-                        continue
-                    bus.publish(Event(EventType.SIGNAL_RISK_PASS, signal, source="risk"))
-                allowed_signals.append(signal)
-
-            _signals_published.clear()
-
-            # 提交信号到执行引擎（积累到跨 bar 映射）
-            for signal in allowed_signals:
-                signal.extra.setdefault("submit_date", _bar_date(bar))
-                # 注入持有天数，供成本模型按档位计赎回费
-                if hasattr(execution, 'get_holding_days'):
-                    signal.extra["holding_days"] = execution.get_holding_days(signal.symbol)
-                order = execution.submit(signal) if execution else None
-                if order:
-                    _pending_signal_map[order.id] = signal
+            _submit_signals(bar)
 
             # ExecutionEngine 撮合
             if execution:
@@ -792,6 +817,17 @@ class BacktestEngine:
                         strategy.on_fill(fill.order_id, fill)
                         report.total_trades += 1
                         bus.publish(Event(EventType.ORDER_FILLED, fill, source="execution"))
+
+            if is_day_end:
+                if hasattr(execution, "portfolio_value"):
+                    ctx.portfolio_value = execution.portfolio_value
+                    risk_ctx.portfolio_value = execution.portfolio_value
+                    risk_ctx.positions = [p.symbol for p in execution.positions()]
+                    risk_ctx.extra["portfolio"] = _risk_portfolio()
+                expected = {symbol for symbol, first in first_seen.items() if first <= _bar_date(bar)}
+                if not strategy.requires_complete_session or session_symbols == expected:
+                    strategy.on_session_end(_bar_date(bar))
+                    _submit_signals(bar)
 
             # 记录权益曲线
             if hasattr(execution, 'portfolio_value'):
