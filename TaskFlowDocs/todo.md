@@ -44,4 +44,4 @@
 - Goal: 修通基金量化数据、模拟信号、回测和跟踪，并将研究策略接入基金量化及黄金 ETF 模拟跟踪
 - Task: `TaskFlowDocs/2026-12-04-quant-strategy-integration/`
 - Initial files: plan.md=0670ceac73b961baa962aa41057c5b24c85603d43a7c2a6850fffdf0f5ba01b6 prd.md=d60a3b1e8ac5d786dec5626abaa3aa36a30249af36bd623676e0fa38f4472fa3 spec.md=81bfdf88dea9412645769360490e79311a68e2acd845df302575664735daa4e9
-- Next action: 提交 PR，继续验证组合风控和浏览器端到端流程。
+- Next action: 验证基金及黄金入口的浏览器端到端流程，复核回测费用、基准和区间。
