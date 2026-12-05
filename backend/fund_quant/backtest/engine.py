@@ -314,8 +314,11 @@ class FundBacktester:
 
                         # 下单
                         for sig in allowed_signals:
+                            pending_before = len(self._pending_orders)
                             self._place_signal_order(sig, total, prev_date_str,
                                                      code_nav_map, current_date, day_index)
+                            if self._risk_pipeline is not None and len(self._pending_orders) > pending_before:
+                                self._risk_pipeline.signal_submitted(_signal_to_core(sig), risk_ctx)
 
         return self._generate_report()
 

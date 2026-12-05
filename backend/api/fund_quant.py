@@ -2175,10 +2175,9 @@ from ..fund_quant.paper.paper_engine import fund_paper_engine
 @router.post("/paper-trade/start")
 async def paper_trade_start(req: PaperTradeStartRequest):
     """启动一个新的模拟交易会话（统一引擎）"""
-    session = fund_paper_engine.start(
-        strategy_name=req.strategy_name,
-        symbols=req.fund_codes,
-        initial_capital=req.initial_capital,
+    session = await asyncio.to_thread(
+        fund_paper_engine.start, strategy_name=req.strategy_name,
+        symbols=req.fund_codes, initial_capital=req.initial_capital,
     )
     return {
         "success": True,
@@ -2227,7 +2226,7 @@ async def paper_trade_run(req: PaperTradeRunRequest):
 @router.post("/paper-trade/stop")
 async def paper_trade_stop(req: PaperTradeRunRequest):
     """停止模拟交易会话"""
-    state = fund_paper_engine.stop(req.paper_trade_id)
+    state = await asyncio.to_thread(fund_paper_engine.stop, req.paper_trade_id)
     if state is None:
         raise HTTPException(status_code=404, detail="模拟交易会话未找到")
     return {"success": True, "data": {"paper_trade_id": req.paper_trade_id, "status": "stopped"}}

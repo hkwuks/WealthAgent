@@ -316,6 +316,7 @@ class TestAuroraBacktestExecution:
         buy = Signal(id="", strategy="test", symbol="A", direction=Direction.LONG,
                      price=1, volume=1)
         assert cooldown.check(ctx, buy).passed is True
+        cooldown.on_signal_submitted(ctx, buy)
         ctx.extra["as_of_date"] = date(2024, 1, 12)
         assert cooldown.check(ctx, buy).passed is False
 

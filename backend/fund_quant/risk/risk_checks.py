@@ -71,8 +71,12 @@ class CooldownCheck(RiskCheck):
                 reason=f"距上次信号 {elapsed:.1f} 天, 冷却期 {self._cooldown} 天",
                 check_name=self.name,
             )
-        self._signal_history.setdefault(key, []).append(now)
         return RiskVerdict(passed=True, check_name=self.name)
+
+    def on_signal_submitted(self, ctx: RiskContext, signal: Signal) -> None:
+        as_of_date = ctx.extra.get("as_of_date")
+        now = datetime.combine(as_of_date, datetime.min.time()) if as_of_date else datetime.now()
+        self._signal_history.setdefault(signal.symbol, []).append(now)
 
 
 class MinHoldingCheck(RiskCheck):
@@ -126,12 +130,17 @@ class FundPositionLimitCheck(RiskCheck):
         if not portfolio:
             return RiskVerdict(passed=True, check_name=self.name)
         total = portfolio.get("total_value", 1.0) or 1.0
-        weight = sum(portfolio.get("positions", {}).values()) / total
+        price = signal.price or portfolio.get("prices", {}).get(signal.symbol)
+        if not price or price <= 0:
+            return RiskVerdict(passed=False, level=RiskLevel.REJECT,
+                               reason="缺少基金净值，无法评估买入仓位", check_name=self.name)
+        value = portfolio.get("positions", {}).get(signal.symbol, 0.0)
+        weight = (value + max(0.0, price * signal.volume)) / total
         if weight <= self._max_pct:
             return RiskVerdict(passed=True, check_name=self.name)
         return RiskVerdict(
             passed=False, level=RiskLevel.REJECT,
-            reason=f"当前仓位 {weight:.1%} > 上限 {self._max_pct:.0%}",
+            reason=f"交易后单基金仓位 {weight:.1%} > 上限 {self._max_pct:.0%}",
             check_name=self.name,
         )
 
@@ -148,6 +157,8 @@ class ConcentrationCheck(RiskCheck):
         self._max_pct = max_pct
 
     def check(self, ctx: RiskContext, signal: Signal | None = None) -> RiskVerdict:
+        if signal is not None and signal.direction in ("close_long", "sell", "SELL", Direction.CLOSE_LONG):
+            return RiskVerdict(passed=True, check_name=self.name)
         portfolio = ctx.extra.get("portfolio")
         if not portfolio or not portfolio.get("positions"):
             return RiskVerdict(passed=True, check_name=self.name)
@@ -176,8 +187,11 @@ class LiquidityCheck(RiskCheck):
         if not portfolio:
             return RiskVerdict(passed=True, check_name=self.name)
         total = portfolio.get("total_value", 1.0) or 1.0
-        pos_val = portfolio.get("positions", {}).get(signal.symbol, 0.0)
-        pct = pos_val / total if total > 0 else 0
+        price = signal.price or portfolio.get("prices", {}).get(signal.symbol)
+        if not price or price <= 0:
+            return RiskVerdict(passed=False, level=RiskLevel.REJECT,
+                               reason="缺少基金净值，无法评估赎回比例", check_name=self.name)
+        pct = price * signal.volume / total if total > 0 else 0
         if pct <= self._max_redemption_pct:
             return RiskVerdict(passed=True, check_name=self.name)
         return RiskVerdict(
@@ -201,13 +215,17 @@ class CashReserveCheck(RiskCheck):
         if not portfolio:
             return RiskVerdict(passed=True, check_name=self.name)
         total = portfolio.get("total_value", 1.0) or 1.0
-        cash = portfolio.get("cash", 0.0)
+        price = signal.price or portfolio.get("prices", {}).get(signal.symbol)
+        if not price or price <= 0:
+            return RiskVerdict(passed=False, level=RiskLevel.REJECT,
+                               reason="缺少基金净值，无法评估现金比例", check_name=self.name)
+        cash = portfolio.get("cash", 0.0) - max(0.0, price * signal.volume)
         ratio = cash / total if total > 0 else 1.0
         if ratio >= self._min_cash_pct:
             return RiskVerdict(passed=True, check_name=self.name)
         return RiskVerdict(
             passed=False, level=RiskLevel.REJECT,
-            reason=f"现金比例 {ratio:.1%} < 要求 {self._min_cash_pct:.0%}",
+            reason=f"交易后现金比例 {ratio:.1%} < 要求 {self._min_cash_pct:.0%}",
             check_name=self.name,
         )
 

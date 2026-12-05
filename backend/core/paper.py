@@ -163,11 +163,21 @@ class PaperTradeEngine(ABC):
             if price is None or price <= 0:
                 continue
             strategy.on_data(FundNavPoint(fund_code=sym, date=today, nav=price))
+        strategy.on_session_end(today)
 
         # Risk + submit
         risk_pipeline = self._risk_for_session(session, execution)
+        projected = {"total_value": execution.portfolio_value, "cash": execution._capital,
+                     "prices": today_prices, "positions": {position.symbol: position.volume * today_prices[position.symbol]
+                                   for position in execution.positions()}}
+        for pending, _, _ in execution._pending.values():
+            if pending.direction == Direction.LONG:
+                value = today_prices[pending.symbol] * pending.volume
+                projected["cash"] -= value
+                projected["positions"][pending.symbol] = projected["positions"].get(pending.symbol, 0) + value
         risk_ctx = RiskContext(portfolio_value=execution.portfolio_value,
-                               positions=list(execution.positions()), extra={"as_of_date": today})
+                               positions=list(execution.positions()),
+                               extra={"as_of_date": today, "portfolio": projected})
         session.last_decisions = []
         for signal in signals_published:
             rejection = next((r for r in risk_pipeline.run_signal(signal, risk_ctx)
@@ -178,7 +188,13 @@ class PaperTradeEngine(ABC):
             session.last_decisions.append({"symbol": signal.symbol, "direction": signal.direction.value,
                                            "status": "rejected" if reason else "pending", "reason": reason})
             if not reason:
-                execution.submit(signal)
+                order = execution.submit(signal)
+                if order:
+                    risk_pipeline.signal_submitted(signal, risk_ctx)
+                    if signal.direction == Direction.LONG:
+                        value = (signal.price or today_prices[signal.symbol]) * signal.volume
+                        projected["cash"] -= value
+                        projected["positions"][signal.symbol] = projected["positions"].get(signal.symbol, 0) + value
 
         session.pending_orders = []
         for signal, matched_bars, submit_date in execution._pending.values():

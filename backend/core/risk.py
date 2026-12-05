@@ -44,6 +44,9 @@ class RiskCheck(ABC):
     def check(self, ctx: RiskContext, signal: Signal | None = None) -> RiskVerdict:
         ...
 
+    def on_signal_submitted(self, ctx: RiskContext, signal: Signal) -> None:
+        pass
+
     def config_schema(self) -> dict:
         return {}
 
@@ -237,6 +240,10 @@ class RiskPipeline:
             if verdict.level == RiskLevel.REJECT:
                 break
         return results
+
+    def signal_submitted(self, signal: Signal, ctx: RiskContext) -> None:
+        for check in self._checks:
+            check.on_signal_submitted(ctx, signal)
 
     @property
     def checks(self) -> list[RiskCheck]:
