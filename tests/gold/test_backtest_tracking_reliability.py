@@ -32,7 +32,7 @@ def test_gold_adapter_uses_bar_time_for_generated_signal(monkeypatch):
     strategy._old = old
     strategy.ctx = SimpleNamespace(emit=captured.append)
     monkeypatch.setattr("backend.gold.adapter._bar_to_goldbar", lambda bar: bar)
-    strategy.on_data(SimpleNamespace(datetime=stamp))
+    strategy.on_data(SimpleNamespace(symbol="AU0", datetime=stamp))
     assert captured[0].created_at == stamp
 
 
@@ -264,7 +264,7 @@ def test_futures_equity_and_partial_close_release_original_margin(open_direction
     def send(identity, direction, price, volume):
         execution.submit(Signal(id=identity, strategy="test", symbol="AU", direction=Direction(direction),
                                 price=price, volume=volume))
-        execution.on_bar(SimpleNamespace(symbol="AU", close=price))
+        execution.on_bar(SimpleNamespace(symbol="AU", close=price, extra={"trading_day": "2025-01-02"}))
 
     send("open", open_direction, 100, 2)
     execution.on_bar(SimpleNamespace(symbol="AU", close=exit_price))
@@ -281,7 +281,7 @@ def test_native_gold_strategy_signal_contains_decision_bar_time():
     from backend.gold.core.models import GoldBarData
 
     start = datetime(2025, 1, 1)
-    bars = [GoldBarData(symbol="AU0", datetime=start + timedelta(days=i),
+    bars = [GoldBarData(symbol="AU0", period="d", datetime=start + timedelta(days=i),
                        open=100 + i, high=101 + i, low=99 + i, close=100 + i, volume=1000)
             for i in range(12)]
     result = _aurora_backtest("trend_following", bars, 1000000,
@@ -444,13 +444,12 @@ def test_execution_never_fills_a_symbol_using_another_symbols_price(engine_type)
     from backend.core.signal import Signal, Direction
     engine = (SimExecutionEngine() if engine_type == "sim" else
               FuturesExecutionEngine(slippage_per_lot=0, dynamic_slippage=False))
-    if engine_type == "futures":
-        engine.set_capital(1000000)
+    engine.set_capital(1000000)
     order = engine.submit(Signal(id="x", strategy="test", symbol="AU", direction=Direction.LONG,
                                  price=100, volume=1))
     assert engine.on_bar(SimpleNamespace(symbol="OTHER", close=50)) == []
     assert engine.get_order(order.id).filled_volume == 0
-    fills = engine.on_bar(SimpleNamespace(symbol="AU", close=100))
+    fills = engine.on_bar(SimpleNamespace(symbol="AU", close=100, extra={"trading_day": "2025-01-02"}))
     assert len(fills) == 1 and fills[0].price == 100
 
 
@@ -458,6 +457,7 @@ def test_sim_execution_partial_close_realizes_correct_gain():
     from backend.core.backtest import SimExecutionEngine
     from backend.core.signal import Signal, Direction
     engine = SimExecutionEngine()
+    engine.set_capital(1000000)
     def order(name, direction, price, volume):
         engine.submit(Signal(id=name, strategy="test", symbol="AU", direction=direction, price=price, volume=volume))
         engine.on_bar(SimpleNamespace(symbol="AU", close=price))
@@ -474,12 +474,11 @@ def test_execution_rejects_wrong_direction_and_overselling(engine_type):
     from backend.core.signal import Signal, Direction, OrderStatus
     engine = (SimExecutionEngine() if engine_type == "sim" else
               FuturesExecutionEngine(slippage_per_lot=0, dynamic_slippage=False))
-    if engine_type == "futures":
-        engine.set_capital(1000000)
+    engine.set_capital(1000000)
     def attempt(identity, direction, volume):
         order = engine.submit(Signal(id=identity, strategy="test", symbol="AU", direction=direction,
                                      price=100, volume=volume))
-        fills = engine.on_bar(SimpleNamespace(symbol="AU", close=100))
+        fills = engine.on_bar(SimpleNamespace(symbol="AU", close=100, extra={"trading_day": "2025-01-02"}))
         return order, fills
     order, fills = attempt("missing", Direction.CLOSE_LONG, 1)
     assert order.status == OrderStatus.REJECTED and fills == []
@@ -497,6 +496,7 @@ def test_sim_partial_fills_accumulate_until_order_completes():
     from backend.core.backtest import SimExecutionEngine
     from backend.core.signal import Signal, Direction, OrderStatus
     engine = SimExecutionEngine(fill_ratio=.5)
+    engine.set_capital(1000000)
     order = engine.submit(Signal(id="p", strategy="test", symbol="AU", direction=Direction.LONG,
                                  price=100, volume=2))
     first = engine.on_bar(SimpleNamespace(symbol="AU", close=100))
@@ -521,11 +521,11 @@ def test_futures_partial_fills_do_not_report_full_order(monkeypatch):
     engine.set_capital(1000000)
     order = engine.submit(Signal(id="p", strategy="test", symbol="AU", direction=Direction.LONG,
                                  price=100, volume=4))
-    first = engine.on_bar(SimpleNamespace(symbol="AU", close=100))
+    first = engine.on_bar(SimpleNamespace(symbol="AU", close=100, extra={"trading_day": "2025-01-02"}))
     assert first[0].volume == 2
     assert order.status == OrderStatus.PARTIAL and order.filled_volume == 2
-    engine.on_bar(SimpleNamespace(symbol="AU", close=100))
-    engine.on_bar(SimpleNamespace(symbol="AU", close=100))
+    engine.on_bar(SimpleNamespace(symbol="AU", close=100, extra={"trading_day": "2025-01-02"}))
+    engine.on_bar(SimpleNamespace(symbol="AU", close=100, extra={"trading_day": "2025-01-02"}))
     assert order.status == OrderStatus.FILLED and order.filled_volume == 4
     assert engine.get_position("AU").volume == 4
 

@@ -207,7 +207,7 @@ def resolve(name, overrides=None):
     return PortfolioPreset(**raw)
 
 
-def run_portfolio(market, config, preset, days, *, account=None, frozen=None):
+def run_portfolio(market, config, preset, days, *, account=None, frozen=None, next_sessions=None):
     """Run identical execution for historical portfolios and resumable paper portfolios."""
     if preset.conditions:
         return run_conditions(market, config, preset, days, account=account, frozen=frozen)
@@ -234,12 +234,6 @@ def run_portfolio(market, config, preset, days, *, account=None, frozen=None):
     rule.seeded = bool(account["last_day"])
     if rule.seeded and preset.trend_symbol:
         rule.trend = account.get("trend_state")
-    if rule.seeded and index and account["pending"] is None:
-        previous = market.calendar[index - 1]
-        if previous.date().isoformat() == account["last_day"]:
-            targets = rule.on_session((previous, days[0]))
-            if targets is not None:
-                queue_targets(account, account["last_day"], targets)
     if not rule.seeded and index:
         previous = market.calendar[index - 1]
         if frozen is None or previous >= pd.Timestamp(frozen):
@@ -254,7 +248,8 @@ def run_portfolio(market, config, preset, days, *, account=None, frozen=None):
         step(account, market, session[0], config, decide)
         account["trend_state"] = rule.trend
 
-    pairs = ((day, market.calendar[rule.days[day] + 1] if rule.days[day] + 1 < len(market.calendar) else None)
+    pairs = ((day, next_sessions[day] if next_sessions is not None else
+              (market.calendar[rule.days[day] + 1] if rule.days[day] + 1 < len(market.calendar) else None))
              for day in days)
     engine.run_sessions(pairs, execute)
     return account

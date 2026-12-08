@@ -2,8 +2,6 @@
 参数敏感性分析 — 邻域扫描 + 稳健性评估
 """
 
-from backend.gold.strategy.base import StrategyRegistry
-from backend.gold.backtest.engine import Backtester
 from backend.gold.core.models import GoldBarData
 from loguru import logger
 
@@ -11,7 +9,8 @@ from loguru import logger
 class SensitivityAnalyzer:
     """参数敏感性分析"""
 
-    def __init__(self, capital: float = 1_000_000):
+    def __init__(self, runner, capital: float = 1_000_000):
+        self.runner = runner
         self.capital = capital
 
     def analyze(self, strategy_name: str, base_params: dict,
@@ -28,18 +27,11 @@ class SensitivityAnalyzer:
         Returns: 每组参数的回测指标 + 稳健性评估
         """
         results = []
-        backtester = Backtester()
-        strategy_class = StrategyRegistry.get(strategy_name)
-
-        if not strategy_class:
-            return {"error": f"Strategy '{strategy_name}' not found"}
-
         for param_name, values in param_ranges.items():
             for value in values:
                 params = {**base_params, param_name: value}
-                strategy = strategy_class(**params)
                 try:
-                    result = backtester.run(strategy, bars, capital=self.capital)
+                    result = self.runner(strategy_name, bars, self.capital, params)
                     report = result["report"]
                     results.append({
                         "param_name": param_name,

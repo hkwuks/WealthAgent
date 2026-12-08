@@ -27,6 +27,20 @@ def test_aurora_rejects_partial_fund_data(monkeypatch):
     assert "B" in error.value.detail
 
 
+def test_index_backtest_does_not_preload_future_tracking_error(monkeypatch):
+    from backend.fund_quant.data import storage
+    monkeypatch.setattr(fund_quant, "get_nav_history", lambda *args: [
+        {"date": "2024-01-01", "nav": 1}, {"date": "2024-01-02", "nav": 1.1}])
+    monkeypatch.setattr(storage, "get_fund_meta", lambda *args: pytest.fail("current metadata preload"))
+    monkeypatch.setattr(storage, "get_nav_histories", lambda *args: pytest.fail("future tracking error preload"))
+    monkeypatch.setattr(fund_quant, "_equal_weight_benchmark_return", lambda *args: None)
+    saved = []
+    monkeypatch.setattr(fund_quant, "save_backtest_result", saved.append)
+    fund_quant._run_backtest_sync({"strategy_name": "index_selection_aurora", "fund_codes": ["A"],
+                                  "start_date": "2024-01-01", "end_date": "2024-01-02"})
+    assert any("跟踪误差" in warning for warning in saved[0].warnings)
+
+
 def test_background_comparison_marks_the_requested_id_failed(monkeypatch):
     import asyncio
     saved = []

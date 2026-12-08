@@ -230,6 +230,7 @@ class BacktestResult(BaseModel):
     calmar_ratio: float = 0.0
     information_ratio: float = 0.0
     benchmark_return: Optional[float] = None
+    warnings: List[str] = Field(default_factory=list)
     win_rate: float = 0.0
     profit_loss_ratio: float = 0.0
     total_trades: int = 0

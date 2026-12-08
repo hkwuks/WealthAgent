@@ -887,11 +887,40 @@ def _equal_weight_benchmark_return(fund_codes: list[str], start_date: str, end_d
     return cumulative - 1.0
 
 
+def _build_fund_backtest_engine(config_dict: dict, all_points):
+    from backend.core import BacktestEngine, BacktestConfig, T1ExecutionEngine
+    from backend.core.strategy import StrategyRegistry
+
+    strategy_name = config_dict.get("strategy_name", "")
+    initial_capital = config_dict.get("initial_capital", 100000)
+    # 构建引擎
+    import backend.fund_quant.adapter as _adapter  # noqa: F401
+    try:
+        strategy_cls = StrategyRegistry.get(strategy_name)
+    except KeyError:
+        raise RuntimeError(f"策略 {strategy_name} 未注册")
+
+    custom_params = config_dict.get("params", {})
+    strategy = strategy_cls()
+    strategy.params.update(custom_params)
+    execution = T1ExecutionEngine(confirmation_delay=1)
+    execution.set_capital(initial_capital)
+
+    engine = BacktestEngine(BacktestConfig(initial_capital=initial_capital))
+    engine.set_strategy(strategy)
+    engine.set_executor(execution)
+    from ..fund_quant.adapter import FundCostModelAdapter
+    engine.set_cost_model(FundCostModelAdapter())
+    engine.set_risk(_fund_risk_pipeline(strategy_name))
+    engine.set_data(all_points)
+
+    return engine
+
+
 def _run_backtest_sync(config_dict: dict) -> str:
     """同步回测任务 — 使用 AuroraCore 统一引擎（BacktestEngine）"""
-    from datetime import date, timedelta
-    from backend.core import BacktestEngine, BacktestConfig, T1ExecutionEngine, FundNavPoint
-    from backend.core.strategy import StrategyRegistry
+    from datetime import date
+    from backend.core import FundNavPoint
 
     backtest_id = config_dict.get("backtest_id", f"bt_{uuid.uuid4().hex[:12]}")
 
@@ -924,44 +953,7 @@ def _run_backtest_sync(config_dict: dict) -> str:
             ))
     all_points.sort(key=lambda p: (p.date, p.fund_code))
 
-    # 构建引擎
-    import backend.fund_quant.adapter as _adapter  # noqa: F401
-    try:
-        strategy_cls = StrategyRegistry.get(strategy_name)
-    except KeyError:
-        raise RuntimeError(f"策略 {strategy_name} 未注册")
-
-    custom_params = config_dict.get("params", {})
-    strategy = strategy_cls()
-    strategy.params.update(custom_params)
-    # 选基策略：预载 meta（回测中禁止在 on_data 内读 storage），nav 由 bar 流提供
-    if hasattr(strategy, "_meta") and hasattr(strategy, "_pool_codes"):
-        from ..fund_quant.data.storage import get_fund_meta
-        pool = strategy._pool_codes() if hasattr(strategy, "_pool_codes") else fund_codes
-        for code in pool or fund_codes:
-            strategy._meta[code] = get_fund_meta(code) or {}
-        # 指数选基需要跟踪误差等外部 _state：对传入池轻量估算（一次，非逐 bar）
-        if isinstance(strategy, _adapter.AuroraIndexSelection):
-            from ..fund_quant.data.storage import get_nav_histories
-            strategy._state["tracking_errors"] = {}
-            if fund_codes:
-                all_navs = get_nav_histories(fund_codes, start, end)
-                for code, navs in all_navs.items():
-                    vals = [r["nav"] for r in navs if r.get("nav")]
-                    te = compute_tracking_errors(code, vals)
-                    if te is not None:
-                        strategy._state["tracking_errors"][code] = te
-
-    execution = T1ExecutionEngine(confirmation_delay=1)
-    execution.set_capital(initial_capital)
-
-    engine = BacktestEngine(BacktestConfig(initial_capital=initial_capital))
-    engine.set_strategy(strategy)
-    engine.set_executor(execution)
-    from ..fund_quant.adapter import FundCostModelAdapter
-    engine.set_cost_model(FundCostModelAdapter())
-    engine.set_risk(_fund_risk_pipeline(strategy_name))
-    engine.set_data(all_points)
+    engine = _build_fund_backtest_engine(config_dict, all_points)
 
     report = engine.run()
 
@@ -1020,6 +1012,11 @@ def _run_backtest_sync(config_dict: dict) -> str:
         win_rate=round(win_rate, 4),
         total_trades=report.total_trades,
         benchmark_return=round(benchmark_return, 4) if benchmark_return is not None else None,
+        warnings=["基金分红、转换、清盘等事件尚未纳入此回测；费用按当前可用资料估算。"] +
+                 (["缺少历史时点基金规模、费率和评级资料，相关选基维度使用默认值。"]
+                  if strategy_name in ("multi_factor_aurora", "index_selection_aurora", "rating_enhanced_aurora") else []) +
+                 (["跟踪误差、流动性和溢价稳定性的历史时点数据未提供，评分使用中性值。"]
+                  if strategy_name == "index_selection_aurora" else []),
         equity_curve=eq,
     )
     result.backtest_id = backtest_id
@@ -1083,49 +1080,102 @@ async def run_backtest(req: BacktestRequest):
     }
 
 
+def _run_fund_walk_forward(req: WalkForwardRequest):
+    from datetime import date
+    from backend.core import FundNavPoint
+    from backend.core.validation import WalkForwardValidator
+    from ..fund_quant.data.storage import get_index_history
+
+    options = {"train_window_days": 1260, "test_window_days": 126, "step_size_days": 21,
+               "expanding_window": True, "min_train_trades": 20, "warmup_days": 0}
+    unknown = set(req.validation) - set(options)
+    if unknown:
+        raise ValueError("不支持的验证参数：" + "、".join(sorted(unknown)))
+    options.update(req.validation)
+    for key in ("train_window_days", "test_window_days", "step_size_days"):
+        if type(options[key]) is not int or options[key] <= 0:
+            raise ValueError(f"{key} 必须是正整数")
+    for key in ("min_train_trades", "warmup_days"):
+        if type(options[key]) is not int or options[key] < 0:
+            raise ValueError(f"{key} 必须是非负整数")
+    if type(options["expanding_window"]) is not bool:
+        raise ValueError("expanding_window 必须是布尔值")
+    if req.initial_capital <= 0:
+        raise ValueError("初始资金必须大于零")
+
+    by_day = {}
+    for code in req.fund_codes:
+        history = get_nav_history(code, req.start_date, req.end_date)
+        if not history:
+            raise ValueError(f"{code} 缺少历史净值")
+        observed = set()
+        for row in history:
+            nav = float(row["nav"]) if row.get("nav") is not None else float("nan")
+            if not np.isfinite(nav) or nav <= 0:
+                raise ValueError(f"{code} 净值无效")
+            day = date.fromisoformat(row["date"])
+            if day in observed:
+                raise ValueError(f"{code} 净值日期重复：{day}")
+            observed.add(day)
+            by_day.setdefault(day, []).append(FundNavPoint(fund_code=code, date=day, nav=nav))
+        if not observed:
+            raise ValueError(f"{code} 缺少有效历史净值")
+    for day, points in by_day.items():
+        if len(points) != len(req.fund_codes):
+            raise ValueError(f"{day} 基金净值截面不完整，无法可靠划分验证窗口")
+    sessions = [sorted(points, key=lambda point: point.fund_code) for _, points in sorted(by_day.items())]
+    if len(sessions) < options["train_window_days"] + options["test_window_days"]:
+        raise ValueError("交易日数量不足以划分训练期和测试期")
+    config = {"strategy_name": req.strategy_name, "fund_codes": req.fund_codes,
+              "initial_capital": req.initial_capital, "params": req.params}
+    validator = WalkForwardValidator(train_window=options["train_window_days"],
+        test_window=options["test_window_days"], step_size=options["step_size_days"],
+        expanding=options["expanding_window"], purge_days=0, complete_only=True)
+    result = validator.run(sessions, lambda points: _build_fund_backtest_engine(config, points),
+                           warmup_bars=options["warmup_days"])
+    if not result["windows"]:
+        raise ValueError("没有可用的样本外窗口")
+    benchmark_rows = sorted((row["date"], float(row["close"])) for row in
+                            (get_index_history(req.benchmark) or []) if row.get("close")) if req.benchmark else []
+    benchmark_by_day = dict(benchmark_rows)
+    for window in result["windows"]:
+        before = benchmark_by_day.get(window["benchmark_anchor"])
+        ending = benchmark_by_day.get(window["test_end"])
+        reference = ending / before - 1 if before and ending and before > 0 and ending > 0 else None
+        window["benchmark_return"] = reference
+        window["excess_return"] = window["test_return"] - reference if reference is not None else None
+        window["trades_ok"] = window["train_trades"] >= options["min_train_trades"]
+    total = len(result["windows"])
+    traded = sum(window["test_trades"] for window in result["windows"])
+    valid = [window for window in result["windows"] if window["trades_ok"]]
+    compared = [window for window in valid if window["benchmark_return"] is not None]
+    overlap = options["step_size_days"] < options["test_window_days"]
+    result["summary"] = {"total_windows": total, "valid_windows": len(valid),
+                         "avg_return": sum(window["test_return"] for window in valid) / len(valid) if valid else None,
+                         "avg_sharpe": None, "insufficient": overlap or len(valid) < 3 or traded < 10, "total_trades": traded,
+                         "avg_benchmark_return": sum(w["benchmark_return"] for w in compared) / len(compared) if compared else None,
+                         "avg_excess_return": sum(w["excess_return"] for w in compared) / len(compared) if compared else None}
+    result["config"] = options
+    result["warning"] = "固定参数、无自动选参；测试账户独立重置；基金分红、转换、清盘事件尚未纳入" + ("，测试期未预热" if not options["warmup_days"] else "")
+    if req.strategy_name in ("multi_factor_aurora", "index_selection_aurora", "rating_enhanced_aurora"):
+        result["warning"] += "；缺少历史时点基金规模、费率和评级资料"
+    if overlap:
+        result["warning"] += "；测试窗口重叠，不视为独立样本"
+    if req.benchmark:
+        result["warning"] += "；指数基准不计交易费"
+        if any(window["benchmark_return"] is None for window in result["windows"]):
+            result["warning"] += "；部分窗口缺少基准历史"
+    return result
+
+
 @router.post("/backtest/walk-forward")
 async def walk_forward_backtest(req: WalkForwardRequest):
-    """基金 Aurora Walk-Forward 样本外回测。"""
-    import json
-    from ..fund_quant.backtest.validation import walk_forward_validator
-
-    if not req.fund_codes:
-        raise HTTPException(status_code=400, detail="fund_codes 不能为空")
-    if req.start_date >= req.end_date:
-        raise HTTPException(status_code=400, detail="start_date 必须早于 end_date")
-
-    validator_params = req.validation or {}
-
-    def run_window(config):
-        config = {
-            **config,
-            "strategy_name": req.strategy_name,
-            "fund_codes": req.fund_codes,
-            "initial_capital": req.initial_capital,
-            "params": {**req.params, **config.get("params", {})},
-        }
-        backtest_id = _run_backtest_sync(config)
-        stored = get_backtest_result(backtest_id) or {}
-        result_json = stored.get("result_json")
-        if result_json:
-            try:
-                stored = {**stored, **json.loads(result_json)}
-            except (TypeError, json.JSONDecodeError):
-                pass
-        return {
-            "total_return": stored.get("total_return", 0),
-            "sharpe_ratio": stored.get("sharpe_ratio", 0),
-            "max_drawdown": stored.get("max_drawdown", 0),
-            "total_trades": stored.get("total_trades", 0),
-            "benchmark_return": stored.get("benchmark_return"),
-        }
-
-    result = await asyncio.to_thread(
-        walk_forward_validator.validate,
-        run_window, req.fund_codes, req.start_date, req.end_date,
-        validator_params, req.benchmark,
-    )
-    return {"success": True, "data": result}
+    if not req.fund_codes or len(set(req.fund_codes)) != len(req.fund_codes) or req.start_date >= req.end_date:
+        raise HTTPException(status_code=400, detail="请选择基金并提供有效日期区间")
+    try:
+        return {"success": True, "data": await asyncio.to_thread(_run_fund_walk_forward, req)}
+    except (ValueError, NotImplementedError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 async def get_backtest(backtest_id: str):
@@ -2003,47 +2053,8 @@ class VectorizedBacktestRequest(BaseModel):
 
 @router.post("/backtest/run-vectorized")
 async def run_vectorized_backtest(req: VectorizedBacktestRequest):
-    """运行同步向量化引擎，释放 API 事件循环。"""
-    return await asyncio.to_thread(_run_vectorized_backtest, req)
+    raise HTTPException(status_code=410, detail="向量化结果无法模拟实际策略和交易成本，请使用统一引擎回测")
 
-
-def _run_vectorized_backtest(req: VectorizedBacktestRequest):
-    from ..fund_quant.data.storage import get_nav_histories
-    import numpy as np
-
-    nav_dict = get_nav_histories(req.fund_codes, req.start_date, req.end_date)
-
-    if not nav_dict:
-        raise HTTPException(status_code=400, detail="无净值数据")
-
-    # 对齐日期：取所有基金的交集（简化版：按最短截断）
-    series = [[r["nav"] for r in records if r.get("nav")] for records in nav_dict.values()]
-    min_len = min(len(values) for values in series)
-    nav_matrix = np.array([values[-min_len:] for values in series])
-
-    # 等权重策略 (weight_func: n_funds x n_days → 每期求和=1)
-    def equal_weight_strategy(nm: np.ndarray) -> np.ndarray:
-        n_funds, n_days = nm.shape
-        w = np.ones((n_funds, n_days)) / n_funds
-        return w
-
-    from ..fund_quant.backtest.vectorized_engine import VectorizedBacktestEngine
-    vbe = VectorizedBacktestEngine()
-    vr = vbe.run(nav_matrix, equal_weight_strategy, req.initial_capital)
-
-    return {
-        "success": True,
-        "data": {
-            "total_return": round(float(vr.total_return), 4),
-            "annual_return": round(float(vr.annual_return), 4),
-            "sharpe_ratio": round(float(vr.sharpe_ratio), 4),
-            "max_drawdown": round(float(vr.max_drawdown), 4),
-            "volatility": round(float(vr.volatility), 4),
-            "n_trading_days": vr.n_trading_days,
-            "funds": req.fund_codes,
-            "strategy": "equal_weight",
-        },
-    }
 
 
 @router.post("/backtest/aurora-run")
@@ -2156,6 +2167,13 @@ def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
             "n_trades": report.total_trades,
             "funds": req.fund_codes,
             "strategy": req.strategy_name,
+            "warnings": ["基金分红、转换、清盘等事件尚未纳入此回测；费用按当前可用资料估算。"] +
+                        (["缺少历史时点基金规模、费率和评级资料，相关选基维度使用默认值。"]
+                         if req.strategy_name in ("multi_factor_aurora", "index_selection_aurora", "rating_enhanced_aurora") else []) +
+                        (["场内品种当前按净值和基金申赎模型计算，不代表 ETF 市价及交易费用。"]
+                         if any(f.get("market_type") == "on_exchange" for f in funds) else []) +
+                        (["跟踪误差、流动性和溢价稳定性的历史时点数据未提供，评分使用中性值。"]
+                         if req.strategy_name == "index_selection_aurora" else []),
         },
     }
 

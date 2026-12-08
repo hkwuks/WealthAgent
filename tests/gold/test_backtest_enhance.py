@@ -12,7 +12,7 @@ import numpy as np
 
 from gold.core.models import GoldBarData, SignalDirection
 from gold.strategy.base import StrategyBase, StrategyRegistry, StrategyContext
-from gold.backtest.engine import Backtester, BacktestStrategyContext
+from gold.backtest.engine import Backtester
 
 
 class FastStrategy(StrategyBase):
@@ -47,7 +47,7 @@ def make_bars(n: int, start: float = 400.0, vol: float = 2.0, seed: int = 42) ->
         c = prev + change
         h = max(c, prev) + abs(rng.normal(0, vol * 0.5))
         l = min(c, prev) - abs(rng.normal(0, vol * 0.5))
-        bars.append(GoldBarData(symbol="AU0", datetime=dt + timedelta(days=i),
+        bars.append(GoldBarData(symbol="AU0", period="d", datetime=dt + timedelta(days=i),
                                 open=prev, high=h, low=l, close=c, volume=1000))
         prev = c
     return bars

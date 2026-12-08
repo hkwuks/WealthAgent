@@ -479,7 +479,7 @@ export class FactorResearchPanel {
     const account = session.account
     const value = session.summary
     const latest = account?.last_day ?? '等待首个新交易日'
-    summary.textContent = `${title(session.factor)} · ${latest} · 实际投入 ${money(session.actual_cash)} 元`
+    summary.textContent = `${title(session.factor)} · ${latest} · 收盘日线模拟 · 实际投入 ${money(session.actual_cash)} 元 · 模拟接口、交易所撤销及特殊通知未接入`
       + (value ? ` · 模拟净额 ${money(value.equity)} 元 · 费后净差 ${money(value.excess_cash)} 元 · 回撤 ${pct(value.max_drawdown)}` : '')
     area.replaceChildren(summary)
     if (session.error || account?.pending) {

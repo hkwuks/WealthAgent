@@ -13,7 +13,7 @@ from backend.fund_quant.backtest.vectorized_engine import VectorizedBacktestEngi
 from backend.fund_quant.data import storage
 
 
-@pytest.mark.parametrize("route", ["aurora-run", "run-vectorized"])
+@pytest.mark.parametrize("route", ["aurora-run"])
 def test_backtest_keeps_other_requests_responsive(route, monkeypatch):
     app = FastAPI()
     app.include_router(fund_quant.router)

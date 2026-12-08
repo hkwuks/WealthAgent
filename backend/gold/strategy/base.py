@@ -11,7 +11,7 @@ class StrategyContext:
     """
     策略运行上下文 — 回测和信号模式共用接口
 
-    回测模式: BacktestStrategyContext（模拟撮合）
+    回测模式: 核心量化引擎（模拟撮合）
     信号模式: SignalStrategyContext（仅记录信号，不撮合）
     """
 
@@ -127,7 +127,7 @@ class StrategyBase(ABC):
             return self.position_size
 
         target_vol = getattr(self, 'target_vol_pct', 0.10)
-        cap = capital or 1_000_000
+        cap = capital if capital is not None else (self._context.get_balance() if self._context else 1_000_000)
 
         risk_per_lot = atr_value * multiplier
         if risk_per_lot <= 0:

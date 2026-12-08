@@ -11,7 +11,8 @@ type Saved = {
   rules: Record<string, Omit<Preset, 'id'>>; settings: Record<string, number>
 }
 type Method = Choice & { mode: 'daily' | 'archive' | 'requires_data'; missing: string[] }
-type Track = { id: string; strategy: string; label?: string; status: string; live_status: string; last_day?: string; error?: string; symbols?: string[]; after?: string; settings?: Record<string, number> }
+type Correction = { recorded_at: string; affected_from: string; changes: Array<{ symbol: string; date: string }>; superseded: { accounts?: Record<string, { fills: Result['fills'] }> } }
+type Track = { id: string; strategy: string; label?: string; status: string; live_status: string; last_day?: string; error?: string; symbols?: string[]; after?: string; settings?: Record<string, number>; replayed_sessions?: string[]; corrections?: Correction[] }
 type Result = {
   label?: string; equity: number; max_drawdown: number; cost: number; difference?: number
   profit?: number; invested?: number; available_cash?: number; weight_error_pp?: number
@@ -44,7 +45,7 @@ const goldOnly = (weights: Record<string, number>) => {
   return codes.length > 0 && codes.every(code => goldEtfs.has(code))
 }
 const statusLabels: Record<string, string> = {
-  waiting_for_market: '等待新交易日', waiting_for_data: '等待行情', updated: '已更新',
+  waiting_for_market: '等待新交易日', waiting_for_data: '等待行情', waiting_for_calendar: '等待交易日历', updated: '已更新',
   updated_with_gaps: '已更新，历史行情有缺口', update_failed: '更新失败',
   stopped: '已停止', missing_bar: '缺行情', suspended: '停牌', zero_volume: '当日无成交',
   price_limit_or_guard: '触及限价或价格保护', cash_or_lot: '可用现金或整手不足',
@@ -406,12 +407,21 @@ export class StrategyWorkbench {
   private showTrack(track: Track & { results: Record<string, Result> }): void {
     this.report = undefined
     this.result.replaceChildren()
-    this.status.textContent = [statusLabels[track.live_status] ?? track.live_status, track.last_day, track.error, '实际投入 0 元']
+    this.status.textContent = [statusLabels[track.live_status] ?? track.live_status, track.last_day, track.error, track.replayed_sessions?.length ? `事后补算 ${track.replayed_sessions.length} 日` : '', track.corrections?.length ? `行情更正 ${track.corrections.length} 次` : '', '收盘日线模拟', '实际投入 0 元', '模拟接口、交易所撤销及特殊通知未接入']
       .filter(Boolean).join(' · ')
     if (track.settings) {
       this.status.textContent += ` · 冻结日 ${track.after} · 模拟佣金 ${percentage(track.settings.commission)}，最低 ${cash(track.settings.minimum_fee)} 元，单边滑点 ${percentage(track.settings.slippage)}`
     }
     this.addResults(track.results, '零投入纸面结果')
+    if (track.corrections?.length) {
+      this.details('行情修订记录', track.corrections.flatMap(c => c.changes.map(change => [
+        c.recorded_at, change.symbol, change.date, c.affected_from,
+      ])), ['记录时间', '证券', '修订日期', '重算起点'])
+      this.details('修订前模拟成交（已被重算结果替代）', track.corrections.flatMap(c =>
+        (c.superseded.accounts?.[track.strategy]?.fills ?? []).filter(fill => fill.day >= c.affected_from).map(fill => [
+          c.recorded_at, fill.day, fill.signal, fill.symbol, fill.side === 'buy' ? '买' : '卖', String(fill.quantity),
+        ])), ['修订时间', '原交易日', '原信号日', '证券', '方向', '份额'])
+    }
     const strategy = track.results[track.strategy]
     const pending = strategy.pending
     if (pending) {

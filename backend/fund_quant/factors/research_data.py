@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -29,6 +30,8 @@ EXECUTION_FIELDS = ("preclose", "amount", "tradestatus", "is_st",
 OPTIONAL_FIELDS = (*EXECUTION_FIELDS, "adjusted_close", "limit_up", "limit_down", "limit_fraction",
                    "dividend", "split", "split_round_up", "pb", "dividend_yield", "earnings_surprise")
 DISCLOSURE_FIELDS = ("pb", "dividend_yield", "earnings_surprise")
+_MARKET_LOCKS = {}
+_MARKET_LOCKS_GUARD = Lock()
 
 
 def asset_type(symbol: str) -> str:
@@ -187,11 +190,12 @@ def _with_dated_conversions(rows, conversions):
 
 
 class DailyMarket:
-    def __init__(self, rows: dict[str, list[dict]], *, source=None, benchmark: str | None = None):
+    def __init__(self, rows: dict[str, list[dict]], *, source=None, benchmark: str | None = None, revisions=None):
         self.symbols = validate_symbols(rows)
         self.frames = {symbol: _normalize(rows[symbol]) for symbol in self.symbols}
         self.bars = {symbol: frame.to_dict(orient="index") for symbol, frame in self.frames.items()}
         self.source = source if source is not None else {symbol: "provided" for symbol in self.symbols}
+        self.revisions = revisions if revisions is not None else {}
         self.benchmark = benchmark or self.symbols[0]
         if self.benchmark not in self.frames:
             raise ValueError("相对价格基准必须在研究池中")
@@ -199,8 +203,9 @@ class DailyMarket:
         self._returns = {}
 
     def factor_frame(self, symbol, as_of):
-        frame = self.frames[symbol].loc[:pd.Timestamp(as_of)].copy()
-        anchor = self.frames[self.benchmark]
+        from backend.core.factor.prices import adjust_factor_prices
+        frame = adjust_factor_prices(self.frames[symbol].loc[:pd.Timestamp(as_of)])
+        anchor = adjust_factor_prices(self.frames[self.benchmark].loc[:pd.Timestamp(as_of)])
         frame["benchmark_close"] = anchor["close"].reindex(frame.index)
         return frame
 
@@ -251,21 +256,44 @@ class MarketLoader:
         latest_day = latest.isoformat()
 
         def load(symbol):
+            key = (str(self.directory.resolve()), symbol)
+            with _MARKET_LOCKS_GUARD:
+                lock = _MARKET_LOCKS.setdefault(key, Lock())
+            with lock:
+                return load_locked(symbol)
+
+        def load_locked(symbol):
             path = self.directory / f"{symbol}.json"
             cached = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+            revision_path = self.directory / "revisions" / f"{symbol}.json"
+            revision_state = json.loads(revision_path.read_text(encoding="utf-8")) if revision_path.exists() else {}
             rows = [r for r in cached["rows"] if r["date"] <= latest_day] if cached else []
             source = cached["source"] if cached else ""
+            revisions = revision_state.get("revisions", [])
+            prior_revision_count = len(revisions)
+            changed_cache = False
             if refresh or not rows or (end is not None and rows[-1]["date"] < end.isoformat()):
                 incoming = [r for r in fetch_bars(symbol) if r["date"] <= latest_day]
                 _normalize(incoming)
                 if rows:
                     original = {row["date"]: row for row in rows}
                     newest = rows[-1]["date"]
-                    original.update((row["date"], row) for row in incoming if row["date"] > newest)
+                    for row in incoming:
+                        day = row["date"]
+                        before = original.get(day)
+                        updated = {**(before or {}), **row}
+                        changed = before is None or any(float(before[key]) != float(row[key]) for key in BAR_FIELDS)
+                        if before is not None and changed and source != "sina_unadjusted":
+                            raise ValueError(f"{symbol} 不同来源历史行情不一致，需核对后再更新")
+                        if changed and day <= newest:
+                            revisions.append({"sequence": len(revisions) + 1, "date": day,
+                                              "before": before, "after": updated})
+                        original[day] = updated
                     rows = [original[day] for day in sorted(original)]
                     source = source if source == "sina_unadjusted" else source + "+sina_unadjusted"
                 else:
                     rows, source = incoming, "sina_unadjusted"
+                changed_cache = True
                 self.directory.mkdir(parents=True, exist_ok=True)
                 _atomic_cache(path, {"rows": rows, "source": source})
             execution_path = self.directory / "execution" / f"{symbol}.json"
@@ -286,13 +314,36 @@ class MarketLoader:
                 rows, matched = _with_dated_conversions(rows, DATED_ETF_CONVERSIONS[symbol])
                 if matched:
                     source += "+dated_exchange_action"
-            return symbol, rows, source
+            previous_effective = revision_state.get("effective_rows")
+            if previous_effective is not None:
+                previous = {row["date"]: row for row in previous_effective}
+                newest = previous_effective[-1]["date"] if previous_effective else ""
+                new_revisions = {revision["date"]: revision for revision in revisions[prior_revision_count:]}
+                fields = (*BAR_FIELDS, *OPTIONAL_FIELDS, "dividend_pay_date", "published")
+                def value(row, key):
+                    default = 1 if key == "split" else 0 if key == "dividend" else None
+                    result = row.get(key, default)
+                    return float(result) if result is not None and key not in ("published", "dividend_pay_date") else result
+                for row in rows:
+                    before = previous.get(row["date"])
+                    if row["date"] <= newest and (before is None or any(value(before, k) != value(row, k) for k in fields)):
+                        revision = new_revisions.get(row["date"])
+                        if revision is None:
+                            revision = {"sequence": len(revisions) + 1, "date": row["date"]}
+                            revisions.append(revision)
+                        revision.update(before=before, after=row.copy())
+                        changed_cache = True
+            if rows and (changed_cache or previous_effective is None):
+                revision_path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_cache(revision_path, {"revisions": revisions, "effective_rows": rows})
+            return symbol, rows, source, revisions
 
         with ThreadPoolExecutor(max_workers=min(len(symbols), 6)) as pool:
             loaded = list(pool.map(load, symbols))
         return DailyMarket(
-            {symbol: rows for symbol, rows, _ in loaded},
-            source={symbol: source for symbol, _, source in loaded},
+            {symbol: rows for symbol, rows, _, _ in loaded},
+            source={symbol: source for symbol, _, source, _ in loaded},
+            revisions={symbol: revisions for symbol, _, _, revisions in loaded},
         )
 
 

@@ -39,7 +39,7 @@ class GoldDrawdownCheck(RiskCheck):
     def check(self, ctx: RiskContext, signal: Signal | None = None) -> RiskVerdict:
         if signal is None:
             return RiskVerdict(passed=True, check_name=self.name)
-        initial = self._config.backtest_capital if self._config else ctx.portfolio_value
+        initial = ctx.extra.get("initial_capital", self._config.backtest_capital if self._config else ctx.portfolio_value)
         current = ctx.portfolio_value
         if current <= 0 or initial <= 0:
             return RiskVerdict(passed=True, check_name=self.name)
@@ -63,6 +63,7 @@ class GoldDailyLossCheck(RiskCheck):
                  data_store: Optional["GoldDataStore"] = None,
                  config: Optional["GoldSettings"] = None):
         self._max_loss = max_loss_pct * capital
+        self._max_loss_pct = max_loss_pct
         self._store = data_store or (GoldDataStore() if GoldDataStore else None)
         self._config = config or (GoldSettings() if GoldSettings else None)
         if self._config:
@@ -72,9 +73,10 @@ class GoldDailyLossCheck(RiskCheck):
         if signal is None:
             return RiskVerdict(passed=True, check_name=self.name)
         total_pnl = ctx.extra.get("daily_pnl", 0.0)
-        if total_pnl < -self._max_loss:
+        limit = self._max_loss_pct * ctx.extra["initial_capital"] if "initial_capital" in ctx.extra else self._max_loss
+        if total_pnl < -limit:
             return RiskVerdict(passed=False, level=RiskLevel.REJECT,
-                               reason=f"日内亏损 ¥{abs(total_pnl):.0f} > 限值 ¥{self._max_loss:.0f}",
+                               reason=f"日内亏损 ¥{abs(total_pnl):.0f} > 限值 ¥{limit:.0f}",
                                check_name=self.name)
         return RiskVerdict(passed=True, check_name=self.name)
 

@@ -58,6 +58,7 @@ export interface BacktestResult {
 }
 
 export interface AuroraBacktestResult {
+  warnings?: string[]
   total_return: number
   annual_return: number
   sharpe_ratio: number

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import date, datetime, time
 from math import isfinite
 from typing import TYPE_CHECKING, Any, Callable
+from zoneinfo import ZoneInfo
 
 from .signal import Direction, Order, OrderStatus, Fill, Position, Signal
 from .strategy import Strategy, StrategyContext
@@ -111,9 +113,13 @@ class SimExecutionEngine(ExecutionEngine):
         self._fills: list[Fill] = []
         self._capital = 0.0
         self._current_prices: dict[str, float] = {}
+        self._cost_model = None
 
     def set_capital(self, capital: float):
         self._capital = capital
+
+    def set_cost_model(self, cost_model):
+        self._cost_model = cost_model
 
     def deduct_cost(self, cost: float):
         self._capital -= cost
@@ -176,6 +182,12 @@ class SimExecutionEngine(ExecutionEngine):
                 continue
 
             price, slippage = self._slippage.apply(signal, bar)
+            fee = (self._cost_model.calc(signal, Fill(order_id=oid, price=round(price, 4), volume=vol))
+                   if self._cost_model and signal.direction == Direction.LONG else 0)
+            if signal.direction == Direction.LONG and round(price, 4) * vol + fee > self._capital + 1e-9:
+                order.status = OrderStatus.REJECTED
+                del self._pending[oid]
+                continue
             slippage *= vol / signal.volume
             fill = Fill(
                 order_id=oid, price=round(price, 4), volume=vol,
@@ -226,6 +238,7 @@ class SimExecutionEngine(ExecutionEngine):
 
 class T1ExecutionEngine(ExecutionEngine):
     """T+1 确认执行引擎（基金）— 持仓成本平均 + 持有天数跟踪 + 交易日志 + 权益追踪"""
+    handles_cost = True
 
     def __init__(self, confirmation_delay: int = 1,
                  confirmation_delays: dict[str, dict[str, int]] | None = None,
@@ -247,6 +260,9 @@ class T1ExecutionEngine(ExecutionEngine):
 
     def set_capital(self, capital: float):
         self._capital = capital
+
+    def set_cost_model(self, cost_model):
+        self._cost_model = cost_model
 
     def deduct_cost(self, cost: float):
         """从可用资金中扣除交易成本（申购/赎回/管理费）"""
@@ -430,7 +446,7 @@ class T1ExecutionEngine(ExecutionEngine):
 class FuturesExecutionEngine(ExecutionEngine):
     """期货执行引擎 — 保证金计算 + 平今区分 + ATR动态滑点 + 延迟成交 + 部分成交
 
-    旧 gold/backtest/engine.py BacktestStrategyContext 的完整移植。
+    统一处理黄金期货的保证金和成交。
     滑点嵌入成交价，手续费留给 cost_model。
     """
 
@@ -456,14 +472,23 @@ class FuturesExecutionEngine(ExecutionEngine):
         self._positions: dict[str, Position] = {}
         self._fills: list[Fill] = []
         self._capital: float = 0.0       # 可用资金（不含保证金）
+        self._cost_model = None
         self._bar_index: int = 0
         self._open_bars: dict[str, int] = {}   # symbol -> bar_index opened
+        self._open_lots: dict[str, list[list]] = {}
         self._current_prices: dict[str, float] = {}
         self._current_atr: float = 0.0
         self._trades: list[dict] = []
 
     def set_capital(self, capital: float):
         self._capital = capital
+
+    def set_cost_model(self, cost_model):
+        self._cost_model = cost_model
+
+    @property
+    def available_cash(self):
+        return self._capital
 
     def set_atr(self, atr: float):
         self._current_atr = atr
@@ -495,6 +520,9 @@ class FuturesExecutionEngine(ExecutionEngine):
     def get_order(self, order_id: str) -> Order | None:
         return self._orders.get(order_id)
 
+    def has_pending(self, symbol):
+        return any(entry["signal"].symbol == symbol for entry in self._pending)
+
     def get_position(self, symbol: str) -> Position | None:
         return self._positions.get(symbol)
 
@@ -504,25 +532,40 @@ class FuturesExecutionEngine(ExecutionEngine):
     def get_trades(self) -> list[dict]:
         return list(self._trades)
 
+    def position_metrics(self, symbol):
+        pos = self._positions[symbol]
+        price = self._current_prices.get(symbol, pos.avg_price)
+        margin = pos.avg_price * self._multiplier * pos.volume * self._margin_rate
+        direction = 1 if pos.direction == Direction.LONG else -1
+        return margin, direction * (price - pos.avg_price) * self._multiplier * pos.volume
+
     @property
     def portfolio_value(self) -> float:
         """总权益 = 可用资金 + 保证金总额 + 未实现盈亏"""
-        margin_total = 0.0
-        unrealized = 0.0
-        for sym, pos in self._positions.items():
-            price = self._current_prices.get(sym, pos.avg_price)
-            margin_total += pos.avg_price * self._multiplier * pos.volume * self._margin_rate
-            if pos.direction == Direction.LONG:
-                unrealized += (price - pos.avg_price) * self._multiplier * pos.volume
-            else:
-                unrealized += (pos.avg_price - price) * self._multiplier * pos.volume
-        return self._capital + margin_total + unrealized
+        return self._capital + sum(sum(self.position_metrics(symbol)) for symbol in self._positions)
 
     def _calc_slippage_per_lot(self) -> float:
         """单手滑点成本（元/手）"""
         if self._dynamic_slippage and self._current_atr > 0:
             return self._slippage_atr_ratio * self._current_atr * self._multiplier
         return self._fixed_slippage
+
+    @staticmethod
+    def _trading_day(bar):
+        supplied = getattr(bar, "extra", {}).get("trading_day")
+        if supplied is not None:
+            supplied = date.fromisoformat(supplied) if isinstance(supplied, str) else supplied
+            if type(supplied) is not date:
+                raise ValueError("期货交易日必须是日期")
+            return supplied
+        stamp = getattr(bar, "datetime", None)
+        if isinstance(stamp, datetime) and stamp.tzinfo is not None:
+            stamp = stamp.astimezone(ZoneInfo("Asia/Shanghai"))
+        timeframe = getattr(bar, "timeframe", "")
+        if isinstance(stamp, datetime) and (timeframe in ("d", "1d", "day") or
+                                            time(8, 45) <= stamp.time() <= time(15, 30)):
+            return stamp.date()
+        raise ValueError("期货行情缺少交易所交易日，夜盘必须提供 trading_day")
 
 
     def on_bar(self, bar: Bar) -> list[Fill]:
@@ -559,6 +602,8 @@ class FuturesExecutionEngine(ExecutionEngine):
                 order.status = OrderStatus.REJECTED
                 continue
 
+            trading_day = self._trading_day(bar)
+
             # 滑点计算 + 成交价
             slip_per_lot = self._calc_slippage_per_lot()
             slip_total = slip_per_lot * effective_vol
@@ -573,8 +618,10 @@ class FuturesExecutionEngine(ExecutionEngine):
             if signal.direction in (Direction.LONG, Direction.SHORT):
                 notional = fill_price * self._multiplier * effective_vol
                 margin = notional * self._margin_rate
+                fee = (self._cost_model.calc(signal, Fill(order_id=oid, price=round(fill_price, 4), volume=effective_vol))
+                       if self._cost_model else 0)
                 # ponytail: 预估总成本 = 保证金 + 滑点，手续费之后由 deduct_cost 补充扣除
-                if margin + slip_total > self._capital:
+                if margin + slip_total + fee > self._capital:
                     order.status = OrderStatus.REJECTED
                     continue
 
@@ -590,7 +637,8 @@ class FuturesExecutionEngine(ExecutionEngine):
                         symbol=signal.symbol, direction=signal.direction,
                         volume=effective_vol, avg_price=fill_price,
                     )
-                self._open_bars[signal.symbol] = self._bar_index
+                self._open_bars.setdefault(signal.symbol, self._bar_index)
+                self._open_lots.setdefault(signal.symbol, []).append([trading_day, effective_vol])
 
                 self._trades.append({
                     "type": "open", "symbol": signal.symbol,
@@ -607,8 +655,21 @@ class FuturesExecutionEngine(ExecutionEngine):
                     continue
 
                 effective_vol = min(effective_vol, pos.volume)
-                is_close_today = self._open_bars.get(signal.symbol) == self._bar_index
+                remaining_volume = effective_vol
+                today_volume = 0.0
+                lots = self._open_lots[signal.symbol]
+                # A logical close is split into older and same-day lots in FIFO order.
+                while remaining_volume > 1e-9:
+                    lot_day, lot_volume = lots[0]
+                    matched = min(remaining_volume, lot_volume)
+                    today_volume += matched if lot_day == trading_day else 0
+                    remaining_volume -= matched
+                    lots[0][1] -= matched
+                    if lots[0][1] <= 1e-9:
+                        lots.pop(0)
+                is_close_today = today_volume == effective_vol
                 signal.extra["is_close_today"] = is_close_today
+                signal.extra["close_today_volume"] = today_volume
                 open_bar = self._open_bars.get(signal.symbol, self._bar_index)
 
                 # PnL = (平仓价 - 开仓价) × 乘数 × 手数
@@ -626,6 +687,7 @@ class FuturesExecutionEngine(ExecutionEngine):
                 if pos.volume <= 0:
                     self._positions.pop(signal.symbol, None)
                     self._open_bars.pop(signal.symbol, None)
+                    self._open_lots.pop(signal.symbol, None)
 
                 self._trades.append({
                     "type": "close", "symbol": signal.symbol,
@@ -633,6 +695,7 @@ class FuturesExecutionEngine(ExecutionEngine):
                     "pnl": round(pnl, 2),
                     "slippage": round(slip_total, 2),
                     "is_close_today": is_close_today,
+                    "close_today_volume": today_volume,
                     "holding_bars": self._bar_index - open_bar,
                     "bar": self._bar_index,
                 })
@@ -736,6 +799,8 @@ class BacktestEngine:
         # 期货引擎初始化
         if hasattr(execution, 'set_capital'):
             execution.set_capital(self.config.initial_capital)
+        if hasattr(execution, 'set_cost_model'):
+            execution.set_cost_model(cost_model)
 
         ctx = StrategyContext(bus)
         # 策略可通过 ctx.execution 访问持仓等信息（配置策略调仓需要）
@@ -759,6 +824,7 @@ class BacktestEngine:
         _pending_signal_map: dict[str, Signal] = {}
 
         risk_ctx = RiskContext(portfolio_value=self.config.initial_capital)
+        risk_ctx.extra["initial_capital"] = self.config.initial_capital
         equity = self.config.initial_capital
         report = BacktestReport()
         report.equity_curve.append({"bar": 0, "equity": equity})
@@ -877,10 +943,11 @@ class BacktestEngine:
                     if orig_signal:
                         if hasattr(execution, 'get_holding_days'):
                             orig_signal.extra["holding_days"] = execution.get_holding_days(orig_signal.symbol)
-                        cost = cost_model.calc(orig_signal, fill)
+                        handles_cost = getattr(execution, "handles_cost", False)
+                        cost = fill.commission if handles_cost else cost_model.calc(orig_signal, fill)
                         fill.commission = cost
                         # 通知执行引擎扣除交易成本（有 deduct_cost 的引擎才扣）
-                        if hasattr(execution, 'deduct_cost'):
+                        if not handles_cost and hasattr(execution, 'deduct_cost'):
                             execution.deduct_cost(cost)
                         strategy.on_fill(fill.order_id, fill)
                         report.total_trades += 1

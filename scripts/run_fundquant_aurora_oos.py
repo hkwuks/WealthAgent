@@ -12,7 +12,6 @@ from typing import Callable
 
 from backend.api import fund_quant
 from backend.fund_quant.backtest.significance import SignificanceTester
-from backend.fund_quant.backtest.validation import walk_forward_validator
 
 
 DEFAULT_STRATEGIES = [
@@ -41,41 +40,13 @@ DEFAULT_VALIDATION = {
 }
 
 
-def _result_for_window(strategy_name: str, fund_codes: list[str], initial_capital: float) -> Callable[[dict], dict]:
-    def run_window(config: dict) -> dict:
-        backtest_id = fund_quant._run_backtest_sync({
-            **config,
-            "strategy_name": strategy_name,
-            "fund_codes": fund_codes,
-            "initial_capital": initial_capital,
-            "params": config.get("params", {}),
-        })
-        stored = fund_quant.get_backtest_result(backtest_id) or {}
-        result_json = stored.get("result_json")
-        if result_json:
-            try:
-                stored = {**stored, **json.loads(result_json)}
-            except (TypeError, json.JSONDecodeError):
-                pass
-        return {
-            "total_return": stored.get("total_return", 0),
-            "sharpe_ratio": stored.get("sharpe_ratio", 0),
-            "max_drawdown": stored.get("max_drawdown", 0),
-            "total_trades": stored.get("total_trades", 0),
-            "benchmark_return": stored.get("benchmark_return"),
-        }
-
-    return run_window
-
-
 def build_report(
     strategies: list[str],
     fund_codes: list[str],
     start_date: str,
     end_date: str,
     validation: dict,
-    validate: Callable = walk_forward_validator.validate,
-    run_window: Callable | None = None,
+    validate: Callable = fund_quant._run_fund_walk_forward,
     n_bootstrap: int = 500,
     initial_capital: float = 100000.0,
     benchmark: str | None = None,
@@ -83,8 +54,10 @@ def build_report(
     """Run each strategy and serialize strategy, benchmark, and excess-return OOS data."""
     results = []
     for strategy_name in strategies:
-        window_runner = run_window or _result_for_window(strategy_name, fund_codes, initial_capital)
-        result = validate(window_runner, fund_codes, start_date, end_date, validation, benchmark)
+        request = fund_quant.WalkForwardRequest(strategy_name=strategy_name, fund_codes=fund_codes,
+            start_date=start_date, end_date=end_date, initial_capital=initial_capital,
+            validation=validation, benchmark=benchmark)
+        result = validate(request)
         windows = result.get("windows", [])
         excess_returns = [
             window["excess_return"]
@@ -92,7 +65,8 @@ def build_report(
             if isinstance(window.get("excess_return"), (int, float))
         ]
         significance = None
-        if len(excess_returns) >= 2:
+        independent = validation.get("step_size_days", 21) >= validation.get("test_window_days", 126)
+        if len(excess_returns) >= 2 and independent:
             significance = asdict(SignificanceTester().test(
                 excess_returns, n_bootstrap=n_bootstrap, seed=42,
             ))
@@ -102,6 +76,7 @@ def build_report(
             "windows": windows,
             "significance_excess": significance,
             "n_excess_windows": len(excess_returns),
+            "warning": result.get("warning"),
         })
 
     return {
@@ -109,7 +84,7 @@ def build_report(
         "period": [start_date, end_date],
         "fund_codes": fund_codes,
         "validation": validation,
-        "benchmark": benchmark or "fund_pool_equal_weight",
+        "benchmark": benchmark,
         "results": results,
     }
 

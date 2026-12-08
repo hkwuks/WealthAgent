@@ -1,6 +1,7 @@
 """FundQuant 数据采集器 - AkShare/东方财富接口封装（含重试机制）"""
 
 import asyncio
+import re
 import time
 from datetime import date, datetime, timedelta
 from typing import Optional, List, Dict, Callable, Any
@@ -212,61 +213,21 @@ class FundDataCollector:
 
     # ── 分红数据采集 ──
 
-    async def fetch_dividend_history(self, fund_code: str) -> List[dict]:
-        """采集基金分红历史
-
-        Returns:
-            [{date, dividend_per_share, ...}]
-        """
-        return await self._with_retry(self._fetch_dividend_impl, fund_code)
-
-    def _fetch_dividend_impl(self, fund_code: str) -> List[dict]:
+    async def fetch_dividend_history(self, fund_code: str, start_date: str, end_date: str) -> List[dict]:
+        """Fetch dated public distributions; unverified dates must not be treated as broker events."""
+        if not isinstance(fund_code, str) or not re.fullmatch(r"[0-9]{6}", fund_code):
+            raise DataCollectionError("基金代码必须是六位数字")
         try:
-            import akshare as ak
-            # 基金分红数据
-            df = ak.fund_dividend_em(symbol=fund_code)
-            if df is None or df.empty:
-                return []
+            start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+        except (TypeError, ValueError) as error:
+            raise DataCollectionError("分红查询需要有效的起止日期", fund_code) from error
+        if start > end or end.year - start.year > 30:
+            raise DataCollectionError("分红查询日期范围无效", fund_code)
+        return await self._with_retry(self._fetch_dividend_impl, fund_code, start_date, end_date)
 
-            results = []
-            date_col = None
-            for col in ["除权日", "红利发放日", "公告日", "登记日"]:
-                if col in df.columns:
-                    date_col = col
-                    break
-
-            if not date_col:
-                return []
-
-            for _, row in df.iterrows():
-                d_str = str(row.get(date_col, ""))
-                if not d_str:
-                    continue
-                try:
-                    div_date = datetime.strptime(d_str[:10], "%Y-%m-%d").date()
-                except ValueError:
-                    continue
-
-                dividend_per_share = 0.0
-                for col in ["每份分红", "分红金额", "派息"]:
-                    val = row.get(col)
-                    if val:
-                        try:
-                            dividend_per_share = float(val)
-                            break
-                        except (ValueError, TypeError):
-                            continue
-
-                results.append({
-                    "fund_code": fund_code,
-                    "date": div_date.isoformat(),
-                    "dividend_per_share": dividend_per_share,
-                    "announce_date": str(row.get("公告日", d_str))[:10] if "公告日" in row else d_str[:10],
-                })
-            return results
-        except Exception as e:
-            logger.debug(f"分红采集失败: {fund_code}: {e}")
-            return []
+    def _fetch_dividend_impl(self, fund_code: str, start_date: str, end_date: str) -> List[dict]:
+        from .dividend_source import fetch_dividends
+        return fetch_dividends(fund_code, start_date, end_date)
 
     # ── 基金元数据采集 ──
 
