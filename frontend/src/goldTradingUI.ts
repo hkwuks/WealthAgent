@@ -1169,7 +1169,7 @@ export class GoldTradingUI {
         toast.error('回测失败')
       }
     } catch (e) {
-      toast.error('回测出错')
+      toast.error(e instanceof Error ? e.message : '回测出错')
     } finally {
       this.isWorking = false
       if (btn) { btn.disabled = false; btn.textContent = '运行回测' }
@@ -1184,11 +1184,12 @@ export class GoldTradingUI {
     const risk = data.report?.risk || {}
     const trades = data.report?.trades || {}
     const cost = data.report?.cost || {}
-    const ret = perf.total_return ?? 0
-    const retClass = ret >= 0 ? 'positive' : 'negative'
+    const ret = perf.total_return
+    const retClass = ret == null ? '' : ret >= 0 ? 'positive' : 'negative'
 
     container.innerHTML = `
       <div class="bt-report ${retClass}">
+        ${data.method === 'walk_forward' ? '<p>滚动窗口从空仓开始，预热只用于指标；连续账户收益、回撤和成本暂不可用。</p>' : ''}
         <div class="bt-metrics">
           <div class="bt-metric"><span class="bt-label">总收益率</span><span class="bt-value ${retClass}">${formatPct(ret)}</span></div>
           <div class="bt-metric"><span class="bt-label">年化收益</span><span class="bt-value">${formatPct(perf.annualized_return)}</span></div>
@@ -1198,10 +1199,10 @@ export class GoldTradingUI {
           <div class="bt-metric"><span class="bt-label">胜率</span><span class="bt-value">${formatPct(perf.win_rate)}</span></div>
           <div class="bt-metric"><span class="bt-label">盈亏比</span><span class="bt-value">${perf.profit_factor?.toFixed(2) ?? '--'}</span></div>
           <div class="bt-metric"><span class="bt-label">最大回撤</span><span class="bt-value negative">${formatPct(risk.max_drawdown)}</span></div>
-          <div class="bt-metric"><span class="bt-label">VaR(95%)</span><span class="bt-value">¥${fmtNum(risk.var_95 ?? 0)}</span></div>
-          <div class="bt-metric"><span class="bt-label">CVaR(95%)</span><span class="bt-value">¥${fmtNum(risk.cvar_95 ?? 0)}</span></div>
+          <div class="bt-metric"><span class="bt-label">VaR(95%)</span><span class="bt-value">¥${fmtNum(risk.var_95)}</span></div>
+          <div class="bt-metric"><span class="bt-label">CVaR(95%)</span><span class="bt-value">¥${fmtNum(risk.cvar_95)}</span></div>
           <div class="bt-metric"><span class="bt-label">波动率</span><span class="bt-value">${formatPct(risk.volatility)}</span></div>
-          <div class="bt-metric"><span class="bt-label">交易次数</span><span class="bt-value">${trades.total_count ?? 0}</span></div>
+          <div class="bt-metric"><span class="bt-label">交易次数</span><span class="bt-value">${trades.total_count ?? '--'}</span></div>
           <div class="bt-metric"><span class="bt-label">净盈亏</span><span class="bt-value">¥${fmtNum(cost.net_pnl)}</span></div>
           <div class="bt-metric"><span class="bt-label">手续费</span><span class="bt-value">¥${fmtNum(cost.total_commission)}</span></div>
           <div class="bt-metric"><span class="bt-label">滑点成本</span><span class="bt-value">¥${fmtNum(cost.total_slippage)}</span></div>

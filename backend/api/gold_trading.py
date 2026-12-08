@@ -139,7 +139,8 @@ def _aurora_backtest(strategy_name: str, bars: list, capital: float,
         "report": report_data,
         "trades": trades[-100:],
         "signals": [{"strategy": strategy_name, "direction": s.direction.value, "price": s.price,
-                      "volume": s.volume, "stop_loss": s.stop_loss, "reason": s.reason}
+                      "volume": s.volume, "stop_loss": s.stop_loss, "reason": s.reason,
+                      "created_at": s.created_at.isoformat() if s.created_at else None}
                      for s in signals],
     }
 
@@ -227,28 +228,21 @@ async def run_backtest(req: BacktestRequest):
         )
         try:
             wf_result = await asyncio.to_thread(validator.run, core_bars, _wf_engine_factory, 60)
+        except NotImplementedError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from e
         except Exception as e:
             logger.error(f"WF backtest failed: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
-        # 合并各窗口权益曲线用于估算总收益
-        all_equity = [req.capital]
-        for w in wf_result["windows"]:
-            test_ret = w["test_return"]
-            if test_ret != 0:
-                all_equity.append(all_equity[-1] * (1 + test_ret))
-        full_equity = all_equity[1:] if len(all_equity) > 1 else [0]
-        total_return = (full_equity[-1] / req.capital - 1) if full_equity else 0
+        if not wf_result["windows"]:
+            raise HTTPException(status_code=400, detail="滚动验证区间不足，无法生成有效窗口")
 
+        # Independent windows do not provide a continuous account or trade-level costs.
         wf_report = {
-            "performance": {
-                "total_return": round(total_return * 100, 2),
-                "sharpe_ratio": round(wf_result.get("avg_test_return", 0) / max(wf_result.get("std_test_return", 0.01), 0.01), 2),
-                "win_rate": round(wf_result.get("positive_window_ratio", 0), 2),
-            },
-            "risk": {"max_drawdown": 0},
-            "trades": {"total_count": wf_result.get("total_test_trades", 0)},
-            "cost": {"total_commission": 0, "total_slippage": 0, "net_pnl": 0, "gross_pnl": 0},
+            "performance": {"total_return": None, "sharpe_ratio": None, "win_rate": None},
+            "risk": {"max_drawdown": None},
+            "trades": {"total_count": None},
+            "cost": {"total_commission": None, "total_slippage": None, "net_pnl": None, "gross_pnl": None},
             "meta": {"capital": req.capital, "start_date": str(bars[0].datetime)[:10] if bars else "",
                      "end_date": str(bars[-1].datetime)[:10] if bars else "", "total_days": len(bars), "risk_free_rate": 0.025},
         }
@@ -496,9 +490,12 @@ async def walk_forward_backtest(
         train_window=train_window, test_window=test_window,
         embargo_days=embargo_days,
     )
-    result = await asyncio.to_thread(
-        validator.run, core_bars, _wf_engine_factory, warmup_bars,
-    )
+    try:
+        result = await asyncio.to_thread(
+            validator.run, core_bars, _wf_engine_factory, warmup_bars,
+        )
+    except (NotImplementedError, ValueError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     return {"success": True, "data": result}
 
 
@@ -512,23 +509,9 @@ async def cpcv_backtest(
     capital: float = Query(1_000_000, ge=10_000),
     warmup_bars: int = Query(60, ge=0, le=200),
 ):
-    """CPCV (Combinatorial Purged Cross-Validation) 回测 + PBO (AuroraCore 引擎)"""
-    bars = await gateway.get_bars("AU0", period="d")
-    if not bars or len(bars) < 200:
-        raise HTTPException(status_code=400, detail=f"K线数据不足 {len(bars or [])} 根")
-    core_bars = _bars_to_core(bars)
-
-    def _cpcv_engine_factory(bar_slice):
-        return _create_engine(strategy_name, bar_slice, capital)
-
+    """CPCV is unavailable until temporal isolation and PBO are implemented."""
     from backend.core.validation import CPCVValidator
-    validator = CPCVValidator(n_splits=n_splits, test_size=test_size)
-    result = await asyncio.to_thread(
-        validator.run, core_bars, _cpcv_engine_factory, warmup_bars,
-    )
-    return {"success": True, "data": result}
-
-    return {"success": True, "data": result}
+    raise HTTPException(status_code=503, detail=CPCVValidator.unavailable_reason)
 
 
 # ===== Triple-Barrier 标注 =====
@@ -689,7 +672,7 @@ async def generate_signal(
     signal_dicts = result.get("signals", [])
     current_price = bars[-1].close
 
-    if not signal_dicts:
+    if not signal_dicts or signal_dicts[-1].get("created_at") != bars[-1].datetime.isoformat():
         return {
             "success": True,
             "data": {

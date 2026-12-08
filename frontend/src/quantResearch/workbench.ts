@@ -11,7 +11,7 @@ type Saved = {
   rules: Record<string, Omit<Preset, 'id'>>; settings: Record<string, number>
 }
 type Method = Choice & { mode: 'daily' | 'archive' | 'requires_data'; missing: string[] }
-type Track = { id: string; strategy: string; label?: string; status: string; live_status: string; last_day?: string; error?: string; symbols?: string[] }
+type Track = { id: string; strategy: string; label?: string; status: string; live_status: string; last_day?: string; error?: string; symbols?: string[]; after?: string; settings?: Record<string, number> }
 type Result = {
   label?: string; equity: number; max_drawdown: number; cost: number; difference?: number
   profit?: number; invested?: number; available_cash?: number; weight_error_pp?: number
@@ -23,14 +23,14 @@ type Result = {
 }
 type Report = {
   id: string; kind: 'portfolio' | 'method'; start?: string; end?: string; strategy?: string
-  results?: Record<string, Result>; stress?: Record<string, Result>; result?: Record<string, unknown>
+  results?: Record<string, Result>; stress_15?: Record<string, Result>; stress?: Record<string, Result>; result?: Record<string, unknown>
   annual?: Array<{ year: number; sessions: number; results: Record<string, Result> }>
-  coverage?: Record<string, { first: string; last: string; source: string; action_days: number }>
+  coverage?: Record<string, { first: string; last: string; source: string; action_days: number; has_adjusted: boolean }>
 }
 type Catalog = {
   strategies: Preset[]
   methods: Method[]
-  reports: Array<Choice & { kind: Report['kind'] }>
+  reports: Array<Choice & { kind: Report['kind']; symbols: string[] }>
   tracks: Track[]
   saved_strategies: Saved[]
   condition_factors: FactorChoice[]
@@ -38,7 +38,7 @@ type Catalog = {
 
 const cash = (value: number) => value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const percentage = (value: number) => `${(100 * value).toFixed(2)}%`
-const goldEtfs = new Set(['518880', '518800', '159934'])
+const goldEtfs = new Set(['518880', '518800', '159934', '159937', '518850', '518860'])
 const goldOnly = (weights: Record<string, number>) => {
   const codes = Object.entries(weights).filter(([, weight]) => weight > 0).map(([code]) => code)
   return codes.length > 0 && codes.every(code => goldEtfs.has(code))
@@ -153,7 +153,8 @@ export class StrategyWorkbench {
         this.catalog.strategies = this.catalog.strategies.filter(item => goldOnly(item.weights))
         this.catalog.saved_strategies = this.catalog.saved_strategies.filter(item =>
           Object.values(item.rules).every(rule => goldOnly(rule.weights)))
-        this.catalog.reports = []
+        this.catalog.reports = this.catalog.reports.filter(item =>
+          item.kind === 'portfolio' && item.symbols.length > 0 && item.symbols.every(code => goldEtfs.has(code)))
         this.catalog.tracks = this.catalog.tracks.filter(item =>
           item.symbols?.length && item.symbols.every(code => goldEtfs.has(code)))
       }
@@ -377,6 +378,7 @@ export class StrategyWorkbench {
     this.status.textContent = report.results ? `${report.start} 至 ${report.end} · 费后结果` : '研究已完成，报告已保存。'
     if (report.results) {
       this.addResults(report.results, '常规费率')
+      if (report.stress_15) this.addResults(report.stress_15, '费用 1.5 倍')
       if (report.stress) this.addResults(report.stress, '费用翻倍')
       const strategy = report.results[report.strategy!]
       this.details('逐日权益', strategy.curve.map(row => [row.date, cash(row.equity)]), ['日期', '费后权益'])
@@ -385,12 +387,13 @@ export class StrategyWorkbench {
       this.details('未成交记录', strategy.blocked.map(row => [
         row.day, row.symbol, statusLabels[row.reason] ?? row.reason,
       ]), ['交易日', '证券', '原因'])
-      this.details('分年费后结果', (report.annual ?? []).flatMap(row => Object.entries(row.results).map(([key, value]) => [
+      this.details('分年独立回测（每年重新投入本金）', (report.annual ?? []).flatMap(row => Object.entries(row.results).map(([key, value]) => [
         String(row.year), String(row.sessions), report.results?.[key]?.label ?? key, cash(value.equity), percentage(value.max_drawdown),
       ])), ['年份', '交易日数', '策略', '费后权益', '最大回撤'])
+      this.status.textContent += ' · 未提供复权价格或公司行为数据时，长期收益可能失真；事件数量不代表已核实无其他事件。'
       this.details('行情覆盖', Object.entries(report.coverage ?? {}).map(([key, row]) => [
-        key, row.first, row.last, row.source, String(row.action_days),
-      ]), ['证券', '首日', '末日', '来源', '公司行为日数'])
+        key, row.first, row.last, row.source, row.has_adjusted ? '有' : '未提供', String(row.action_days),
+      ]), ['证券', '首日', '末日', '来源', '复权价格', '已记录公司行为日数'])
     } else if (report.result) {
       this.addText('h3', String(report.result.analysis ?? '研究结果'))
       const pre = document.createElement('pre')
@@ -405,6 +408,9 @@ export class StrategyWorkbench {
     this.result.replaceChildren()
     this.status.textContent = [statusLabels[track.live_status] ?? track.live_status, track.last_day, track.error, '实际投入 0 元']
       .filter(Boolean).join(' · ')
+    if (track.settings) {
+      this.status.textContent += ` · 冻结日 ${track.after} · 模拟佣金 ${percentage(track.settings.commission)}，最低 ${cash(track.settings.minimum_fee)} 元，单边滑点 ${percentage(track.settings.slippage)}`
+    }
     this.addResults(track.results, '零投入纸面结果')
     const strategy = track.results[track.strategy]
     const pending = strategy.pending

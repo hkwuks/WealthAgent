@@ -31,11 +31,13 @@ class MeanReversionStrategy(StrategyBase):
         self._position: int = 0
         self._entry_price: float = 0
 
-    def on_bar(self, bar: GoldBarData):
+    def on_warmup_bar(self, bar: GoldBarData):
         self._bars.append(bar)
         if len(self._bars) > self.boll_period + 20:
             self._bars = self._bars[-(self.boll_period + 20):]
 
+    def on_bar(self, bar: GoldBarData):
+        self.on_warmup_bar(bar)
         bb_upper, bb_middle, bb_lower = self._calc_bollinger()
         rsi = self._calc_rsi()
         atr = self._calc_atr()

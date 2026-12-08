@@ -69,6 +69,9 @@ class StrategyBase(ABC):
     def on_bar(self, bar: GoldBarData):
         ...
 
+    def on_warmup_bar(self, bar: GoldBarData):
+        raise NotImplementedError(f"策略 {self.strategy_name} 未实现无交易预热")
+
     def emit_signal(self, direction: SignalDirection, symbol: str,
                     price: float, volume: int = 1,
                     stop_loss: float = None, take_profit: float = None,

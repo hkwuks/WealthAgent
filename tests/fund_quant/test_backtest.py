@@ -118,7 +118,7 @@ class TestBacktestEngine:
             def __init__(self, bars):
                 self.bars = bars
 
-            def run(self):
+            def run(self, *, warmup_bars=0):
                 equity = [100.0]
                 for bar in self.bars:
                     equity.append(equity[-1] * (2 if bar < 3 else 1))
@@ -143,7 +143,7 @@ class TestBacktestEngine:
             def __init__(self, bars):
                 self.bars = bars
 
-            def run(self):
+            def run(self, *, warmup_bars=0):
                 return SimpleNamespace(
                     total_return=0.0,
                     total_trades=0,

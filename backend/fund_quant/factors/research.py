@@ -211,9 +211,11 @@ class ResearchService:
     def workbench_reports(self):
         with self._connect() as con:
             rows = con.execute("""SELECT id, COALESCE(json_extract(data, '$.strategy'),
-                json_extract(data, '$.method.label')), json_extract(data, '$.kind') FROM reports
+                json_extract(data, '$.method.label')), json_extract(data, '$.kind'),
+                json_extract(data, '$.settings.symbols') FROM reports
                 WHERE json_extract(data, '$.kind') IN ('portfolio', 'method') ORDER BY rowid DESC""")
-            return [dict(id=key, label=label, kind=kind) for key, label, kind in rows]
+            return [dict(id=key, label=label, kind=kind, symbols=json.loads(symbols) if symbols else [])
+                    for key, label, kind, symbols in rows]
 
     @staticmethod
     def _parameters(raw):
@@ -228,6 +230,7 @@ class ResearchService:
         defaults = {
             "vol_300": ["full_300", "half_300"], "vol_500": ["full_500", "half_500"],
             "vol_gold": ["hold_gold", "fixed_gold"],
+            "trend_gold": ["hold_gold"], "trend_vol_gold": ["hold_gold", "trend_gold"],
             "dividend_low_vol": ["stock_bond_gold", "dividend"],
             "dividend_low_vol_trend": ["stock_bond_gold", "dividend_low_vol"],
         }
@@ -244,6 +247,10 @@ class ResearchService:
                 raise ValueError("月投策略与对照必须采用相同的入金")
             same_cash = dict(weights=preset.weights, monthly_contribution=preset.monthly_contribution,
                              cash_threshold=preset.cash_threshold) if preset.cash_mode else None
+            symbols = [symbol for symbol, weight in preset.weights.items() if weight > 0]
+            if key in ("hold_gold", "fixed_gold", "trend_gold") and len(symbols) == 1 and symbols[0] in portfolios.GOLD_ETFS:
+                weight = next(iter(portfolios.PRESETS[key].weights.values()))
+                same_cash = {"weights": {symbols[0]: weight}}
             rules[key] = portfolios.resolve(key, same_cash)
         return rules
 
@@ -273,8 +280,9 @@ class ResearchService:
         results = compare_rules(days, config)
         if not any(fill["side"] == "buy" for fill in results[name]["fills"]):
             raise ValueError("区间内没有可执行买入，请检查预热数据、资金或交易限制")
-        stress_config = {**config, **{field: config[field] * 2 for field in ("commission", "minimum_fee", "slippage")}}
-        stress = compare_rules(days, stress_config)
+        cost_fields = ("commission", "minimum_fee", "slippage")
+        stress_15 = compare_rules(days, {**config, **{field: config[field] * 1.5 for field in cost_fields}})
+        stress = compare_rules(days, {**config, **{field: config[field] * 2 for field in cost_fields}})
         annual = []
         for year in sorted({day.year for day in days}):
             window = [day for day in days if day.year == year]
@@ -286,7 +294,8 @@ class ResearchService:
         return self._save_report(dict(id=uuid4().hex, kind="portfolio", strategy=name, settings=config,
                                       rules={key: asdict(rule) for key, rule in rules.items()},
                                       start=days[0].date().isoformat(), end=days[-1].date().isoformat(),
-                                      coverage=self._coverage(market), results=results, stress=stress, annual=annual,
+                                      coverage=self._coverage(market), results=results, stress_15=stress_15,
+                                      stress=stress, annual=annual,
                                       status="verified", actual_cash=0))
 
     def discover(self, raw):
