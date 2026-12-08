@@ -75,12 +75,12 @@ class TestFundQuantAPI:
     def test_walk_forward_endpoint(self, client, monkeypatch):
         captured = {}
 
-        def validate(*args, **kwargs):
-            captured["benchmark"] = args[-1]
+        def validate(req):
+            captured["benchmark"] = req.benchmark
             return {"method": "walk_forward", "summary": {"valid_windows": 1}}
 
         monkeypatch.setattr(
-            "backend.fund_quant.backtest.validation.walk_forward_validator.validate",
+            "backend.api.fund_quant._run_fund_walk_forward",
             validate,
         )
         res = client.post("/api/fund-quant/backtest/walk-forward", json={

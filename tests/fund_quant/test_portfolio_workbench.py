@@ -62,8 +62,10 @@ def test_paper_and_history_use_same_month_boundary_without_duplicate_orders():
     full = run_portfolio(market, config, rule, sessions, frozen=asof)
     cut = sessions.index(pd.Timestamp("2025-01-31")) + 1
     partial = prices(["510300"], "2025-01-31")
-    state = run_portfolio(partial, config, rule, sessions[:cut], account=new_account(50000), frozen=asof)
-    assert state["pending"] is None
+    following = {day: market.calendar[market.calendar.index(day) + 1] for day in sessions[:cut]}
+    state = run_portfolio(partial, config, rule, sessions[:cut], account=new_account(50000), frozen=asof,
+                          next_sessions=following)
+    assert state["pending"]["signal"] == "2025-01-31"
     run_portfolio(market, config, rule, sessions[cut:], account=state, frozen=asof)
     assert state == full
     run_portfolio(market, config, rule, [], account=state, frozen=asof)
@@ -75,7 +77,8 @@ def test_workbench_api_reopens_report_and_freezes_paper(tmp_path, monkeypatch):
 
     now = [datetime(2025, 3, 4, 16, tzinfo=EXCHANGE_TZ)]
     service = ResearchService(tmp_path / "test.sqlite", loader=lambda s, **kwargs: prices(s),
-                              clock=lambda: now[0], methods=ResearchMethods(tmp_path))
+                              clock=lambda: now[0], methods=ResearchMethods(tmp_path),
+                              calendar_loader=lambda day, **kwargs: (pd.Timestamp(day) + pd.offsets.BDay()).date())
     monkeypatch.setattr(factor_research, "service", lambda: service)
     client = TestClient(app)
     prefix = "/api/fund-quant/factor-research"

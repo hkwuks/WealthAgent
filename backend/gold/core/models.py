@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from datetime import datetime
+from datetime import date, datetime
 from enum import Enum
 from typing import Optional
 
@@ -25,6 +25,7 @@ class GoldBarData(BaseModel):
     exchange: str = "SHFE"
     period: str = "1m"
     datetime: datetime
+    trading_day: Optional[date] = None
     open: float
     high: float
     low: float

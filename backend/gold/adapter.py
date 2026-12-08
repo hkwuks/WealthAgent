@@ -16,10 +16,10 @@ from backend.core import (
 class FuturesCostModel(CostModel):
     """期货手续费模型 — 区分开/平/平今
 
-    开仓10元/手，平仓10元/手，平今免费（SHFE AU）。
+    默认费率为模拟假设，应按合约和交易日配置实际费率。
     滑点由 FuturesExecutionEngine 独立处理，此处只算手续费。
 
-    平今判定：通过 signal.extra["is_close_today"] 传递（由 FuturesExecutionEngine 设置）。
+    平今数量通过 signal.extra["close_today_volume"] 传递（由 FuturesExecutionEngine 设置）。
     """
 
     def __init__(self, open_commission: float = 10.0,
@@ -34,18 +34,32 @@ class FuturesCostModel(CostModel):
 
         开仓: open_commission × volume
         平仓: close_commission × volume（默认）
-        平今: close_today_commission × volume（signal.extra.is_close_today=True 时）
+        混合平仓按平今、平昨的数量分别计算。
         """
         vol = fill.volume
         if signal.direction in (Direction.LONG, Direction.SHORT):
             return round(self._open * vol, 4)
 
-        is_close_today = signal.extra.get("is_close_today", False)
-        rate = self._close_today if is_close_today else self._close
-        return round(rate * vol, 4)
+        today = signal.extra["close_today_volume"]
+        if not 0 <= today <= vol:
+            raise ValueError("平今数量无效")
+        return round(self._close_today * today + self._close * (vol - today), 4)
 
 
 # ── 旧策略通用包装器 ──
+
+def _sync_gold_position(strategy, ctx, symbol):
+    execution = getattr(ctx, "execution", None)
+    if execution is None:
+        return False
+    if execution.has_pending(symbol):
+        return True
+    position = execution.get_position(symbol)
+    if hasattr(strategy, "_position"):
+        strategy._position = 0 if position is None else (1 if position.direction == Direction.LONG else -1)
+    if hasattr(strategy, "_entry_price"):
+        strategy._entry_price = position.avg_price if position is not None else 0
+    return False
 
 class GoldStrategyAdapter(Strategy):
     """桥接 AuroraCore → 旧 StrategyBase 接口
@@ -62,15 +76,46 @@ class GoldStrategyAdapter(Strategy):
     def on_init(self, ctx):
         super().on_init(ctx)
         if self._old and hasattr(self._old, 'on_init'):
-            self._old.on_init(None)
+            unknown = self.params.keys() - self._old.default_params.keys()
+            if unknown:
+                raise ValueError(f"策略不支持的参数: {', '.join(sorted(unknown))}")
+            for key, value in self.params.items():
+                setattr(self._old, key, value)
+            self._old.set_context(self)
+            self._old.on_init(self)
+
+    @property
+    def mode(self):
+        return self.ctx.mode
+
+    def on_signal(self, signal):
+        # Signals are forwarded after each bar so the engine remains their only executor.
+        pass
+
+    def get_position(self, symbol):
+        from backend.gold.core.models import GoldPosition
+        position = self.ctx.execution.get_position(symbol)
+        if position is None:
+            return None
+        margin, unrealized = self.ctx.execution.position_metrics(symbol)
+        return GoldPosition(symbol=position.symbol, direction=position.direction.value,
+                            volume=position.volume, avg_price=position.avg_price,
+                            margin=margin, unrealized_pnl=unrealized)
+
+    def get_balance(self):
+        return self.ctx.execution.available_cash
 
     def on_data(self, data):
         """AuroraCore on_data → 转成 GoldBarData → 调旧策略 on_bar"""
         if self._old is None:
             return
+        pending = _sync_gold_position(self._old, self.ctx, data.symbol)
         gbd = _bar_to_goldbar(data)
         self._prev_signal_count = len(self._old._signals)
         self._old.on_bar(gbd)
+        if pending:
+            del self._old._signals[self._prev_signal_count:]
+            return
         self._emit_new_signals(data.datetime)
 
     def on_warmup_data(self, data):
@@ -99,6 +144,7 @@ def _bar_to_goldbar(bar) -> Optional[object]:
             exchange=getattr(bar, "exchange", "SHFE"),
             period=getattr(bar, "timeframe", "d"),
             datetime=bar.datetime,
+            trading_day=getattr(bar, "extra", {}).get("trading_day"),
             open=float(bar.open), high=float(bar.high),
             low=float(bar.low), close=float(bar.close),
             volume=float(getattr(bar, "volume", 0)),
@@ -269,6 +315,9 @@ class AdaptedTrendFollowing(Strategy):
             self._bars = self._bars[-max_period:]
 
     def on_data(self, bar: Bar):
+        if _sync_gold_position(self, self.ctx, bar.symbol):
+            self.on_warmup_data(bar)
+            return
         self.on_warmup_data(bar)
         if len(self._bars) < max(self.params.get("ma_periods", [60])):
             return

@@ -15,7 +15,8 @@ def _load_runner():
 def test_build_report_keeps_benchmark_and_excess_significance():
     runner = _load_runner()
 
-    def validate(_run_window, _codes, _start, _end, _validation, _benchmark=None):
+    def validate(request):
+        assert request.benchmark == "csi300"
         return {
             "summary": {"avg_excess_return": 0.015},
             "windows": [
@@ -31,7 +32,6 @@ def test_build_report_keeps_benchmark_and_excess_significance():
         end_date="2024-12-31",
         validation={"test_window_days": 1},
         validate=validate,
-        run_window=lambda _config: {},
         n_bootstrap=20,
         benchmark="csi300",
     )

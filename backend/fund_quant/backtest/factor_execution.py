@@ -5,6 +5,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from math import ceil, floor, isfinite
 
 from backend.core.backtest import BacktestEngine
+from backend.core.target_execution import trade_targets
 from backend.core.strategy import TargetWeights
 from ..factors.research_data import asset_type
 
@@ -76,96 +77,6 @@ def _apply_actions(account, stamp, rows):
         account["cash"] = round(account["cash"] + receivables.pop(day), 2)
 
 
-def _trade(account, day, rows, references, config):
-    pending = account["pending"]
-    targets = pending["weights"]
-    retry: set[str] = set()
-    retry_targets = config.get("retry_targets", False)
-    active = set(pending["sales"]) if pending["attempts"] else set(rows) - set(pending.get("preserve", ()))
-    adjusted = {symbol: (value - row["dividend"]) / row["split"]
-                for symbol, row in rows.items() if row is not None and (value := references.get(symbol)) is not None}
-    sizing = {}
-    for symbol, row in rows.items():
-        if row is not None:
-            reference = adjusted.get(symbol, row["open"]) if config.get("reference_sizing") else row["open"]
-            sizing[symbol] = reference if reference > 0 else row["open"]
-        elif symbol in account["marked"]:
-            sizing[symbol] = account["marked"][symbol]
-    accrued = sum(account.get("dividend_receivables", {}).values()) if config.get("reference_sizing") else 0
-    value = account["cash"] + accrued + sum(units * sizing[symbol] for symbol, units in account["positions"].items())
-    lot_sizes = {symbol: 200 if symbol.startswith("688") else 100 for symbol in rows}
-    desired = {}
-    for symbol, row in rows.items():
-        lot = lot_sizes[symbol]
-        units = account["positions"].get(symbol, 0)
-        weight = targets.get(symbol, 0)
-        if symbol not in active:
-            desired[symbol] = units
-            continue
-        if row is None:
-            if units or weight:
-                account["blocked"].append(dict(day=day, signal=pending["signal"], symbol=symbol, reason="missing_bar"))
-            if (units and not weight) or (retry_targets and (units or weight)):
-                retry.add(symbol)
-            desired[symbol] = units
-        else:
-            desired[symbol] = floor(value * weight / sizing[symbol] / lot) * lot
-
-    for sell in (True, False):
-        for symbol, row in rows.items():
-            before = account["positions"].get(symbol, 0)
-            if not sell and pending["attempts"] and not retry_targets:
-                continue
-            quantity = before - desired[symbol] if sell else desired[symbol] - before
-            if sell and config.get("reference_sizing") and desired[symbol]:
-                lot = lot_sizes[symbol]
-                quantity = quantity // lot * lot
-            if quantity <= 0:
-                continue
-            ref = adjusted.get(symbol)
-            if row.get("tradestatus") == 0:
-                reason = "suspended"
-            elif row["volume"] <= 0:
-                reason = "zero_volume"
-            elif _venue_limit(symbol, row, ref, sell, dated_etf_limits=config.get("dated_etf_limits", False)):
-                reason = "price_limit_or_guard"
-            else:
-                reason = None
-            if reason:
-                account["blocked"].append(dict(day=day, signal=pending["signal"], symbol=symbol, reason=reason))
-                if sell or retry_targets:
-                    retry.add(symbol)
-                continue
-            price = row["open"] * (1 - config["slippage"] if sell else 1 + config["slippage"])
-            amount = round(quantity * price, 2)
-            fee = order_fee(symbol, day, amount, sell, config)
-            if not sell:
-                lot = lot_sizes[symbol]
-                quantity = min(quantity // lot, floor(account["cash"] / price / lot)) * lot
-                while quantity > 0:
-                    amount = round(quantity * price, 2)
-                    fee = order_fee(symbol, day, amount, False, config)
-                    if amount + fee <= account["cash"]:
-                        break
-                    quantity -= lot
-                if not quantity:
-                    account["blocked"].append(dict(day=day, signal=pending["signal"], symbol=symbol,
-                                                   reason="cash_or_lot"))
-                    continue
-            cash_change = amount - fee if sell else -amount - fee
-            account["cash"] = round(account["cash"] + cash_change, 2)
-            remaining = before - quantity if sell else before + quantity
-            if remaining:
-                account["positions"][symbol] = remaining
-            else:
-                account["positions"].pop(symbol, None)
-            account["fills"].append(dict(day=day, signal=pending["signal"], symbol=symbol,
-                                         side="sell" if sell else "buy", quantity=quantity,
-                                         quote=row["open"], price=price, cost=fee, amount=amount,
-                                         slippage=round(abs(amount - row["open"] * quantity), 2)))
-    return retry
-
-
 def step(account, market, day, config, weights, *, rows=None):
     """Execute the preceding signal, value today's book, then queue today's signal."""
     stamp = day.date().isoformat()
@@ -194,7 +105,8 @@ def _settle_session(account, market, day, stamp, config, rows):
                 references[symbol] = float(close.iat[i])
     _apply_actions(account, stamp, rows)
     if account["pending"] is not None:
-        retry = _trade(account, stamp, rows, references, config)
+        retry = trade_targets(account, stamp, rows, references, config, order_fee=order_fee,
+                              venue_limit=_venue_limit, lot_size=lambda symbol: 200 if symbol.startswith("688") else 100)
         account["pending"]["attempts"] += 1
         if not retry or account["pending"]["attempts"] >= 5:
             account["pending"] = None

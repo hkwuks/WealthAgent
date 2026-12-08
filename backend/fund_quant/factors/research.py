@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta
 import json
@@ -14,6 +15,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import pandas as pd
 
 from backend.core.factor.registry import FactorRegistry
+from backend.core.trading_calendar import next_exchange_session
 from . import load_all
 from .research_data import DailyMarket, EXCHANGE_TZ, PROJECT, MarketLoader
 from .research_evaluation import (
@@ -28,10 +30,11 @@ from ..backtest import portfolio_research as portfolios
 
 
 class ResearchService:
-    def __init__(self, db: Path | None = None, *, loader=None, clock=None, methods=None):
+    def __init__(self, db: Path | None = None, *, loader=None, clock=None, methods=None, calendar_loader=None):
         self.db = db if db is not None else PROJECT / "data" / "factor_research" / "research.sqlite3"
         self.loader = loader if loader is not None else MarketLoader()
         self.clock = clock if clock is not None else lambda: datetime.now(EXCHANGE_TZ)
+        self.calendar_loader = calendar_loader if calendar_loader is not None else next_exchange_session
         self.methods = methods if methods is not None else ResearchMethods()
         self.db.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as con:
@@ -452,7 +455,7 @@ class ResearchService:
         through = now.date() - timedelta(days=now.time() < time(15, 15))
         portfolio = item.get("kind") == "portfolio"
         account = item["accounts"][item["strategy"]] if portfolio else item["account"]
-        if through.isoformat() <= (account["last_day"] or item["after"]):
+        if account["last_day"] is None and through.isoformat() <= item["after"]:
             return self.track(key)
         config = item["settings"]
         load = self.loader if loader is None else loader
@@ -464,12 +467,27 @@ class ResearchService:
             self._live_error(key, str(error), expected=original[0])
             return self.track(key)
 
+        before_correction = self._reconcile_revisions(item, market, now)
+        corrected = before_correction is not None
+        if not corrected and through.isoformat() <= (account["last_day"] or item["after"]):
+            updated = self._json(item)
+            if updated != original[0]:
+                with self._connect(write=True) as con:
+                    con.execute("UPDATE tracks SET data = ? WHERE id = ? AND data = ?", (updated, key, original[0]))
+            return self.track(key)
+
         item["live_status"] = "waiting_for_market"
         item.pop("error", None)
         if portfolio:
             self._run_portfolio_track(item, market, through)
         else:
             self._run_factor_track(item, market, prepared, through)
+        if corrected:
+            replay_account = item["accounts"][item["strategy"]] if portfolio else item["account"]
+            if not replay_account["last_day"] or replay_account["last_day"] < account["last_day"]:
+                status, error = item["live_status"], item.get("error", "行情数据不完整")
+                item = before_correction
+                item.update(live_status=status, error=f"{error}；保留原账本，等待完整重算")
         item["source"] = market.source
         updated = self._json(item)
         if updated != original[0]:
@@ -477,6 +495,37 @@ class ResearchService:
                 # Preserve a stop or refresh committed while this account was being calculated.
                 con.execute("UPDATE tracks SET data = ? WHERE id = ? AND data = ?", (updated, key, original[0]))
         return self.track(key)
+
+    @staticmethod
+    def _reconcile_revisions(item, market, now):
+        """Rebuild delayed-data simulations while retaining the superseded ledger."""
+        revisions = getattr(market, "revisions", {})
+        cursors = item.get("revision_cursors", {})
+        portfolio = item.get("kind") == "portfolio"
+        account = item["accounts"][item["strategy"]] if portfolio else item["account"]
+        last_day = account["last_day"]
+        changes = [{"symbol": symbol, **revision}
+                   for symbol, entries in revisions.items() for revision in entries
+                   if revision["sequence"] > cursors.get(symbol, 0)
+                   and last_day is not None and revision["date"] <= last_day]
+        before_correction = deepcopy(item) if changes else None
+        item["revision_cursors"] = {symbol: max((r["sequence"] for r in entries), default=0)
+                                    for symbol, entries in revisions.items()}
+        if not changes:
+            return None
+        previous = {key: before_correction[key] for key in
+                    (("accounts", "cash_history") if portfolio else ("account", "benchmark", "session_days"))
+                    if key in before_correction}
+        item.setdefault("corrections", []).append({"reason": "delayed_market_revision", "recorded_at": now.isoformat(),
+                                                  "affected_from": min(r["date"] for r in changes),
+                                                  "changes": changes, "superseded": previous})
+        initial = item["settings"]["initial"]
+        if portfolio:
+            item["accounts"] = {key: new_account(initial) for key in item["rules"]}
+            item.pop("cash_history", None)
+        else:
+            item.update(account=new_account(initial), benchmark=new_account(initial), session_days=0)
+        return before_correction
 
     @staticmethod
     def _run_factor_track(item, market, prepared, through):
@@ -511,6 +560,26 @@ class ResearchService:
                 item.update(live_status="waiting_for_data", error=f"{day.date()} 日线未齐：{'、'.join(missing)}")
                 break
             complete.append(day)
+        needs_calendar = any(not rule.get("conditions") and not rule.get("cash_mode") and
+                             rule.get("period", "year") != "once" for rule in item["rules"].values())
+        next_sessions = None
+        if complete and needs_calendar:
+            try:
+                next_sessions = {day: pd.Timestamp(self.calendar_loader(day.date(), as_of=self.clock().date()))
+                                 for day in complete}
+            except Exception:
+                item.update(live_status="waiting_for_calendar", error="交易日历不可用，未补造信号或成交")
+                return
+            for index, day in enumerate(complete):
+                expected = next_sessions[day]
+                if expected <= end and (index + 1 == len(complete) or complete[index + 1] != expected):
+                    item.update(live_status="waiting_for_data", error=f"{expected.date()} 交易日行情缺失")
+                    complete = complete[:index + 1]
+                    break
+        if complete:
+            earlier = {day.date().isoformat() for day in complete if day.date() < self.clock().date()}
+            if earlier:
+                item["replayed_sessions"] = sorted(set(item.get("replayed_sessions", ())) | earlier)
         if any(rule.get("cash_mode") for rule in item["rules"].values()):
             previous_length = len(history or ())
             self._append_cash_history(item, market, complete)
@@ -519,7 +588,8 @@ class ResearchService:
         else:
             for name, state in item["accounts"].items():
                 rule = portfolios.PortfolioPreset(**item["rules"][name])
-                portfolios.run_portfolio(market, item["settings"], rule, complete, account=state, frozen=item["after"])
+                portfolios.run_portfolio(market, item["settings"], rule, complete, account=state, frozen=item["after"],
+                                         next_sessions=next_sessions)
             if complete and item["live_status"] == "waiting_for_market":
                 item["live_status"] = "updated"
 

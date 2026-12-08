@@ -24,6 +24,9 @@ class WFStrategy(StrategyBase):
     def on_init(self, context: StrategyContext):
         self._count = 0
 
+    def on_warmup_bar(self, bar):
+        self._count = (self._count + 1) % 20
+
     def on_bar(self, bar: GoldBarData):
         self._count += 1
         if self._count == 10:
@@ -46,7 +49,7 @@ def _make_bars(n: int, seed: int = 42) -> list[GoldBarData]:
         high = max(close, prev_close) + abs(rng.normal(0, 1.0))
         low = min(close, prev_close) - abs(rng.normal(0, 1.0))
         bars.append(GoldBarData(
-            symbol="AU0", datetime=dt + timedelta(days=i),
+            symbol="AU0", period="d", datetime=dt + timedelta(days=i),
             open=prev_close, high=high, low=low, close=close, volume=1000,
         ))
         prev_close = close
@@ -118,58 +121,10 @@ class TestSparseWindowMetadata:
         assert result["windows_with_trades"] <= result["n_windows"]
 
 
-class TestCPCVValidator:
-    def test_insufficient_data_returns_error(self):
-        bars = _make_bars(50)
-        v = CPCVValidator(n_groups=4, k_test=1)
-        result = v.validate(WFStrategy, bars)
-        assert "error" in result
-
-    def test_sufficient_data_returns_paths(self):
-        bars = _make_bars(400)
-        v = CPCVValidator(n_groups=4, k_test=1)
-        result = v.validate(WFStrategy, bars)
-        assert "error" not in result
-        assert result["n_paths"] > 0
-        assert "pbo" in result
-        assert "pbo_verdict" in result
-
-    def test_paths_have_metrics(self):
-        bars = _make_bars(400)
-        v = CPCVValidator(n_groups=4, k_test=1)
-        result = v.validate(WFStrategy, bars)
-        for p in result["paths"]:
-            assert "train_bars" in p
-            assert "test_bars" in p
-            assert "sharpe_ratio" in p or p.get("sharpe_ratio") is None
-
-    def test_adapter_works_with_strategy_name(self):
-        bars = _make_bars(400)
-        v = CPCVValidatorAdapter(n_groups=4, k_test=1)
-        result = v.validate("test_wf_strategy", bars)
-        assert "error" not in result
-
-
-class TestSparseCPCVMetadata:
-    """稀疏路径保护 — 路径太少时 PBO/聚合应暴露不足元数据"""
-
-    def test_sparse_paths_flagged_insufficient(self):
-        """CPCV n_groups=4,k=1 -> 4 条路径 < 5 应标记不足"""
-        bars = _make_bars(400)
-        v = CPCVValidator(n_groups=4, k_test=1)
-        result = v.validate(WFStrategy, bars)
-        assert "error" not in result
-        assert "insufficient" in result
-        assert "insufficiency_reason" in result
-        if result["n_paths"] < 5:
-            assert result["insufficient"] is True
-            assert "路径数" in result["insufficiency_reason"]
-
-    def test_dense_paths_not_insufficient(self):
-        """n_groups=6,k=2 -> 15 条路径, 不应因路径数不足"""
-        bars = _make_bars(600)
-        v = CPCVValidator(n_groups=6, k_test=2)
-        result = v.validate(WFStrategy, bars)
-        assert "error" not in result
-        assert result["n_paths"] >= 15
-        assert "路径数" not in result["insufficiency_reason"]
+@pytest.mark.parametrize("adapter", [False, True])
+def test_cpcv_does_not_report_leaky_results(adapter):
+    bars = _make_bars(400)
+    validator = CPCVValidatorAdapter(n_groups=4, k_test=1) if adapter else CPCVValidator(n_groups=4, k_test=1)
+    result = validator.validate("test_wf_strategy" if adapter else WFStrategy, bars)
+    assert "error" in result
+    assert "pbo" not in result

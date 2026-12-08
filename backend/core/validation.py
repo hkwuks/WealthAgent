@@ -52,16 +52,24 @@ class WalkForwardValidator:
     """
 
     def __init__(self, train_window: int = 252, test_window: int = 20,
-                 purge_days: int = 1, embargo_days: int = 0):
+                 purge_days: int = 1, embargo_days: int = 0, step_size: int | None = None,
+                 expanding: bool = False, complete_only: bool = False):
+        if train_window <= 0 or test_window <= 0 or (step_size is not None and step_size <= 0):
+            raise ValueError("训练、测试和步长必须大于零")
+        if purge_days < 0 or embargo_days < 0:
+            raise ValueError("隔离和清洗长度不能为负数")
         self.train_window = train_window
         self.test_window = test_window
         self.purge_days = purge_days
         self.embargo_days = embargo_days
+        self.step_size = step_size if step_size is not None else test_window
+        self.expanding = expanding
+        self.complete_only = complete_only
 
     def _split(self, data: list) -> list[dict]:
         """生成训练/测试窗口（基础分割，含 Embargo）"""
         windows = []
-        step = self.test_window
+        step = self.step_size
         for i in range(self.train_window, len(data), step):
             train_end = i - self.embargo_days
             if train_end <= 0:
@@ -70,8 +78,10 @@ class WalkForwardValidator:
             test_end = min(test_start + self.test_window, len(data))
             if test_end <= test_start:
                 continue
+            if self.complete_only and test_end - test_start < self.test_window:
+                continue
             windows.append({
-                "train": data[i - self.train_window:train_end],
+                "train": data[0 if self.expanding else i - self.train_window:train_end],
                 "test": data[test_start:test_end],
                 "test_start": test_start,
             })
@@ -107,11 +117,14 @@ class WalkForwardValidator:
         """
         import numpy as np
         windows = self._split(bars)
+        grouped = bool(bars and isinstance(bars[0], (list, tuple)))
+        def flatten(items):
+            return [bar for session in items for bar in session] if grouped else items
 
         results = []
         for w in windows:
-            train_bars = w["train"]
-            test_bars = w["test"]
+            train_bars = flatten(w["train"])
+            test_bars = flatten(w["test"])
 
             # 训练阶段
             train_engine = engine_factory(train_bars)
@@ -119,7 +132,7 @@ class WalkForwardValidator:
 
             # 测试阶段（前端附加预热数据）
             test_start = w["test_start"]
-            warmup = bars[max(0, test_start - warmup_bars):test_start]
+            warmup = flatten(bars[max(0, test_start - warmup_bars):test_start])
             combined = warmup + test_bars
             test_engine = engine_factory(combined)
             test_report = test_engine.run(warmup_bars=len(warmup))
@@ -132,7 +145,7 @@ class WalkForwardValidator:
                 raise ValueError("测试期缺少有效的期初或期末权益，无法计算收益")
             test_return = test_equity[-1]["equity"] / baseline - 1
 
-            results.append({
+            window_result = {
                 "train_bars": len(train_bars),
                 "test_bars": len(test_bars),
                 "warmup_bars": len(warmup),
@@ -143,7 +156,12 @@ class WalkForwardValidator:
                 "warmup_trading": False,
                 "train_equity": train_report.equity_curve,
                 "test_equity": test_equity,
-            })
+            }
+            if grouped:
+                window_result["test_start"] = str(w["test"][0][0].date)
+                window_result["test_end"] = str(w["test"][-1][0].date)
+                window_result["benchmark_anchor"] = str(bars[w["test_start"] - 1][0].date)
+            results.append(window_result)
 
         # 聚合
         test_returns = [r["test_return"] for r in results]

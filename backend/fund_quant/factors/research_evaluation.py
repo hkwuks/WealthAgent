@@ -105,15 +105,25 @@ class PreparedFactor:
     def __init__(self, item, market, as_of=None):
         self.item, self.market, self.factor = item, market, factor_for(item)
         self.values, self.missing = None, []
+        self.point_in_time = False
         if isinstance(self.factor, ExpressionFactor):
             expression = self.factor.expression
             frames = {s: market.factor_frame(s, as_of or market.calendar[-1]) for s in market.symbols}
             self.missing = sorted(field for field in expression.fields
                                   if all(field not in f or not f[field].notna().any() for f in frames.values()))
-            self.values = {s: expression.series(frame).dropna().to_dict() for s, frame in frames.items()}
+            self.point_in_time = any(((frame["split"] != 1) | (frame["dividend"] != 0)).any()
+                                     for frame in frames.values())
+            if not self.point_in_time:
+                self.values = {s: expression.series(frame).dropna().to_dict() for s, frame in frames.items()}
 
     def get(self, day):
-        if self.values is not None:
+        if self.point_in_time:
+            values = {}
+            for symbol in self.market.symbols:
+                frame = self.market.factor_frame(symbol, day)
+                if not frame.empty and frame.index[-1] == day:
+                    values[symbol] = self.factor.expression.series(frame).iloc[-1]
+        elif self.values is not None:
             values = {s: self.values[s][day] for s in self.market.symbols if day in self.values[s]}
         else:
             lookback = self.factor.meta.params.get("lookback", self.factor.meta.min_history_days)

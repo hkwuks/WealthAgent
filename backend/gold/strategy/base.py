@@ -11,7 +11,7 @@ class StrategyContext:
     """
     策略运行上下文 — 回测和信号模式共用接口
 
-    回测模式: BacktestStrategyContext（模拟撮合）
+    回测模式: 核心量化引擎（模拟撮合）
     信号模式: SignalStrategyContext（仅记录信号，不撮合）
     """
 

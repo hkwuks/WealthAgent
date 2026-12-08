@@ -150,7 +150,7 @@ export class StrategyBacktest extends PanelBase {
       })
       const summary = response.data?.summary
       if (msg) msg.textContent = summary
-        ? `OOS窗口 ${summary.valid_windows}/${summary.total_windows} · 平均收益 ${(summary.avg_return * 100).toFixed(2)}% · 平均Sharpe ${summary.avg_sharpe.toFixed(2)}`
+        ? `OOS窗口 ${summary.valid_windows}/${summary.total_windows} · 平均收益 ${summary.avg_return == null ? '暂无' : (summary.avg_return * 100).toFixed(2) + '%'} · 平均Sharpe ${summary.avg_sharpe == null ? '暂无' : summary.avg_sharpe.toFixed(2)}${summary.insufficient ? ' · 样本不足或窗口重叠' : ''} · ${response.data.warning}`
         : (response.data?.message || 'OOS验证完成')
     } catch (error) {
       this.showError(error instanceof Error ? error.message : 'OOS验证失败')
@@ -301,7 +301,7 @@ export class StrategyBacktest extends PanelBase {
         </div>
       </div>` : ''}
       <div class="sb-funds" style="font-size:11px;color:var(--text-tertiary);margin-top:6px;">基金池: ${d.funds.join(' / ')}</div>`
-    if (msgEl) msgEl.textContent = ''
+    if (msgEl) msgEl.textContent = (d.warnings ?? []).join('；')
   }
 
   private showError(msg: string): void {
