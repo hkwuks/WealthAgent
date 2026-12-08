@@ -24,6 +24,7 @@ class PortfolioPreset:
     target_volatility: float = .10
     trend_symbol: str | None = None
     trend_days: int = 252
+    trend_basis: str = "momentum"
     risk_symbols: tuple[str, ...] = ()
     benchmark: str = ""
     volatility_ddof: int = 1
@@ -32,6 +33,8 @@ class PortfolioPreset:
     cash_threshold: float = .05
     conditions: dict | None = None
 
+
+GOLD_ETFS = frozenset({"518880", "518800", "159934", "159937", "518850", "518860"})
 
 PRESETS = {
     "hold_300": PortfolioPreset("沪深 300 买入持有", {"510300": 1}, "once"),
@@ -46,6 +49,12 @@ PRESETS = {
     "vol_500": PortfolioPreset("中证 500 · 10% 目标波动", {"510500": 1}, "month", 60, benchmark="full_500"),
     "vol_gold": PortfolioPreset("黄金 ETF · 10% 目标波动", {"518880": 1}, "month", 63,
                                 benchmark="hold_gold", volatility_ddof=0),
+    "trend_gold": PortfolioPreset("黄金 ETF · 200 日均线趋势（月度）", {"518880": 1}, "month",
+                                  trend_symbol="518880", trend_days=200, trend_basis="sma",
+                                  risk_symbols=("518880",), benchmark="hold_gold"),
+    "trend_vol_gold": PortfolioPreset("黄金 ETF · 均线趋势与目标波动（月度）", {"518880": 1}, "month", 63,
+                                      trend_symbol="518880", trend_days=200, trend_basis="sma",
+                                      risk_symbols=("518880",), benchmark="hold_gold", volatility_ddof=0),
     "stock_bond_gold": PortfolioPreset("股债金 · 年度 60/30/10",
                                        {"510300": .6, "511010": .3, "518880": .1}, benchmark="hold_300"),
     "cash_proportional": PortfolioPreset("月投 · 固定比例买入", {"510300": .6, "511010": .3, "518880": .1},
@@ -112,7 +121,11 @@ class SessionTargetWeights(Strategy):
         history = self.returns[preset.trend_symbol].loc[:day].tail(preset.trend_days)
         if len(history) < preset.trend_days or history.isna().any():
             return None
-        positive = bool((history + 1).prod() > 1)
+        if preset.trend_basis == "sma":
+            index = (history + 1).cumprod()
+            positive = bool(index.iloc[-1] > index.mean())
+        else:
+            positive = bool((history + 1).prod() > 1)
         changed = self.trend != positive
         self.trend = positive
         if not positive:
@@ -138,7 +151,7 @@ class SessionTargetWeights(Strategy):
         quarter_end = (day.month - 1) // 3 != (following.month - 1) // 3
         if year_end or (month_end and (period == "month" or self.preset.trend_symbol)) or (
                 period == "quarter" and quarter_end):
-            return self.targets(day, full=year_end)
+            return self.targets(day, full=year_end or bool(self.preset.volatility_days))
         return None
 
 
@@ -157,6 +170,11 @@ def resolve(name, overrides=None):
         raise ValueError("策略预设不存在")
     raw = {**asdict(preset), **(overrides or {})}
     weights = raw["weights"]
+    if name in ("trend_gold", "trend_vol_gold") and isinstance(weights, dict):
+        symbols = [symbol for symbol, weight in weights.items() if weight]
+        if len(symbols) == 1 and symbols[0] in GOLD_ETFS:
+            raw["trend_symbol"] = symbols[0]
+            raw["risk_symbols"] = (symbols[0],)
     if not isinstance(weights, dict):
         raise ValueError("目标仓位必须是证券代码到权重的映射")
     validate_symbols(weights)
@@ -169,7 +187,8 @@ def resolve(name, overrides=None):
     if (type(days) is not int or (days != 0 and not 2 <= days <= 252)
             or type(trend_days) is not int or not 2 <= trend_days <= 504
             or not isinstance(target, (float, int)) or isinstance(target, bool) or not 0 < target <= 1
-            or raw["period"] not in ("once", "month", "quarter", "year")):
+            or raw["period"] not in ("once", "month", "quarter", "year")
+            or raw["trend_basis"] not in ("momentum", "sma")):
         raise ValueError("调仓周期、估计窗口或波动率目标无效")
     if raw["cash_mode"]:
         if (raw["cash_mode"] not in cash_rebalance.RULES
@@ -195,7 +214,7 @@ def run_portfolio(market, config, preset, days, *, account=None, frozen=None):
     if preset.cash_mode:
         result = cash_rebalance.replay(
             market, days, preset.monthly_contribution, preset.cash_mode, config, weights=preset.weights,
-            initial=config["initial"], threshold=preset.cash_threshold, liquidate=frozen is None, as_account=True,
+            initial=config["initial"], threshold=preset.cash_threshold, liquidate=False, as_account=True,
         )
         if account is not None:
             account.update(result)
@@ -209,7 +228,7 @@ def run_portfolio(market, config, preset, days, *, account=None, frozen=None):
     if not days:
         return account
     config = {**config, "retry_targets": True, "reference_sizing": True, "dated_etf_limits": True,
-              "liquidation_at": days[-1].date().isoformat() if frozen is None else False}
+              "liquidation_at": False}
     index = rule.days[days[0]]
     rule.first_index = index
     rule.seeded = bool(account["last_day"])

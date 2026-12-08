@@ -61,7 +61,9 @@ class ApiService {
       });
 
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        const body = await response.json().catch(() => null);
+        const detail = typeof body?.detail === 'string' ? body.detail : `HTTP error! status: ${response.status}`;
+        throw new Error(detail);
       }
 
       return await response.json();

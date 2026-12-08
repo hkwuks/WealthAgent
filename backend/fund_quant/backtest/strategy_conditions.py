@@ -61,7 +61,7 @@ def run_conditions(market, config, preset, days, *, account=None, frozen=None):
     factors = {_key(test): test["factor"] for test in tests}
     prepared = {key: PreparedFactor(factor, market, days[-1]) for key, factor in factors.items()}
     config = {**config, "reference_sizing": True, "dated_etf_limits": True,
-              "liquidation_at": days[-1].date().isoformat() if frozen is None else False}
+              "liquidation_at": False}
 
     def decide(day):
         values = {key: factor.get(day) for key, factor in prepared.items()}

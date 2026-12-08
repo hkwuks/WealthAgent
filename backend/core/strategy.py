@@ -76,6 +76,10 @@ class Strategy(ABC):
         """数据回调 — 子类实现"""
         ...
 
+    def on_warmup_data(self, data: Bar | FundNavPoint) -> None:
+        """Prime indicators without trading; unsupported strategies must fail closed."""
+        raise NotImplementedError(f"策略 {self.name} 未实现无交易预热")
+
     def on_session_end(self, session_date: Any) -> None:
         """Process the complete daily cross-section after its final bar."""
         pass

@@ -71,9 +71,12 @@ class GoldStrategyAdapter(Strategy):
         gbd = _bar_to_goldbar(data)
         self._prev_signal_count = len(self._old._signals)
         self._old.on_bar(gbd)
-        self._emit_new_signals()
+        self._emit_new_signals(data.datetime)
 
-    def _emit_new_signals(self):
+    def on_warmup_data(self, data):
+        self._old.on_warmup_bar(_bar_to_goldbar(data))
+
+    def _emit_new_signals(self, bar_datetime):
         """把旧策略新生成的信号转成 AuroraCore Signal"""
         signals = self._old._signals
         for i in range(self._prev_signal_count, len(signals)):
@@ -83,7 +86,7 @@ class GoldStrategyAdapter(Strategy):
                 direction=_map_direction(gs.direction),
                 price=gs.price, volume=gs.volume,
                 stop_loss=gs.stop_loss, take_profit=gs.take_profit,
-                confidence=gs.confidence, reason=gs.reason,
+                confidence=gs.confidence, reason=gs.reason, created_at=bar_datetime,
             ))
 
 
@@ -259,12 +262,14 @@ class AdaptedTrendFollowing(Strategy):
         self._position: int = 0   # 0=空仓, 1=多, -1=空
         self._entry_price: float = 0.0
 
-    def on_data(self, bar: Bar):
+    def on_warmup_data(self, bar: Bar):
         self._bars.append(bar)
         max_period = max(self.params.get("ma_periods", [60])) + 10
         if len(self._bars) > max_period:
             self._bars = self._bars[-max_period:]
 
+    def on_data(self, bar: Bar):
+        self.on_warmup_data(bar)
         if len(self._bars) < max(self.params.get("ma_periods", [60])):
             return
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Callable
 
 from .signal import Direction, Order, OrderStatus, Fill, Position, Signal
@@ -15,6 +16,17 @@ if TYPE_CHECKING:
     from .data import Bar
     from .strategy import Strategy, StrategyContext
     from .config import BacktestConfig
+
+
+def _valid_position_order(signal: Signal, position: Position | None, volume: float) -> bool:
+    if not isfinite(volume) or volume <= 0:
+        return False
+    if signal.direction in (Direction.LONG, Direction.SHORT):
+        return position is None or position.direction == signal.direction
+    if signal.direction in (Direction.CLOSE_LONG, Direction.CLOSE_SHORT):
+        expected = Direction.LONG if signal.direction == Direction.CLOSE_LONG else Direction.SHORT
+        return position is not None and position.direction == expected and volume <= position.volume
+    return False
 
 
 # ═══════════════════════════════════════════
@@ -89,12 +101,30 @@ class SimExecutionEngine(ExecutionEngine):
 
     def __init__(self, slippage: SlippageModel | None = None,
                  fill_ratio: float = 1.0):
+        if not 0 < fill_ratio <= 1:
+            raise ValueError("成交比例必须大于 0 且不超过 1")
         self._slippage = slippage or NoSlippage()
         self._fill_ratio = fill_ratio
         self._orders: dict[str, Order] = {}
         self._pending: dict[str, Signal] = {}
         self._positions: dict[str, Position] = {}
         self._fills: list[Fill] = []
+        self._capital = 0.0
+        self._current_prices: dict[str, float] = {}
+
+    def set_capital(self, capital: float):
+        self._capital = capital
+
+    def deduct_cost(self, cost: float):
+        self._capital -= cost
+
+    @property
+    def portfolio_value(self) -> float:
+        return self._capital + sum(
+            (1 if pos.direction == Direction.LONG else -1) * pos.volume
+            * self._current_prices.get(symbol, pos.avg_price)
+            for symbol, pos in self._positions.items()
+        )
 
     def submit(self, signal: Signal) -> Order:
         oid = f"o_{signal.id}"
@@ -124,28 +154,44 @@ class SimExecutionEngine(ExecutionEngine):
         return list(self._positions.values())
 
     def on_bar(self, bar: Bar) -> list[Fill]:
+        self._current_prices[bar.symbol] = bar.close
         fills: list[Fill] = []
         for oid, signal in list(self._pending.items()):
+            if signal.symbol != bar.symbol:
+                continue
+            if signal.created_at is not None and bar.datetime <= signal.created_at:
+                continue
             order = self._orders[oid]
-            vol = signal.volume * self._fill_ratio
-            if vol < 0.01:
+            outstanding = order.volume - order.filled_volume
+            if not _valid_position_order(signal, self._positions.get(signal.symbol), outstanding):
+                order.status = OrderStatus.REJECTED
+                del self._pending[oid]
+                continue
+            vol = outstanding * self._fill_ratio
+            if outstanding - vol < 0.01:
+                vol = outstanding
+            if vol <= 0:
                 order.status = OrderStatus.REJECTED
                 del self._pending[oid]
                 continue
 
             price, slippage = self._slippage.apply(signal, bar)
+            slippage *= vol / signal.volume
             fill = Fill(
                 order_id=oid, price=round(price, 4), volume=vol,
                 slippage=round(slippage, 4),
             )
-            order.filled_volume = vol
-            order.status = OrderStatus.FILLED
+            order.filled_volume = round(order.filled_volume + vol, 10)
+            order.status = OrderStatus.FILLED if order.filled_volume >= order.volume else OrderStatus.PARTIAL
             fills.append(fill)
             self._fills.append(fill)
 
-            # 更新持仓
+            # Cash and marked positions use the same fill price.
+            cash_flow = fill.price * fill.volume
+            self._capital += -cash_flow if signal.direction in (Direction.LONG, Direction.CLOSE_SHORT) else cash_flow
             self._apply_fill(signal, fill)
-            del self._pending[oid]
+            if order.status == OrderStatus.FILLED:
+                del self._pending[oid]
 
         return fills
 
@@ -157,9 +203,8 @@ class SimExecutionEngine(ExecutionEngine):
         if direction in (Direction.CLOSE_LONG, Direction.CLOSE_SHORT):
             close_dir = Direction.LONG if direction == Direction.CLOSE_LONG else Direction.SHORT
             if pos and pos.direction == close_dir and pos.volume > 0:
-                avg_cost = pos.avg_price * pos.volume
-                fill_cost = fill.price * fill.volume
-                pos.realized_pnl += avg_cost - fill_cost if direction == Direction.CLOSE_LONG else fill_cost - avg_cost
+                pnl = (fill.price - pos.avg_price) * fill.volume
+                pos.realized_pnl += pnl if direction == Direction.CLOSE_LONG else -pnl
                 pos.volume -= fill.volume
                 if pos.volume <= 0:
                     self._positions.pop(signal.symbol, None)
@@ -395,6 +440,8 @@ class FuturesExecutionEngine(ExecutionEngine):
                  slippage_per_lot: float = 20.0,
                  dynamic_slippage: bool = True,
                  slippage_atr_ratio: float = 0.5):
+        if not 0 < fill_ratio <= 1:
+            raise ValueError("成交比例必须大于 0 且不超过 1")
         self._multiplier = multiplier
         self._margin_rate = margin_rate
         self._fill_ratio = fill_ratio
@@ -464,8 +511,7 @@ class FuturesExecutionEngine(ExecutionEngine):
         unrealized = 0.0
         for sym, pos in self._positions.items():
             price = self._current_prices.get(sym, pos.avg_price)
-            notional = price * self._multiplier * pos.volume
-            margin_total += notional * self._margin_rate
+            margin_total += pos.avg_price * self._multiplier * pos.volume * self._margin_rate
             if pos.direction == Direction.LONG:
                 unrealized += (price - pos.avg_price) * self._multiplier * pos.volume
             else:
@@ -487,6 +533,9 @@ class FuturesExecutionEngine(ExecutionEngine):
         remaining: list[dict] = []
 
         for entry in self._pending:
+            if entry["signal"].symbol != bar.symbol:
+                remaining.append(entry)
+                continue
             if entry["remaining"] > 0:
                 entry["remaining"] -= 1
                 remaining.append(entry)
@@ -495,12 +544,16 @@ class FuturesExecutionEngine(ExecutionEngine):
             signal = entry["signal"]
             oid = entry["order_id"]
             order = self._orders[oid]
+            outstanding = order.volume - order.filled_volume
+            if not _valid_position_order(signal, self._positions.get(signal.symbol), outstanding):
+                order.status = OrderStatus.REJECTED
+                continue
 
             # 部分成交
-            effective_vol = signal.volume
+            effective_vol = outstanding
             if self._fill_ratio < 1.0:
                 if random.random() > self._fill_ratio:
-                    effective_vol = max(1, int(signal.volume * random.uniform(0.1, 0.9)))
+                    effective_vol = min(outstanding, max(1, int(outstanding * random.uniform(0.1, 0.9))))
 
             if effective_vol < 0.5:
                 order.status = OrderStatus.REJECTED
@@ -564,9 +617,8 @@ class FuturesExecutionEngine(ExecutionEngine):
                 else:
                     pnl = (pos.avg_price - fill_price) * self._multiplier * effective_vol
 
-                # 释放保证金（按当前价重新计算）
-                close_notional = fill_price * self._multiplier * effective_vol
-                margin_released = close_notional * self._margin_rate
+                # Release the margin reserved at entry; price changes already flow through PnL.
+                margin_released = pos.avg_price * self._multiplier * effective_vol * self._margin_rate
                 self._capital += margin_released + pnl
 
                 # 减去持仓
@@ -587,8 +639,10 @@ class FuturesExecutionEngine(ExecutionEngine):
 
             fill = Fill(order_id=oid, price=round(fill_price, 4),
                         volume=effective_vol, slippage=round(slip_total, 4))
-            order.filled_volume = effective_vol
-            order.status = OrderStatus.FILLED
+            order.filled_volume += effective_vol
+            order.status = OrderStatus.FILLED if order.filled_volume >= order.volume else OrderStatus.PARTIAL
+            if order.status == OrderStatus.PARTIAL:
+                remaining.append(entry)
             fills.append(fill)
             self._fills.append(fill)
 
@@ -659,8 +713,8 @@ class BacktestEngine:
         if targets is not None:
             submit(targets)
 
-    def run(self) -> BacktestReport:
-        """事件循环 — 驱动策略回测"""
+    def run(self, *, warmup_bars: int = 0) -> BacktestReport:
+        """事件循环 — 预热阶段只更新指标，不执行交易。"""
         from .risk import RiskPipeline, RiskLevel, RiskContext
 
         bus = self._event_bus or EventBus()
@@ -673,6 +727,8 @@ class BacktestEngine:
             bars = sorted(bars, key=lambda bar: bar.date)
         if not strategy:
             raise RuntimeError("Strategy not set")
+        if type(warmup_bars) is not int or not 0 <= warmup_bars <= len(bars):
+            raise ValueError("预热 bar 数无效")
 
         # ATR 序列（OHLC 数据可用时计算）
         atr_values = self._calc_atr_series(bars) if bars and hasattr(bars[0], 'high') else None
@@ -688,8 +744,11 @@ class BacktestEngine:
 
         _signals_published: list[Signal] = []
         _all_signals: list[Signal] = []  # ponytail: accumulate all signals across bars
+        current_bar = None
 
         def _capture(event: Event):
+            if current_bar is not None and hasattr(current_bar, "datetime"):
+                event.payload.created_at = current_bar.datetime
             _signals_published.append(event.payload)
             _all_signals.append(event.payload)  # also accumulate globally
 
@@ -753,13 +812,22 @@ class BacktestEngine:
         for item in bars:
             if isinstance(item, FundNavPoint):
                 first_seen.setdefault(item.fund_code, _bar_date(item))
+        if 0 < warmup_bars < len(bars) and _bar_date(bars[warmup_bars - 1]) == _bar_date(bars[warmup_bars]):
+            raise ValueError("预热与测试不能分割同一交易日")
         session_symbols = set()
         for i, bar in enumerate(bars):
+            current_bar = bar
             if i == 0 or _bar_date(bars[i - 1]) != _bar_date(bar):
                 session_symbols.clear()
             if isinstance(bar, FundNavPoint):
                 session_symbols.add(bar.fund_code)
             is_day_end = i == len(bars) - 1 or _bar_date(bars[i + 1]) != _bar_date(bar)
+            if i < warmup_bars:
+                strategy.on_warmup_data(bar)
+                if is_day_end:
+                    report.equity_curve.append({"bar": i + 1, "equity": self.config.initial_capital,
+                                                "date": _bar_date(bar)})
+                continue
             if i == 0 or _bar_date(bars[i - 1]) != _bar_date(bar):
                 risk_ctx.daily_signal_count = 0
             # 设置 ATR（期货引擎动态滑点用）
