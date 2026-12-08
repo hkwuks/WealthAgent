@@ -17,6 +17,8 @@ from dataclasses import asdict
 from datetime import datetime, date
 from backend.gold.adapter import FuturesCostModel, GoldStrategyAdapter
 from backend.gold.strategy.base import StrategyBase
+from backend.fund_quant.data.collector import FundDataCollector
+from backend.fund_quant.core.errors import DataCollectionError
 import pandas as pd
 import json
 
@@ -197,6 +199,39 @@ def test_fund_rolling_validation_rejects_missing_cross_section(monkeypatch):
                              end_date="2025-01-04", validation={"train_window_days": 1, "test_window_days": 1})
     with pytest.raises(ValueError, match="截面不完整"):
         fund_quant._run_fund_walk_forward(req)
+
+
+def test_dividend_source_reads_complete_paginated_events_without_sending_fund_code():
+    from backend.fund_quant.data.dividend_source import fetch_dividends
+    calls = []
+    rows = {1: [["000000", "x", "2025-01-01", "2025-01-02", "0.1", "2025-01-03"],
+                ["000001", "x", "2025-01-02", "2025-01-03", "0.2", "2025-01-06"]],
+            2: [["000001", "x", "2025-02-03", "2025-02-04", "0.3", "2025-02-05"],
+                ["000002", "x", "2025-02-03", "2025-02-04", "0.1", "2025-02-05"]]}
+    def request(url, *, params, timeout):
+        calls.append(params)
+        number = int(params["page"])
+        data = [] if params["year"] == "2024" else rows[number]
+        total = 0 if params["year"] == "2024" else 2
+        text = f"var pageinfo = [{total}, 2, {number}]; var jjfh_data={json.dumps(data)};var jjfh_jjgs=[];"
+        return SimpleNamespace(text=text, raise_for_status=lambda: None)
+    events = fetch_dividends("000001", "2025-01-01", "2025-12-31", requester=request)
+    assert [(event["record_date"], event["date"], event["payment_date"]) for event in events] == [
+        ("2025-01-02", "2025-01-03", "2025-01-06"), ("2025-02-03", "2025-02-04", "2025-02-05")]
+    assert all("000001" not in str(call) for call in calls)
+
+
+def test_dividend_provider_failure_is_not_reported_as_no_dividends(monkeypatch):
+    collector = FundDataCollector()
+    collector.MAX_RETRIES = 1
+    collector._rate_limit = 0
+    def failed(*args):
+        raise ValueError("数据源格式无效")
+    monkeypatch.setattr(collector, "_fetch_dividend_impl", failed)
+    with pytest.raises(DataCollectionError, match="数据源格式无效"):
+        asyncio.run(collector.fetch_dividend_history("000001", "2025-01-01", "2025-12-31"))
+    with pytest.raises(DataCollectionError, match="六位数字"):
+        asyncio.run(collector.fetch_dividend_history("invalid", "2025-01-01", "2025-12-31"))
 
 
 def test_market_refresh_reconciles_corrected_and_missing_dates(tmp_path, monkeypatch):
