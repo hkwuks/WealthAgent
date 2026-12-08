@@ -127,7 +127,7 @@ class StrategyBase(ABC):
             return self.position_size
 
         target_vol = getattr(self, 'target_vol_pct', 0.10)
-        cap = capital or 1_000_000
+        cap = capital if capital is not None else (self._context.get_balance() if self._context else 1_000_000)
 
         risk_per_lot = atr_value * multiplier
         if risk_per_lot <= 0:

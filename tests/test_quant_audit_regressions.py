@@ -16,6 +16,7 @@ from backend.fund_quant.backtest.portfolio_research import PortfolioPreset
 from dataclasses import asdict
 from datetime import datetime, date
 from backend.gold.adapter import FuturesCostModel, GoldStrategyAdapter
+from backend.gold.strategy.base import StrategyBase
 import pandas as pd
 import json
 
@@ -102,6 +103,18 @@ def test_gold_strategy_reads_core_cash_and_marked_position():
     assert adapter.get_balance() == 92000
     assert position.margin == 8000
     assert position.unrealized_pnl == 10000
+
+
+def test_gold_position_sizing_uses_actual_available_capital():
+    class SizingStrategy(StrategyBase):
+        default_params = {"position_size": 1, "target_vol_pct": .1}
+        def on_init(self, context):
+            pass
+        def on_bar(self, bar):
+            pass
+    strategy = SizingStrategy()
+    strategy.set_context(SimpleNamespace(get_balance=lambda: 100000))
+    assert strategy.calc_position_size(price=100, atr_value=10, multiplier=1000) == 1
 
 
 def test_gold_strategy_clears_position_after_rejected_order():
