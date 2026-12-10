@@ -9,6 +9,7 @@ import pandas as pd
 
 from backend.core import BacktestConfig, BacktestEngine, Strategy, StrategyRegistry
 from backend.core.strategy import TargetWeights
+from ..core.trading import GOLD_T0_ETFS
 from ..factors.research_data import asset_type, validate_symbols
 from . import cash_rebalance
 from .strategy_conditions import run_conditions
@@ -34,7 +35,7 @@ class PortfolioPreset:
     conditions: dict | None = None
 
 
-GOLD_ETFS = frozenset({"518880", "518800", "159934", "159937", "518850", "518860"})
+GOLD_ETFS = GOLD_T0_ETFS
 
 PRESETS = {
     "hold_300": PortfolioPreset("沪深 300 买入持有", {"510300": 1}, "once"),
