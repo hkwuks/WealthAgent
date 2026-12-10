@@ -5,7 +5,8 @@ from datetime import datetime
 import pandas as pd
 import pytest
 
-from backend.fund_quant.backtest.factor_execution import new_account, step
+from backend.core.target_execution import trade_targets
+from backend.fund_quant.backtest.factor_execution import new_account, queue_targets, step
 from backend.fund_quant.factors.research_data import DailyMarket
 from backend.fund_quant.factors.research_data import EXCHANGE_TZ
 from backend.fund_quant.factors.research import ResearchService
@@ -37,6 +38,49 @@ def test_fill_equal_to_daily_volume_passes_without_claiming_open_liquidity():
     step(account, data, pd.Timestamp("2025-01-02"), config, {"159937": 1})
     step(account, data, pd.Timestamp("2025-01-03"), config, None)
     assert account["fills"][0]["quantity"] == 5000
+
+
+def test_distinct_intraday_windows_do_not_share_volume_budgets():
+    account = new_account(1000)
+    row = {'open': 10., 'close': 10., 'volume': 100, 'dividend': 0., 'split': 1.}
+    config = {'slippage': 0}
+    kwargs = {'order_fee': lambda *args: 0, 'venue_limit': lambda *args, **kwargs: False,
+              'lot_size': lambda _: 100}
+    queue_targets(account, '2025-01-02T09:35:00', {'518880': 1})
+    trade_targets(account, '2025-01-02', {'518880': row}, {}, config,
+                  liquidity_window='2025-01-02T09:36:00', **kwargs)
+    queue_targets(account, '2025-01-02T09:37:00', {'518880': 0})
+    with pytest.raises(ValueError, match='成交量'):
+        trade_targets(account, '2025-01-02', {'518880': row}, {}, config,
+                      liquidity_window='2025-01-02T09:36:00', **kwargs)
+    trade_targets(account, '2025-01-02', {'518880': row}, {}, config,
+                  liquidity_window='2025-01-02T09:38:00', **kwargs)
+    assert [fill['quantity'] for fill in account['fills']] == [100, 100]
+    assert account['cash'] == 1000
+
+
+def test_intraday_window_rejects_unclassified_prior_same_day_fills():
+    account = new_account(1000)
+    account['fills'].append({'day': '2025-01-02', 'symbol': '518880', 'quantity': 100})
+    queue_targets(account, '2025-01-02T09:35:00', {'518880': 1})
+    row = {'open': 10., 'close': 10., 'volume': 1000, 'dividend': 0., 'split': 1.}
+    with pytest.raises(ValueError, match='混合'):
+        trade_targets(account, '2025-01-02', {'518880': row}, {}, {'slippage': 0},
+                      liquidity_window='2025-01-02T09:36:00', order_fee=lambda *args: 0,
+                      venue_limit=lambda *args, **kwargs: False, lot_size=lambda _: 100)
+
+
+def test_unclassified_volume_is_rejected_before_other_asset_is_mutated():
+    account = new_account(1000)
+    account['fills'].append({'day': '2025-01-02', 'symbol': '159937', 'quantity': 100})
+    queue_targets(account, '2025-01-02T09:35:00', {'518880': .5, '159937': .5})
+    before = deepcopy(account)
+    row = {'open': 5., 'close': 5., 'volume': 1000, 'dividend': 0., 'split': 1.}
+    with pytest.raises(ValueError, match='混合'):
+        trade_targets(account, '2025-01-02', {'518880': row, '159937': row}, {}, {'slippage': 0},
+                      liquidity_window='2025-01-02T09:36:00', order_fee=lambda *args: 0,
+                      venue_limit=lambda *args, **kwargs: False, lot_size=lambda _: 100)
+    assert account == before
 
 
 def test_overrun_restores_prior_asset_fills_and_cash():
