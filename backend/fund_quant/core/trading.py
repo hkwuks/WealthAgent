@@ -7,6 +7,9 @@ from backend.models import MarketType
 SUPPORTED_MARKET_TYPES = {"on_exchange", "off_exchange"}
 SUPPORTED_TRADE_MODES = {"t0", "t1", "t2"}
 
+# 产品类别及交易所回转规则已核验；未列出的 ETF 不能仅凭行情推断交易时序。
+GOLD_T0_ETFS = frozenset({"518880", "518800", "159934", "159937", "518850", "518860"})
+
 # 规则故意保守：交易属性未知时不让回测产生看似精确的错误结果。
 STRATEGY_RULES: dict[str, dict[str, set[str]]] = {
     "etf_rotation_aurora": {
@@ -35,14 +38,15 @@ def infer_trading_profile(fund_code: str, fund_name: str = "", fund_type: str = 
         market_type = determine_market_type(fund_code, fund_name, fund_type).value
 
     if market_type == "on_exchange":
+        verified_gold = fund_code in GOLD_T0_ETFS
         return {
-            "market_type": market_type, "trade_mode": "t1",
+            "market_type": market_type, "trade_mode": "t0" if verified_gold else None,
             "subscription_confirm_days": 0, "redemption_confirm_days": 0,
             "cash_arrival_days": 0,
-            "trading_profile_source": "东方财富基金资料 + ETF行情",
-            "trading_profile_confidence": 0.95 if is_etf else 0.8,
+            "trading_profile_source": "已核验黄金ETF及交易所回转规则" if verified_gold else "场内行情，交易时序待核验",
+            "trading_profile_confidence": 0.95 if verified_gold else 0.0,
             "purchase_channel": purchase_channel,
-            "trading_profile_needs_confirmation": not is_etf,
+            "trading_profile_needs_confirmation": not verified_gold,
         }
     if market_type == "off_exchange":
         is_qdii = "QDII" in f"{fund_name}{fund_type}".upper()

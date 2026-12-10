@@ -23,6 +23,21 @@ def fund(code):
                 trade_mode="t1", trading_profile_needs_confirmation=False)
 
 
+def test_added_gold_etf_uses_t0_and_unknown_etf_waits_for_review(fund_pool, monkeypatch):
+    _, client = fund_pool
+    async def etf_quote(*args):
+        return {'price': 4}
+    monkeypatch.setattr(funds.market_data_service, 'get_etf_realtime_data', etf_quote)
+    for code in ('518880', '510300'):
+        payload = {**fund(code), 'trade_mode': None, 'trading_profile_needs_confirmation': True}
+        assert client.post('/funds/add', json=payload).json()['success']
+    stored = {row['fund_code']: row for row in client.get('/funds').json()['data']['funds']}
+    assert stored['518880']['trade_mode'] == 't0'
+    assert not stored['518880']['trading_profile_needs_confirmation']
+    assert stored['510300']['trade_mode'] is None
+    assert stored['510300']['trading_profile_needs_confirmation']
+
+
 def test_write_error_keeps_existing_pool(fund_pool, monkeypatch):
     path, client = fund_pool
     assert client.post("/funds/add", json=fund("510300")).json()["success"]

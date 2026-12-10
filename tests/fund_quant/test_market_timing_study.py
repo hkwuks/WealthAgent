@@ -24,6 +24,8 @@ def test_etf_same_day_rule_requires_an_eligible_product():
     gold = replay_etf("518880", entry, days, days[1], days[-1], "day_daily", FRICTIONLESS)
     assert gold["counts"]["buy"] == gold["counts"]["sell"] == 1
     assert gold["final"] == 50500
+    shenzhen_gold = replay_etf("159937", entry, days, days[1], days[-1], "day_daily", FRICTIONLESS)
+    assert shenzhen_gold["counts"]["buy"] == shenzhen_gold["counts"]["sell"] == 1
 
 
 def test_stock_minute_entry_exits_at_the_following_open():

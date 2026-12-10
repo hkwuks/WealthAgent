@@ -9,6 +9,7 @@ import numpy as np
 
 from backend.fund_quant.backtest.factor_execution import order_fee
 from backend.fund_quant.backtest.research_inputs import CAPITAL, COST, money
+from backend.fund_quant.core.trading import GOLD_T0_ETFS
 
 
 WINDOWS = {
@@ -19,7 +20,7 @@ WINDOWS = {
     "2025": ("2025-01-02", "2025-12-31"),
     "2026": ("2026-01-05", "2026-09-24"),
 }
-T0 = {"518880", "513100"}
+T0 = GOLD_T0_ETFS | {"513100"}
 FRICTIONLESS = dict.fromkeys(COST, 0.0)
 DOUBLE = {k: v * 2 for k, v in COST.items()}
 
