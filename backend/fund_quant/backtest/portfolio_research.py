@@ -163,7 +163,7 @@ def resolve(name, overrides=None):
     if name == "conditions":
         if not overrides or not overrides.get("conditions"):
             raise ValueError("请配置因子买卖条件")
-        preset = PortfolioPreset("因子条件策略", {}, "month")
+        preset = PortfolioPreset("因子条件策略", {}, "daily")
     elif name in PRESETS:
         preset = PRESETS[name]
     else:
@@ -187,7 +187,8 @@ def resolve(name, overrides=None):
     if (type(days) is not int or (days != 0 and not 2 <= days <= 252)
             or type(trend_days) is not int or not 2 <= trend_days <= 504
             or not isinstance(target, (float, int)) or isinstance(target, bool) or not 0 < target <= 1
-            or raw["period"] not in ("once", "month", "quarter", "year")
+            or raw["period"] not in (("daily", "month", "quarter", "year") if name == "conditions"
+                                     else ("once", "month", "quarter", "year"))
             or raw["trend_basis"] not in ("momentum", "sma")):
         raise ValueError("调仓周期、估计窗口或波动率目标无效")
     if raw["cash_mode"]:
@@ -210,7 +211,7 @@ def resolve(name, overrides=None):
 def run_portfolio(market, config, preset, days, *, account=None, frozen=None, next_sessions=None):
     """Run identical execution for historical portfolios and resumable paper portfolios."""
     if preset.conditions:
-        return run_conditions(market, config, preset, days, account=account, frozen=frozen)
+        return run_conditions(market, config, preset, days, account=account, frozen=frozen, next_sessions=next_sessions)
     if preset.cash_mode:
         result = cash_rebalance.replay(
             market, days, preset.monthly_contribution, preset.cash_mode, config, weights=preset.weights,

@@ -4,7 +4,7 @@ import { ConditionEditor, conditionEditorMarkup, type Conditions, type FactorCho
 type Choice = { id: string; label: string }
 type Preset = Choice & {
   weights: Record<string, number>; volatility_days: number; target_volatility: number
-  cash_mode: string; monthly_contribution: number; cash_threshold: number; conditions?: Conditions
+  cash_mode: string; monthly_contribution: number; cash_threshold: number; conditions?: Conditions; period: string
 }
 type Saved = {
   id: string; version: number; label: string; strategy: string
@@ -47,7 +47,7 @@ const goldOnly = (weights: Record<string, number>) => {
 const statusLabels: Record<string, string> = {
   waiting_for_market: '等待新交易日', waiting_for_data: '等待行情', waiting_for_calendar: '等待交易日历', waiting_for_liquidity: '成交量不足，等待核对', updated: '已更新',
   updated_with_gaps: '已更新，历史行情有缺口', update_failed: '更新失败',
-  stopped: '已停止', missing_bar: '缺行情', suspended: '停牌', zero_volume: '当日无成交',
+  stopped: '已停止', waiting_for_schedule_review: '旧策略周期待核对', missing_bar: '缺行情', suspended: '停牌', zero_volume: '当日无成交',
   price_limit_or_guard: '触及限价或价格保护', cash_or_lot: '可用现金或整手不足',
 }
 
@@ -81,6 +81,7 @@ export class StrategyWorkbench {
           <label data-cash hidden>每月投入（元）<input name="monthly_contribution" type="number" min="1" max="1000000"></label>
           <label data-threshold hidden>卖出偏离阈值（百分点）<input name="cash_threshold" type="number" min="0.01" max="100" step="0.01"></label>
           <label data-name hidden>策略名称<input name="strategy_label" maxlength="80"></label>
+          <label data-condition-period hidden>条件判断周期<select name="condition_period"><option value="daily">每日</option><option value="month">月末</option><option value="quarter">季末</option><option value="year">年末</option></select></label>
           ${conditionEditorMarkup}
           <label data-vol hidden>波动窗口（日）<input name="volatility_days" type="number" min="2" max="252"></label>
           <label data-vol hidden>目标年化波动（%）<input name="target_volatility" type="number" min="1" max="100" step=".1"></label>
@@ -235,6 +236,9 @@ export class StrategyWorkbench {
     for (const label of this.form.querySelectorAll<HTMLElement>('[data-window]')) label.hidden = !configurable
     this.form.querySelector<HTMLElement>('[data-symbols]')!.hidden = method?.mode !== 'daily'
     this.form.querySelector<HTMLElement>('[data-name]')!.hidden = this.strategiesOnly || (!preset && !condition)
+    this.form.querySelector<HTMLElement>('[data-condition-period]')!.hidden = !condition
+    const conditionPeriod = this.form.elements.namedItem('condition_period') as HTMLSelectElement
+    conditionPeriod.value = preset?.period ?? 'daily'
     this.form.querySelector<HTMLElement>('[data-cash]')!.hidden = !preset?.cash_mode
     this.form.querySelector<HTMLElement>('[data-threshold]')!.hidden = preset?.cash_mode !== 'threshold'
     this.button('save').hidden = this.strategiesOnly || (!preset && !condition)
@@ -271,6 +275,7 @@ export class StrategyWorkbench {
   private parameters(): Record<string, unknown> {
     const preset = this.preset()
     const result: Record<string, unknown> = {}
+    if (this.conditional()) result.period = (this.form.elements.namedItem('condition_period') as HTMLSelectElement).value
     if (preset?.volatility_days) {
       result.volatility_days = Number(this.field('volatility_days').value)
       result.target_volatility = Number(this.field('target_volatility').value) / 100
