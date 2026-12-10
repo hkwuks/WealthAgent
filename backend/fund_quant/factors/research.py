@@ -139,6 +139,8 @@ class ResearchService:
             version = (latest or 0) + 1
             item = dict(id=strategy_id, version=version, label=label.strip(), strategy=name,
                         settings=config, rules={k: asdict(rule) for k, rule in rules.items()})
+            if name == "conditions":
+                item["condition_schedule_version"] = 1
             item["rules"][name]["label"] = item["label"]
             con.execute("INSERT INTO strategies VALUES (?, ?, ?)", (strategy_id, version, self._json(item)))
         return item
@@ -154,6 +156,7 @@ class ResearchService:
 
     def saved_portfolio(self, key, version, raw):
         item = self.strategy(key, version)
+        self._require_condition_schedule(item)
         config = settings({**item["settings"], "start": raw.get("start"), "end": raw.get("end")})
         rules = {name: portfolios.PortfolioPreset(**r) for name, r in item["rules"].items()}
         return self._portfolio_report(item["strategy"], rules, config)
@@ -220,6 +223,16 @@ class ResearchService:
                 WHERE json_extract(data, '$.kind') IN ('portfolio', 'method') ORDER BY rowid DESC""")
             return [dict(id=key, label=label, kind=kind, symbols=json.loads(symbols) if symbols else [])
                     for key, label, kind, symbols in rows]
+
+    @staticmethod
+    def _unverified_condition_schedule(item):
+        return (any(rule.get("conditions") for rule in item.get("rules", {}).values())
+                and item.get("condition_schedule_version") != 1)
+
+    @staticmethod
+    def _require_condition_schedule(item):
+        if ResearchService._unverified_condition_schedule(item):
+            raise ValueError("旧条件策略的实际判断周期未核对，请先核对并保存新版本")
 
     @staticmethod
     def _parameters(raw):
@@ -296,6 +309,7 @@ class ResearchService:
                     field: val[field] for field in ("equity", "max_drawdown", "difference")
                 } for key, val in block.items()}))
         return self._save_report(dict(id=uuid4().hex, kind="portfolio", strategy=name, settings=config,
+                                      condition_schedule_version=1 if any(rule.conditions for rule in rules.values()) else None,
                                       rules={key: asdict(rule) for key, rule in rules.items()},
                                       start=days[0].date().isoformat(), end=days[-1].date().isoformat(),
                                       coverage=self._coverage(market), results=results, stress_15=stress_15,
@@ -345,6 +359,7 @@ class ResearchService:
 
     def start(self, report_id):
         report = self.report(report_id)
+        self._require_condition_schedule(report)
         if report["status"] != "verified":
             raise ValueError("该报告没有足够样本可用于跟踪")
         now = self.clock().astimezone(EXCHANGE_TZ)
@@ -352,7 +367,8 @@ class ResearchService:
         config = report["settings"]
         if report.get("kind") == "portfolio":
             return self._start_portfolio(report["strategy"], report["rules"], config, now, before,
-                                         report_id=report_id)
+                                         report_id=report_id,
+                                         condition_schedule_version=report.get("condition_schedule_version"))
         track = dict(id=uuid4().hex, report_id=report_id, factor=report["factor"], settings=config,
                      status="running", created_at=now.isoformat(), after=before.isoformat(),
                      actual_cash=0, live_status="waiting_for_market", session_days=0,
@@ -377,6 +393,7 @@ class ResearchService:
 
     def start_strategy(self, key, version):
         saved = self.strategy(key, version)
+        self._require_condition_schedule(saved)
         now = self.clock().astimezone(EXCHANGE_TZ)
         source = {"id": key, "version": version}
         with self._connect(write=True) as con:
@@ -389,7 +406,8 @@ class ResearchService:
                 item = self._row(row)
                 return {k: v for k, v in item.items() if k != "cash_history"}
             track = self._portfolio_state(saved["strategy"], saved["rules"], saved["settings"], now, now.date(),
-                                          saved_strategy=source)
+                                          saved_strategy=source,
+                                          condition_schedule_version=saved.get("condition_schedule_version"))
             con.execute("INSERT INTO tracks VALUES (?, ?)", (track["id"], self._json(track)))
             return track
 
@@ -451,6 +469,10 @@ class ResearchService:
             original = con.execute("SELECT data FROM tracks WHERE id = ?", (key,)).fetchone()
         item = self._row(original)
         if item["status"] == "stopped":
+            return self.track(key)
+        if self._unverified_condition_schedule(item):
+            self._live_error(key, "旧条件策略的实际判断周期未核对，保留账本并等待核对",
+                             status="waiting_for_schedule_review", expected=original[0])
             return self.track(key)
         now = self.clock().astimezone(EXCHANGE_TZ)
         through = now.date() - timedelta(days=now.time() < time(15, 15))
@@ -565,8 +587,8 @@ class ResearchService:
                 item.update(live_status="waiting_for_data", error=f"{day.date()} 日线未齐：{'、'.join(missing)}")
                 break
             complete.append(day)
-        needs_calendar = any(not rule.get("conditions") and not rule.get("cash_mode") and
-                             rule.get("period", "year") != "once" for rule in item["rules"].values())
+        needs_calendar = any(not rule.get("cash_mode") and rule.get("period", "year") not in ("once", "daily")
+                             for rule in item["rules"].values())
         next_sessions = None
         if complete and needs_calendar:
             try:

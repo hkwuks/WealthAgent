@@ -5,6 +5,7 @@ from __future__ import annotations
 from math import isfinite
 from operator import ge, gt, le, lt
 
+from backend.core import BacktestConfig, BacktestEngine
 from backend.core.strategy import TargetWeights
 from ..factors.research_evaluation import PreparedFactor
 from .factor_execution import new_account, step
@@ -53,7 +54,7 @@ def _matches(group, values, symbol):
     )
 
 
-def run_conditions(market, config, preset, days, *, account=None, frozen=None):
+def run_conditions(market, config, preset, days, *, account=None, frozen=None, next_sessions=None):
     account = account if account is not None else new_account(config["initial"])
     if not days:
         return account
@@ -62,6 +63,8 @@ def run_conditions(market, config, preset, days, *, account=None, frozen=None):
     prepared = {key: PreparedFactor(factor, market, days[-1]) for key, factor in factors.items()}
     config = {**config, "reference_sizing": True, "dated_etf_limits": True,
               "liquidation_at": False}
+
+    session_index = {day: index for index, day in enumerate(market.calendar)}
 
     def decide(day):
         values = {key: factor.get(day) for key, factor in prepared.items()}
@@ -81,7 +84,24 @@ def run_conditions(market, config, preset, days, *, account=None, frozen=None):
         account["missing_signals"] = missing
         return TargetWeights(targets, tuple(s for s in market.symbols if s not in targets)) if targets else None
 
-    for day in days:
+    def execute(day, compute):
         is_historical_end = frozen is None and day == days[-1]
-        step(account, market, day, config, None if is_historical_end else lambda: decide(day))
+        if preset.period == "daily":
+            eligible = True
+        else:
+            index = session_index[day]
+            following = (next_sessions[day] if next_sessions is not None else
+                         market.calendar[index + 1] if index + 1 < len(market.calendar) else None)
+            if following is None:
+                eligible = False
+            elif preset.period == "month":
+                eligible = (day.year, day.month) != (following.year, following.month)
+            elif preset.period == "quarter":
+                eligible = (day.year, (day.month - 1) // 3) != (following.year, (following.month - 1) // 3)
+            elif preset.period == "year":
+                eligible = day.year != following.year
+            else:
+                raise ValueError("条件策略的判断周期无效")
+        step(account, market, day, config, compute if not is_historical_end and eligible else None)
+    BacktestEngine(BacktestConfig(initial_capital=config["initial"])).run_sessions(days, execute, decide=decide)
     return account
