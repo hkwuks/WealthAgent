@@ -45,7 +45,7 @@ const goldOnly = (weights: Record<string, number>) => {
   return codes.length > 0 && codes.every(code => goldEtfs.has(code))
 }
 const statusLabels: Record<string, string> = {
-  waiting_for_market: '等待新交易日', waiting_for_data: '等待行情', waiting_for_calendar: '等待交易日历', updated: '已更新',
+  waiting_for_market: '等待新交易日', waiting_for_data: '等待行情', waiting_for_calendar: '等待交易日历', waiting_for_liquidity: '成交量不足，等待核对', updated: '已更新',
   updated_with_gaps: '已更新，历史行情有缺口', update_failed: '更新失败',
   stopped: '已停止', missing_bar: '缺行情', suspended: '停牌', zero_volume: '当日无成交',
   price_limit_or_guard: '触及限价或价格保护', cash_or_lot: '可用现金或整手不足',

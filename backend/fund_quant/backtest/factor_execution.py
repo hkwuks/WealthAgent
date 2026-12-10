@@ -1,11 +1,12 @@
 """One dated simulated execution path for factor backtests and forward tracking."""
 from __future__ import annotations
 
+from copy import deepcopy
 from decimal import Decimal, ROUND_HALF_UP
 from math import ceil, floor, isfinite
 
 from backend.core.backtest import BacktestEngine
-from backend.core.target_execution import trade_targets
+from backend.core.target_execution import DailyVolumeExceeded, trade_targets
 from backend.core.strategy import TargetWeights
 from ..factors.research_data import asset_type
 
@@ -83,11 +84,22 @@ def step(account, market, day, config, weights, *, rows=None):
     if account["last_day"] is not None and stamp <= account["last_day"]:
         return
     rows = rows or {symbol: market.bars[symbol].get(day) for symbol in market.symbols}
-    BacktestEngine.advance_session(
-        lambda: _settle_session(account, market, day, stamp, config, rows),
-        lambda targets: queue_targets(account, stamp, targets),
-        weights,
-    )
+    logs = {key: account[key] for key in ("fills", "blocked", "curve")}
+    lengths = {key: len(value) for key, value in logs.items()}
+    snapshot = deepcopy({key: value for key, value in account.items() if key not in logs}) if account["pending"] else None
+    try:
+        BacktestEngine.advance_session(
+            lambda: _settle_session(account, market, day, stamp, config, rows),
+            lambda targets: queue_targets(account, stamp, targets),
+            weights,
+        )
+    except DailyVolumeExceeded:
+        for key, items in logs.items():
+            del items[lengths[key]:]
+        account.clear()
+        account.update(snapshot)
+        account.update(logs)
+        raise
 
 
 def queue_targets(account, stamp, targets):
