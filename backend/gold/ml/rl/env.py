@@ -4,6 +4,11 @@ from datetime import datetime
 from typing import Optional
 import numpy as np
 import pandas as pd
+from backend.core import Bar, Direction
+from backend.core.backtest import BacktestEngine, FuturesExecutionEngine, futures_target_signals, futures_risk_verdicts
+from backend.core.risk import RiskContext, RiskLevel, RiskPipeline
+from backend.gold.adapter import FuturesCostModel, GoldDomainAdapter
+from backend.gold.backtest.report import BacktestReport
 
 
 @dataclass
@@ -56,7 +61,29 @@ class GoldTradingEnv:
         reward_config: dict = None,
         action_space: str = "discrete",
     ):
+        if initial_capital <= 0 or multiplier <= 0 or not 0 < margin_rate <= 1 or max_position <= 0:
+            raise ValueError("期货资金、乘数、保证金比例或仓位上限无效")
+        if commission_per_lot < 0 or slippage_per_lot < 0:
+            raise ValueError("手续费和滑点不得为负")
         self.df = df.reset_index(drop=True)
+        if "date" not in self.df or len(self.df) <= window_size:
+            raise ValueError("需要有日期且包含预热期和当前观察日的行情")
+        self.df["date"] = pd.to_datetime(self.df["date"], errors="raise")
+        if self.df["date"].isna().any() or self.df["date"].duplicated().any() or not self.df["date"].is_monotonic_increasing:
+            raise ValueError("行情日期必须有效、唯一且递增")
+        prices = pd.to_numeric(self.df["close"], errors="coerce")
+        volumes = pd.to_numeric(self.df.get("volume", pd.Series(np.nan, index=self.df.index)), errors="coerce")
+        status = self.df.get("tradestatus", pd.Series(np.nan, index=self.df.index))
+        if not status.isna().all() and not status.dropna().isin((0, 1)).all():
+            raise ValueError("期货交易状态无效")
+        self._valid = volumes.notna() & np.isfinite(volumes) & (volumes > 0) & (status != 0)
+        if not self._valid.iloc[:window_size + 1].any():
+            raise ValueError("预热期没有可观察的有效行情")
+        if not np.isfinite(prices[self._valid]).all() or (prices[self._valid] <= 0).any():
+            raise ValueError("收盘价必须为正且有限")
+        self.df["close"] = prices
+        self.atr_values = (BacktestEngine._calc_futures_atr_series([self._bar_at(i) for i in range(len(self.df))])
+                           if {"open", "high", "low"} <= set(self.df.columns) else None)
         self.initial_capital = initial_capital
         self.multiplier = multiplier
         self.margin_rate = margin_rate
@@ -77,6 +104,15 @@ class GoldTradingEnv:
         """计算状态维度"""
         return 39
 
+    def _bar_at(self, index):
+        row = self.df.iloc[index]
+        price = float(row["close"])
+        return Bar(symbol="AU0", exchange="SHFE", timeframe="1d", datetime=row["date"].to_pydatetime(),
+                   open=float(row.get("open", price)), high=float(row.get("high", price)),
+                   low=float(row.get("low", price)), close=price, volume=float(row.get("volume", 0)),
+                   extra={key: row[key] for key in ("tradestatus", "limit_up", "limit_down")
+                          if key in row and pd.notna(row[key])})
+
     def reset(self) -> np.ndarray:
         """重置环境，返回初始状态"""
         self.idx = self.window_size
@@ -84,36 +120,66 @@ class GoldTradingEnv:
         self.last_action = 6  # 初始为观望
         self.cumulative_pnl = 0.0
         self.trades: list[TradeRecord] = []
-        self.pnl_history: list[float] = []
         self.equity_curve: list[float] = [self.initial_capital]
         self.peak_equity = self.initial_capital
+        self.execution = FuturesExecutionEngine(multiplier=self.multiplier, margin_rate=self.margin_rate,
+            execution_delay=0, slippage_per_lot=self.slippage_per_lot, dynamic_slippage=False)
+        self.execution.set_capital(self.initial_capital)
+        self.cost_model = FuturesCostModel(open_commission=self.commission_per_lot,
+            close_commission=self.commission_per_lot, close_today_commission=self.commission_per_lot)
+        self.execution.set_cost_model(self.cost_model)
+        self._signals_by_order = {}
+        self.risk = RiskPipeline()
+        for check in GoldDomainAdapter().default_risk_checks():
+            self.risk.add(check)
+        self.risk_ctx = RiskContext(portfolio_value=self.initial_capital, peak_value=self.initial_capital,
+                                    extra={"initial_capital": self.initial_capital})
+        self.capital = self.initial_capital
         return self._get_obs()
 
     def step(self, action: int) -> tuple[np.ndarray, float, bool, dict]:
-        """先结算前一仓位，再按本 bar 收盘后的动作调整仓位。"""
-        if self.idx >= len(self.df):
+        """当前收盘决定目标，下一根日线通过统一期货执行器成交。"""
+        if self.idx >= len(self.df) - 1:
             return self._get_obs(), 0.0, True, {"termination": "end_of_data"}
-        price = self.df.iloc[self.idx]["close"]
-        prev_price = self.df.iloc[self.idx - 1]["close"]
-        price_change = price - prev_price
-        mtm_pnl = self.position * price_change * self.multiplier
         info = {}
-
-        # ---- 1. 解析动作 ----
-        target_pos = self._action_to_position(action)
-
-        # ---- 2. 交易成本 ----
+        target_pos = max(-self.max_position, min(self.max_position, self._action_to_position(action)))
+        current = self.position
+        rejections = []
+        self.risk_ctx.daily_signal_count = 0
+        self.risk_ctx.peak_value = self.peak_equity
+        self.risk_ctx.extra["day_start_equity"] = self.equity_curve[-2] if len(self.equity_curve) > 1 else self.initial_capital
+        self.risk_ctx.extra["current_price"] = float(self.df.iloc[self.idx]["close"])
+        if self.atr_values is not None:
+            self.risk_ctx.extra["atr_value"] = self.atr_values[self.idx]
+        pending = self.execution.has_pending("AU0") or not self._valid.iloc[self.idx]
+        signals = [] if pending else futures_target_signals(
+            "AU0", current, target_pos, float(self.df.iloc[self.idx]["close"]), "rl", self.idx)
+        for signal in signals:
+            verdicts = futures_risk_verdicts(self.execution, self.risk, self.risk_ctx, signal)
+            rejected = next((verdict for verdict in verdicts if verdict.level == RiskLevel.REJECT), None)
+            if rejected:
+                rejections.append({"check": rejected.check_name, "reason": rejected.reason})
+                continue
+            self._signals_by_order[self.execution.submit(signal).id] = signal
+            self.risk.signal_submitted(signal, self.risk_ctx)
+        previous_equity = self.execution.portfolio_value
+        blocked_before = len(self.execution.blocked)
+        self.idx += 1
+        bar = self._bar_at(self.idx)
+        price = bar.close
+        fills = self.execution.on_bar(bar)
         trade_cost = 0.0
-        if target_pos != self.position:
-            volume = abs(target_pos - self.position)
-            trade_cost = volume * (self.commission_per_lot + self.slippage_per_lot)
-            if target_pos == 0:
-                self.pnl_history.append(self.cumulative_pnl)
-            self.position = target_pos
-
-        # ---- 3. Mark-to-market PnL ----
-        self.cumulative_pnl += mtm_pnl - trade_cost
-        self.equity_curve.append(self.initial_capital + self.cumulative_pnl)
+        for fill in fills:
+            fee = self.cost_model.calc(self._signals_by_order[fill.order_id], fill)
+            self.execution.settle_fill_cost(fill, fee)
+            trade_cost += fee + fill.slippage
+        position = self.execution.get_position("AU0")
+        self.position = 0 if position is None else int(position.volume * (1 if position.direction == Direction.LONG else -1))
+        self.capital = self.execution.available_cash
+        equity = self.execution.portfolio_value
+        mtm_pnl = equity - previous_equity + trade_cost
+        self.cumulative_pnl = equity - self.initial_capital
+        self.equity_curve.append(equity)
         self.peak_equity = max(self.peak_equity, self.equity_curve[-1])
 
         # ---- 4. 复合奖励函数 ----
@@ -129,11 +195,12 @@ class GoldTradingEnv:
 
         # 4c. 频繁交易惩罚
         freq_penalty = rc.get("freq_penalty", 0.2)
-        if action != self.last_action:
+        if not pending and action != self.last_action:
             freq_component = freq_penalty * rs * 1000
         else:
             freq_component = 0.0
-        self.last_action = action
+        if not pending:
+            self.last_action = action
 
         # 4d. 回撤渐进惩罚
         dd = self._current_drawdown()
@@ -179,15 +246,16 @@ class GoldTradingEnv:
             info["termination"] = "end_of_data"
             # terminal bonus: sharpe
             sharpe_bonus_scale = rc.get("sharpe_bonus_scale", 0.01)
-            if len(self.pnl_history) > 5:
+            if len(self.equity_curve) > 6:
                 sharpe = self._sharpe_ratio()
                 terminal_bonus = min(max(sharpe, -1), 3) * sharpe_bonus_scale
                 reward += terminal_bonus
                 reward_breakdown["terminal"] = round(terminal_bonus, 8)
 
-        self.idx += 1
-
         info["position"] = self.position
+        info["risk_rejections"] = rejections
+        info["action_deferred"] = pending
+        info["blocked"] = self.execution.blocked[blocked_before:]
         info["pnl"] = mtm_pnl
         info["cumulative_pnl"] = self.cumulative_pnl
         info["equity"] = self.equity_curve[-1]
@@ -214,18 +282,16 @@ class GoldTradingEnv:
 
     def _get_obs(self) -> np.ndarray:
         """构建状态向量"""
-        i = self.idx
-        if i >= len(self.df):
-            i = len(self.df) - 1
-
-        row = self.df.iloc[i]
+        history = self.df.loc[self._valid & (self.df.index <= self.idx)]
+        i = len(history) - 1
+        row = history.iloc[i]
         price = row["close"]
 
         # 价格特征
         features = []
         for offset in [1, 2, 5, 10, 20]:
             if i >= offset:
-                ret = (price / self.df.iloc[i - offset]["close"] - 1)
+                ret = (price / history.iloc[i - offset]["close"] - 1)
             else:
                 ret = 0.0
             features.append(ret)
@@ -238,7 +304,7 @@ class GoldTradingEnv:
 
         # 波动率
         if i >= 20:
-            returns = [self.df.iloc[j]["close"] / self.df.iloc[j - 1]["close"] - 1 for j in range(i - 19, i + 1)]
+            returns = [history.iloc[j]["close"] / history.iloc[j - 1]["close"] - 1 for j in range(i - 19, i + 1)]
             features.append(np.std(returns) * np.sqrt(252))
         else:
             features.append(0.0)
@@ -274,8 +340,8 @@ class GoldTradingEnv:
             val = row.get(key, 0.0)
             features.append(np.clip(val, -5, 5) if not np.isnan(val) else 0.0)
 
-        # 仓位归一化
-        features.append(self.position / self.max_position)
+        # 待成交期间动作暂不改变目标。
+        features.append(float(self.execution.has_pending("AU0") or not self._valid.iloc[self.idx]))
 
         arr = np.array(features, dtype=np.float32)
         arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
@@ -290,12 +356,12 @@ class GoldTradingEnv:
         return max(0.0, (peak - current) / peak)
 
     def _sharpe_ratio(self) -> float:
-        if len(self.pnl_history) < 5:
-            return 0.0
-        returns = np.array(self.pnl_history) / self.initial_capital
-        if np.std(returns) < 1e-10:
-            return 0.0
-        return np.mean(returns) / np.std(returns) * np.sqrt(252)
+        return self._report()["performance"]["sharpe_ratio"]
+
+    def _report(self):
+        return BacktestReport().generate(self.equity_curve, self.execution.get_trades(),
+            self.initial_capital, str(self.df.iloc[self.window_size]["date"]),
+            str(self.df.iloc[self.idx]["date"]), risk_free_rate=0)
 
     def render(self) -> dict:
         return {
@@ -310,22 +376,20 @@ class GoldTradingEnv:
 
     def get_metrics(self) -> dict:
         """返回完整绩效指标"""
-        equity = np.array(self.equity_curve)
-        returns = np.diff(equity) / equity[:-1] if len(equity) > 1 else [0]
-        pnl_array = np.array(self.pnl_history) if self.pnl_history else np.array([0])
-
-        total_return = (equity[-1] - self.initial_capital) / self.initial_capital * 100
-        n_trades = max(len([t for t in self.trades if abs(t.pnl) > 0.01]), 1)
-        wins = sum(1 for p in self.pnl_history if p > 0)
-        win_rate = wins / max(len(self.pnl_history), 1) * 100
+        report = self._report()
 
         return {
-            "total_return_pct": round(total_return, 2),
+            "total_return_pct": report["performance"]["total_return"],
             "total_pnl": round(self.cumulative_pnl, 2),
-            "sharpe_ratio": round(self._sharpe_ratio(), 3),
-            "max_drawdown_pct": round(self._current_drawdown() * 100, 2),
-            "win_rate_pct": round(win_rate, 1),
-            "total_trades": n_trades,
-            "final_equity": round(float(equity[-1]), 2),
-            "volatility": round(float(np.std(returns) * np.sqrt(252) * 100), 3) if len(returns) > 1 else 0,
+            "sharpe_ratio": report["performance"]["sharpe_ratio"],
+            "max_drawdown_pct": abs(report["risk"]["max_drawdown"]),
+            "win_rate_pct": self._net_win_rate(),
+            "total_trades": len(self.execution.get_trades()),
+            "final_equity": round(float(self.equity_curve[-1]), 2),
+            "volatility": report["risk"]["volatility"],
+            "execution_warnings": sorted(self.execution.execution_warnings),
         }
+
+    def _net_win_rate(self):
+        trades = self.execution.get_net_closed_trades()
+        return round(sum(trade["net_pnl"] > 0 for trade in trades) / len(trades) * 100, 1) if trades else None

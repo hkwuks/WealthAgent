@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
+from uuid import uuid4
 import numpy as np
 import torch
 import torch.nn as nn
@@ -13,6 +14,8 @@ from loguru import logger
 from .models import ActorCritic
 from .models_lstm import LSTMActorCritic
 from .env import GoldTradingEnv
+
+EXECUTION_CONTRACT = "next_bar_futures_constraints_v3"
 
 
 # Optional TensorBoard
@@ -39,10 +42,10 @@ class PPORolloutBuffer:
         self.values.clear()
         self.log_probs.clear()
 
-    def to_tensors(self, device):
+    def to_tensors(self, device, continuous=False):
         return (
             torch.tensor(np.array(self.obs), dtype=torch.float32, device=device),
-            torch.tensor(np.array(self.actions), dtype=torch.long, device=device),
+            torch.tensor(np.array(self.actions), dtype=torch.float32 if continuous else torch.long, device=device),
             torch.tensor(np.array(self.rewards), dtype=torch.float32, device=device),
             torch.tensor(np.array(self.dones), dtype=torch.float32, device=device),
             torch.tensor(np.array(self.values), dtype=torch.float32, device=device),
@@ -96,6 +99,7 @@ class PPOAgent:
         else:
             self.model = ActorCritic(obs_dim, n_actions, hidden_dim, action_space=action_space).to(self.device)
         self.model_type = model_type
+        self._execution_contract = None
         self.optimizer = optim.Adam(self.model.parameters(), lr=lr)
         self.scheduler = optim.lr_scheduler.CosineAnnealingLR(self.optimizer, T_max=100, eta_min=1e-6)
 
@@ -112,12 +116,13 @@ class PPOAgent:
         self.entropy_low_threshold = 0.5
         self.entropy_high_threshold = 2.0
 
-    def get_action(self, obs: np.ndarray, deterministic: bool = False) -> tuple[int, float, float]:
+    def get_action(self, obs: np.ndarray, deterministic: bool = False) -> tuple[int | float, float, float]:
         """推理：给定状态返回动作"""
         with torch.no_grad():
             obs_t = torch.tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
             action, log_prob, entropy, value = self.model.act(obs_t, deterministic)
-        return int(action.item()), float(log_prob.item()), float(value.item())
+        selected = float(action.item()) if self.action_space == "continuous" else int(action.item())
+        return selected, float(log_prob.item()), float(value.item())
 
     def reset_history(self):
         """重置LSTM模型的历史状态（新episode时调用）"""
@@ -126,22 +131,43 @@ class PPOAgent:
 
     def store_transition(self, obs, action, reward, done, value, log_prob):
         """存储经验"""
-        self.buffer.obs.append(obs)
+        if self.model_type == "lstm":
+            seq = self.model._last_sequence
+            if seq is None or not np.array_equal(seq[0, -1].numpy(), np.asarray(obs, dtype=np.float32)):
+                raise ValueError("LSTM transition must match the most recent action observation")
+            self.buffer.obs.append(seq[0].numpy().copy())
+            self.model._last_sequence = None
+        else:
+            self.buffer.obs.append(obs)
         self.buffer.actions.append(action)
         self.buffer.rewards.append(reward)
         self.buffer.dones.append(done)
         self.buffer.values.append(value)
         self.buffer.log_probs.append(log_prob)
 
-    def train(self) -> dict:
+    def train(self, next_obs=None) -> dict:
         """PPO训练更新，返回loss信息"""
         if len(self.buffer.obs) < self.batch_size:
             return {"error": "not enough samples"}
 
-        obs, actions, rewards, dones, values, old_log_probs = self.buffer.to_tensors(self.device)
+        obs, actions, rewards, dones, values, old_log_probs = self.buffer.to_tensors(
+            self.device, continuous=self.action_space == "continuous")
+
+        next_value = 0.
+        if not self.buffer.dones[-1]:
+            if next_obs is None:
+                raise ValueError("next_obs is required for a nonterminal rollout")
+            obs_t = torch.tensor(next_obs, dtype=torch.float32, device=self.device).unsqueeze(0)
+            history = self.model._obs_history.copy() if self.model_type == "lstm" else None
+            try:
+                with torch.no_grad():
+                    next_value = float(self.model(obs_t)[0].item())
+            finally:
+                if history is not None:
+                    self.model._obs_history = history
 
         # GAE 计算优势
-        advantages = self._compute_gae(rewards, values, dones)
+        advantages = self._compute_gae(rewards, values, dones, next_value)
         returns = advantages + values
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
@@ -220,12 +246,13 @@ class PPOAgent:
             pg["lr"] = new_lr
         logger.debug(f"[PPO] Adaptive LR: {current_lr:.3e} -> {new_lr:.3e} (entropy={avg_entropy:.3f})")
 
-    def _compute_gae(self, rewards, values, dones):
+    def _compute_gae(self, rewards, values, dones, next_value):
         """GAE-Lambda 优势估计"""
         advantages = torch.zeros_like(rewards)
         gae = 0
-        for t in reversed(range(len(rewards) - 1)):
-            delta = rewards[t] + self.gamma * values[t + 1] * (1 - dones[t]) - values[t]
+        for t in reversed(range(len(rewards))):
+            following_value = next_value if t == len(rewards) - 1 else values[t + 1]
+            delta = rewards[t] + self.gamma * following_value * (1 - dones[t]) - values[t]
             gae = delta + self.gamma * self.gae_lambda * (1 - dones[t]) * gae
             advantages[t] = gae
         return advantages
@@ -233,6 +260,7 @@ class PPOAgent:
     def save(self, path: str, metrics: dict = None):
         """保存模型"""
         torch.save({
+            "execution_contract": self._execution_contract,
             "model_state_dict": self.model.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "training_step": self.training_step,
@@ -244,10 +272,13 @@ class PPOAgent:
     def load(self, path: str):
         """加载模型"""
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+        if checkpoint.get("execution_contract") != EXECUTION_CONTRACT:
+            raise ValueError("模型成交口径未知或已过期，请按统一引擎重新训练")
         self.model.load_state_dict(checkpoint["model_state_dict"])
         self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         self.training_step = checkpoint.get("training_step", 0)
         self.best_reward = checkpoint.get("best_reward", -float("inf"))
+        self._execution_contract = checkpoint["execution_contract"]
         logger.info(f"[PPO] Model loaded from {path}, step={self.training_step}")
         return checkpoint.get("metrics", {})
 
@@ -274,14 +305,18 @@ class PPOAgent:
             training_history: dict
         """
         logger.info(f"[PPO] Starting training: {n_iterations} iters × {n_steps} steps")
+        if not isinstance(env, GoldTradingEnv):
+            raise ValueError("仅支持统一期货引擎环境训练")
         history = {
             "iterations": [],
             "best_reward": -float("inf"),
             "total_steps": 0,
         }
+        run_id = uuid4().hex
 
         for iteration in range(1, n_iterations + 1):
             obs = env.reset()
+            self.reset_history()
             ep_rewards = []
             ep_info = {}
 
@@ -296,10 +331,13 @@ class PPOAgent:
                 if done:
                     self.reset_history()
                     ep_info = info
-                    obs = env.reset()
+                    if step < n_steps - 1:
+                        obs = env.reset()
 
             # PPO更新
-            train_stats = self.train()
+            train_stats = self.train(next_obs=obs)
+            if "error" not in train_stats:
+                self._execution_contract = EXECUTION_CONTRACT
             self.training_step += 1
 
             total_reward = sum(ep_rewards)
@@ -340,7 +378,7 @@ class PPOAgent:
             # 保存
             if save_interval and iteration % save_interval == 0 and self.model_dir:
                 self.save(
-                    os.path.join(self.model_dir, f"ppo_iter_{iteration}.pt"),
+                    os.path.join(self.model_dir, f"ppo_{run_id}_iter_{iteration}.pt"),
                     {"iteration": iteration, **iter_data},
                 )
 
@@ -358,6 +396,7 @@ class PPOAgent:
         trades = []
         for _ in range(n_episodes):
             obs = env.reset()
+            self.reset_history()
             done = False
             while not done:
                 action, _, _ = self.get_action(obs, deterministic=True)
@@ -366,6 +405,7 @@ class PPOAgent:
             returns.append(m["total_return_pct"])
             shrapes.append(m["sharpe_ratio"])
             trades.append(m["total_trades"])
+        self.reset_history()
         return {
             "avg_return": np.mean(returns),
             "std_return": np.std(returns),

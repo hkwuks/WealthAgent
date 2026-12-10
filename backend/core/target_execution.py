@@ -21,6 +21,7 @@ def trade_targets(account, day, rows, references, config, *, order_fee, venue_li
     value = account["cash"] + accrued + sum(units * sizing[symbol] for symbol, units in account["positions"].items())
     lot_sizes = {symbol: lot_size(symbol) for symbol in rows}
     desired = {}
+    sale_blocked = False
     for symbol, row in rows.items():
         lot = lot_sizes[symbol]
         units = account["positions"].get(symbol, 0)
@@ -33,6 +34,8 @@ def trade_targets(account, day, rows, references, config, *, order_fee, venue_li
                 account["blocked"].append(dict(day=day, signal=pending["signal"], symbol=symbol, reason="missing_bar"))
             if (units and not weight) or (retry_targets and (units or weight)):
                 retry.add(symbol)
+            if units and units * sizing.get(symbol, 0) > value * weight:
+                sale_blocked = True
             desired[symbol] = units
         else:
             desired[symbol] = floor(value * weight / sizing[symbol] / lot) * lot
@@ -59,6 +62,8 @@ def trade_targets(account, day, rows, references, config, *, order_fee, venue_li
                 reason = None
             if reason:
                 account["blocked"].append(dict(day=day, signal=pending["signal"], symbol=symbol, reason=reason))
+                if sell:
+                    sale_blocked = True
                 if sell or retry_targets:
                     retry.add(symbol)
                 continue
@@ -66,6 +71,7 @@ def trade_targets(account, day, rows, references, config, *, order_fee, venue_li
             amount = round(quantity * price, 2)
             fee = order_fee(symbol, day, amount, sell, config)
             if not sell:
+                requested = quantity
                 lot = lot_sizes[symbol]
                 quantity = min(quantity // lot, floor(account["cash"] / price / lot)) * lot
                 while quantity > 0:
@@ -74,6 +80,8 @@ def trade_targets(account, day, rows, references, config, *, order_fee, venue_li
                     if amount + fee <= account["cash"]:
                         break
                     quantity -= lot
+                if retry_targets and sale_blocked and quantity < requested:
+                    retry.add(symbol)
                 if not quantity:
                     account["blocked"].append(dict(day=day, signal=pending["signal"], symbol=symbol,
                                                    reason="cash_or_lot"))

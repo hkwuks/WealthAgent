@@ -11,6 +11,7 @@ from backend.core import (
     Signal, Direction, Fill,
     DataFeed, Bar,
 )
+from backend.core.backtest import futures_target_signals
 
 
 class FuturesCostModel(CostModel):
@@ -145,6 +146,9 @@ def _bar_to_goldbar(bar) -> Optional[object]:
             period=getattr(bar, "timeframe", "d"),
             datetime=bar.datetime,
             trading_day=getattr(bar, "extra", {}).get("trading_day"),
+            tradestatus=getattr(bar, "extra", {}).get("tradestatus"),
+            limit_up=getattr(bar, "extra", {}).get("limit_up"),
+            limit_down=getattr(bar, "extra", {}).get("limit_down"),
             open=float(bar.open), high=float(bar.high),
             low=float(bar.low), close=float(bar.close),
             volume=float(getattr(bar, "volume", 0)),
@@ -467,7 +471,7 @@ class RLStrategy(Strategy):
         self._bars: list[Bar] = []
         self._trainer = None
         self._ready = False
-        self._target_pos: int = 0
+        self._initial_equity = None
 
     def on_init(self, ctx):
         """加载最新 RL 模型"""
@@ -491,51 +495,44 @@ class RLStrategy(Strategy):
     def on_data(self, bar: Bar):
         if not self._ready or self._trainer is None:
             return
+        if self._initial_equity is None:
+            self._initial_equity = self.ctx.portfolio_value
         self._bars.append(bar)
+
+    def on_session_end(self, session_date):
         if len(self._bars) <= 30:
             return
-
+        bar = self._bars[-1]
+        execution = self.ctx.execution
+        if execution.has_pending(bar.symbol):
+            return
+        position = execution.get_position(bar.symbol)
+        current_pos = 0 if position is None else position.volume * (1 if position.direction == Direction.LONG else -1)
         target_pos = self._model_predict()
-        if target_pos == self._target_pos:
+        if target_pos is None:
+            return
+        if target_pos == current_pos:
             return
 
-        if self._target_pos != 0:
-            close_dir = Direction.CLOSE_LONG if self._target_pos > 0 else Direction.CLOSE_SHORT
-            self.ctx.emit(Signal(
-                id=f"rl_close_{len(self._bars)}", strategy=self.name,
-                symbol=bar.symbol, direction=close_dir,
-                price=bar.close, volume=abs(self._target_pos),
-                reason=f"RL调仓: {self._target_pos}→{target_pos}",
-            ))
+        for signal in futures_target_signals(bar.symbol, current_pos, target_pos, bar.close,
+                                             self.name, len(self._bars)):
+            signal.reason = f"RL调仓: {current_pos}→{target_pos}"
+            self.ctx.emit(signal)
 
-        if target_pos != 0:
-            direction = Direction.LONG if target_pos > 0 else Direction.SHORT
-            self.ctx.emit(Signal(
-                id=f"rl_open_{len(self._bars)}", strategy=self.name,
-                symbol=bar.symbol, direction=direction,
-                price=bar.close, volume=abs(target_pos),
-                confidence=0.7,
-                reason=f"RL策略目标仓位={target_pos}",
-            ))
-
-        self._target_pos = target_pos
-
-    def _model_predict(self) -> int:
+    def _model_predict(self) -> int | None:
         from backend.gold.ml.rl import bars_to_dataframe, GoldTradingEnv
-        import torch  # noqa: F401
 
         df = bars_to_dataframe(self._bars)
-        if len(df) < 30:
-            return 0
-
-        env = GoldTradingEnv(df, **self._trainer.config.get("env", {}))
-        obs = env.reset()
-        action = 0
-        for i in range(len(df) - 1):
-            action, _, _ = self._trainer.agent.get_action(obs, deterministic=True)
-            obs, _, done, _ = env.step(action)
-            if done:
-                break
+        config = dict(self._trainer.config.get("env", {}))
+        if len(df) <= config.get("window_size", 30):
+            return None
+        config["initial_capital"] = self._initial_equity or self.ctx.portfolio_value
+        env = GoldTradingEnv(df, **config)
+        env.idx = len(df) - 1
+        position = self.ctx.execution.get_position(self._bars[-1].symbol)
+        env.position = 0 if position is None else int(position.volume * (1 if position.direction == Direction.LONG else -1))
+        env.cumulative_pnl = self.ctx.portfolio_value - config["initial_capital"]
+        action, _, _ = self._trainer.agent.get_action(env._get_obs(), deterministic=True)
         return env._action_to_position(action)
 
 

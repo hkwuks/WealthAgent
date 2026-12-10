@@ -264,10 +264,10 @@ def test_futures_equity_and_partial_close_release_original_margin(open_direction
     def send(identity, direction, price, volume):
         execution.submit(Signal(id=identity, strategy="test", symbol="AU", direction=Direction(direction),
                                 price=price, volume=volume))
-        execution.on_bar(SimpleNamespace(symbol="AU", close=price, extra={"trading_day": "2025-01-02"}))
+        execution.on_bar(SimpleNamespace(symbol="AU", close=price, volume=1000, extra={"trading_day": "2025-01-02"}))
 
     send("open", open_direction, 100, 2)
-    execution.on_bar(SimpleNamespace(symbol="AU", close=exit_price))
+    execution.on_bar(SimpleNamespace(symbol="AU", close=exit_price, volume=1000))
     assert execution.portfolio_value == pytest.approx(120000)
     send("close1", close_direction, exit_price, 1)
     assert execution.portfolio_value == pytest.approx(120000)
@@ -449,7 +449,7 @@ def test_execution_never_fills_a_symbol_using_another_symbols_price(engine_type)
                                  price=100, volume=1))
     assert engine.on_bar(SimpleNamespace(symbol="OTHER", close=50)) == []
     assert engine.get_order(order.id).filled_volume == 0
-    fills = engine.on_bar(SimpleNamespace(symbol="AU", close=100, extra={"trading_day": "2025-01-02"}))
+    fills = engine.on_bar(SimpleNamespace(symbol="AU", close=100, volume=1000, extra={"trading_day": "2025-01-02"}))
     assert len(fills) == 1 and fills[0].price == 100
 
 
@@ -478,7 +478,7 @@ def test_execution_rejects_wrong_direction_and_overselling(engine_type):
     def attempt(identity, direction, volume):
         order = engine.submit(Signal(id=identity, strategy="test", symbol="AU", direction=direction,
                                      price=100, volume=volume))
-        fills = engine.on_bar(SimpleNamespace(symbol="AU", close=100, extra={"trading_day": "2025-01-02"}))
+        fills = engine.on_bar(SimpleNamespace(symbol="AU", close=100, volume=1000, extra={"trading_day": "2025-01-02"}))
         return order, fills
     order, fills = attempt("missing", Direction.CLOSE_LONG, 1)
     assert order.status == OrderStatus.REJECTED and fills == []
@@ -521,11 +521,11 @@ def test_futures_partial_fills_do_not_report_full_order(monkeypatch):
     engine.set_capital(1000000)
     order = engine.submit(Signal(id="p", strategy="test", symbol="AU", direction=Direction.LONG,
                                  price=100, volume=4))
-    first = engine.on_bar(SimpleNamespace(symbol="AU", close=100, extra={"trading_day": "2025-01-02"}))
+    first = engine.on_bar(SimpleNamespace(symbol="AU", close=100, volume=1000, extra={"trading_day": "2025-01-02"}))
     assert first[0].volume == 2
     assert order.status == OrderStatus.PARTIAL and order.filled_volume == 2
-    engine.on_bar(SimpleNamespace(symbol="AU", close=100, extra={"trading_day": "2025-01-02"}))
-    engine.on_bar(SimpleNamespace(symbol="AU", close=100, extra={"trading_day": "2025-01-02"}))
+    engine.on_bar(SimpleNamespace(symbol="AU", close=100, volume=1000, extra={"trading_day": "2025-01-02"}))
+    engine.on_bar(SimpleNamespace(symbol="AU", close=100, volume=1000, extra={"trading_day": "2025-01-02"}))
     assert order.status == OrderStatus.FILLED and order.filled_volume == 4
     assert engine.get_position("AU").volume == 4
 

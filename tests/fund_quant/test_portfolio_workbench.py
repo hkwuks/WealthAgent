@@ -133,3 +133,48 @@ def test_510500_older_exchange_conversion_is_used_without_vendor_action_table(tm
     assert loaded.bars["510500"][stamp]["split"] == pytest.approx(.28032483)
     assert loaded.open_return("510500", pd.Timestamp("2015-04-10"), stamp) < .1
     assert loaded.source["510500"].endswith("dated_exchange_action")
+
+@pytest.mark.parametrize("old_weight", [1.0, .5])
+@pytest.mark.parametrize("sale_block", ["limit_down", "missing_bar"])
+def test_blocked_sale_keeps_unfunded_purchase_until_sale_succeeds(old_weight, sale_block):
+    from backend.fund_quant.backtest.factor_execution import queue_targets, step
+    from backend.fund_quant.factors.research_evaluation import settings
+
+    dates = ["2025-01-29", "2025-01-30", "2025-01-31", "2025-02-03", "2025-02-04"]
+    rows = [dict(date=d, open=10., high=10., low=10., close=10., volume=1000000.) for d in dates]
+    market = DailyMarket({"159937": rows, "518880": rows})
+    config = settings({"symbols": ["159937", "518880"], "initial": 10000,
+                       "commission": .00005, "minimum_fee": .1, "slippage": 0})
+    config.update(retry_targets=True, reference_sizing=True, dated_etf_limits=True, liquidation_at=False)
+    account = new_account(config["initial"])
+    queue_targets(account, "2025-01-29", {"159937": 0., "518880": old_weight})
+    step(account, market, pd.Timestamp("2025-01-30"), config, None)
+    step(account, market, pd.Timestamp("2025-01-31"), config, {"159937": 1., "518880": 0.})
+    if sale_block == "missing_bar":
+        market.bars["518880"].pop(pd.Timestamp("2025-02-03"))
+    else:
+        market.bars["518880"][pd.Timestamp("2025-02-03")]["limit_down"] = 10.
+    step(account, market, pd.Timestamp("2025-02-03"), config, None)
+    assert set(account["pending"]["sales"]) == {"159937", "518880"}
+    step(account, market, pd.Timestamp("2025-02-04"), config, None)
+    assert account["positions"].get("518880", 0) == 0
+    assert account["positions"].get("159937", 0) >= 900
+    assert account["pending"] is None
+    assert account["cash"] >= 0
+
+
+def test_cash_shortage_without_blocked_sale_does_not_retry_forever():
+    from backend.fund_quant.backtest.factor_execution import queue_targets, step
+    from backend.fund_quant.factors.research_evaluation import settings
+
+    dates = ["2025-01-29", "2025-01-30"]
+    rows = [dict(date=d, open=10., high=10., low=10., close=10., volume=1000000.) for d in dates]
+    market = DailyMarket({"159937": rows})
+    config = settings({"symbols": ["159937"], "initial": 1000, "minimum_fee": 5, "slippage": 0})
+    config.update(retry_targets=True, reference_sizing=True, dated_etf_limits=True, liquidation_at=False)
+    account = new_account(config["initial"])
+    queue_targets(account, "2025-01-29", {"159937": 1.})
+    step(account, market, pd.Timestamp("2025-01-30"), config, None)
+    assert account["pending"] is None
+    assert account["positions"] == {}
+    assert account["blocked"][0]["reason"] == "cash_or_lot"

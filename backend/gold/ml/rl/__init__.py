@@ -36,18 +36,25 @@ def bars_to_dataframe(bars: list) -> pd.DataFrame:
             "low": float(b.low),
             "close": float(b.close),
             "volume": float(b.volume),
+            **{key: getattr(b, key, None) for key in ("tradestatus", "limit_up", "limit_down")},
         })
     df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    valid = (df["volume"] > 0) & (df["tradestatus"] != 0)
 
     fe = FeatureEngineer()
     try:
-        df_feat = fe.create_technical_features(df)
-        df_feat["date"] = df["date"]
+        df_feat = fe.create_technical_features(df.loc[valid]).reindex(df.index)
     except Exception as e:
         logger.warning(f"Feature engineering failed: {e}")
         df_feat = df
 
-    df_feat = df_feat.replace([np.inf, -np.inf], np.nan).fillna(0)
+    raw_columns = ("date", "open", "high", "low", "close", "volume", "tradestatus", "limit_up", "limit_down")
+    feature_columns = df_feat.columns.difference(raw_columns)
+    df_feat[feature_columns] = df_feat[feature_columns].replace([np.inf, -np.inf], np.nan).fillna(0)
+    for key in raw_columns:
+        df_feat[key] = df[key]
     return df_feat
 
 
@@ -74,10 +81,13 @@ class RLTrainer:
         ac = {
             "obs_dim": self.env.obs_dim if self.env else 30,
             "n_actions": self.env.n_actions if self.env else 12,
+            "action_space": self.env.action_space if self.env else "discrete",
             "model_dir": ensure_model_dir(),
             **(self.config.get("agent", {})),
             **(agent_config or {}),
         }
+        if self.env and ac["action_space"] != self.env.action_space:
+            raise ValueError("智能体动作空间与交易环境不一致")
         self.agent = PPOAgent(**ac)
         logger.info(f"[RLTrainer] Agent initialized: device={self.agent.device}")
         return self.agent
@@ -103,26 +113,36 @@ class RLTrainer:
             raise ValueError("No trained agent. Load a model first.")
 
         df = bars_to_dataframe(bars)
-        if len(df) < 30:
+        if len(df) <= self.config.get("env", {}).get("window_size", 30) + 1:
             return {"signal": None, "reason": "insufficient_data"}
+
+        if self.agent.action_space != "discrete":
+            raise ValueError("连续动作模型尚不支持方向概率信号")
 
         env = GoldTradingEnv(df, **self.config.get("env", {}))
         obs = env.reset()
+        self.agent.reset_history()
         current_price = df.iloc[-1]["close"]
 
         # 滚动推理
-        last_action = 0
-        action_probs = None
         for i in range(len(df) - 1):
-            action, _, _ = self.agent.get_action(obs)
-            with torch.no_grad():
-                obs_t = torch.tensor(obs, dtype=torch.float32, device=self.agent.device).unsqueeze(0)
-                dist = self.agent.model.actor.get_distribution(self.agent.model.feature_net(obs_t))
-                action_probs = torch.softmax(dist.logits, dim=-1).cpu().numpy()[0]
-            obs, _, done, _ = env.step(action)
-            last_action = action
+            action, _, _ = self.agent.get_action(obs, deterministic=True)
+            obs, _, done, info = env.step(action)
             if done:
                 break
+        if info.get("termination") != "end_of_data":
+            return {"signal": None, "reason": "模拟回放提前终止，无法生成最新信号"}
+        last_action, _, _ = self.agent.get_action(obs, deterministic=True)
+        with torch.no_grad():
+            model = self.agent.model
+            if self.agent.model_type == "lstm":
+                seq = model._last_sequence.to(self.agent.device)
+                output, _ = model.lstm(seq)
+                dist = model._get_action_distribution(model.ln(output[:, -1, :]))
+            else:
+                obs_t = torch.tensor(obs, dtype=torch.float32, device=self.agent.device).unsqueeze(0)
+                dist = model.actor.get_distribution(model.feature_net(obs_t))
+            action_probs = dist.probs.cpu().numpy()[0]
 
         # 判断信号方向
         target_pos = env._action_to_position(last_action)
@@ -134,7 +154,7 @@ class RLTrainer:
             # 置信度 = 前4个(做多) vs 中间4个(做空) vs 最后4个(平仓)的概率和
             long_prob = float(action_probs[1:5].sum()) if len(action_probs) > 5 else 0.0
             short_prob = float(action_probs[7:11].sum()) if len(action_probs) > 11 else 0.0
-            hold_prob = float(action_probs[[0, 6]].sum()) if len(action_probs) > 6 else 0.3
+            hold_prob = float(action_probs[[0, 5, 6, 11]].sum()) if len(action_probs) > 11 else 0.3
             confidence = max(long_prob, short_prob, hold_prob)
         else:
             long_prob, short_prob, hold_prob = 0.3, 0.3, 0.4
@@ -196,7 +216,7 @@ class RLTrainer:
                         "size_bytes": size,
                         "modified": mtime.isoformat(),
                     })
-        return models
+        return sorted(models, key=lambda model: model["modified"])
 
     def train_async(self, bars: list, n_iterations: int = 50, n_steps: int = 1024) -> dict:
         """异步训练（在事件循环中运行）"""
