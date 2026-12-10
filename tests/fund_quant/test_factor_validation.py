@@ -29,8 +29,9 @@ def market_loader(*, change_holdout=False, benchmark_floor=None):
                 close = 10 + i * .006 + math.sin(i / (5 + 8 * j) + j) * (.6 + j)
                 if change_holdout and name == CODES[0] and day.year >= 2023:
                     close *= 1 + .4 * math.sin(i / 8)
+                # This fixture tests temporal isolation under extreme synthetic price changes, not liquidity.
                 rows.append(dict(date=day.date().isoformat(), open=close, close=close,
-                                 high=close, low=close, volume=50000 + 100 * i))
+                                 high=close, low=close, volume=1_000_000_000_000 + 100 * i))
             result[name] = rows
         return DailyMarket(result)
     return load

@@ -21,7 +21,7 @@ def test_default_loader_joins_verified_mainboard_execution_fields(tmp_path):
         status = int(day != "2026-07-07")
         price = 10.75 if day in ("2026-07-03", "2026-07-06", "2026-07-09") else 10
         close = 10 if day == "2026-07-03" else price
-        raw = dict(open=price, high=price, low=min(price, close), close=close, volume=1000 * status)
+        raw = dict(open=price, high=price, low=min(price, close), close=close, volume=10000 * status)
         extended = {**raw, "open": 10.50, "low": 10.50} if day == "2026-07-09" else raw
         side.append(dict(day=day, symbol=symbol, list_date=dates[0], delist_date="", preclose=10,
                          amount=raw["volume"] * price, tradestatus=status, isST=int(day >= "2026-07-03"),
@@ -54,7 +54,7 @@ def test_default_loader_joins_verified_mainboard_execution_fields(tmp_path):
     assert bars[entry]["derived_limit_up"] == 11.00
     assert bars[entry]["derived_limit_down"] == 9.00
     assert bars[entry]["is_st"] == 1
-    assert bars[entry]["amount"] == 10750
+    assert bars[entry]["amount"] == 107500
     assert _venue_limit(symbol, {**bars[entry], "limit_up": 10.75}, 10, False)
     assert not _venue_limit(symbol, bars[entry], 10, False)
 

@@ -2,6 +2,10 @@
 from math import floor
 
 
+class DailyVolumeExceeded(ValueError):
+    """The completed day disproves a provisional opening-price fill."""
+
+
 def trade_targets(account, day, rows, references, config, *, order_fee, venue_limit, lot_size):
     pending = account["pending"]
     targets = pending["weights"]
@@ -86,6 +90,10 @@ def trade_targets(account, day, rows, references, config, *, order_fee, venue_li
                     account["blocked"].append(dict(day=day, signal=pending["signal"], symbol=symbol,
                                                    reason="cash_or_lot"))
                     continue
+            already_filled = sum(fill["quantity"] for fill in account["fills"]
+                                 if fill["day"] == day and fill["symbol"] == symbol)
+            if already_filled + quantity > row["volume"]:
+                raise DailyVolumeExceeded(f"{day} {symbol} 模拟成交超过当日总成交量，结果不可用")
             cash_change = amount - fee if sell else -amount - fee
             account["cash"] = round(account["cash"] + cash_change, 2)
             remaining = before - quantity if sell else before + quantity
