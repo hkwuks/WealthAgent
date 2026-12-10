@@ -31,9 +31,11 @@ def infer_trading_profile(fund_code: str, fund_name: str = "", fund_type: str = 
                           etf_quote: dict[str, Any] | None = None,
                           purchase_channel: str | None = None) -> dict[str, Any]:
     """用现有东方财富基金/F10/ETF行情接口交叉确认交易属性。"""
-    is_etf = bool(etf_quote) or "ETF" in f"{fund_name}{fund_type}".upper()
-    market_type = "on_exchange" if is_etf else MarketType.UNKNOWN.value
-    if not is_etf:
+    description = f"{fund_name}{fund_type}"
+    is_feeder = "联接" in description
+    is_etf = not is_feeder and (bool(etf_quote) or "ETF" in description.upper())
+    market_type = "off_exchange" if is_feeder else "on_exchange" if is_etf else MarketType.UNKNOWN.value
+    if not is_etf and not is_feeder:
         from backend.market_data import determine_market_type
         market_type = determine_market_type(fund_code, fund_name, fund_type).value
 

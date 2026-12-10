@@ -34,6 +34,16 @@ def test_verified_gold_etf_profile_allows_same_day_sale(code):
     assert not validate_strategy_funds('etf_rotation_aurora', [{'fund_code': code, **profile}])
 
 
+@pytest.mark.parametrize('name,kind', [('黄金ETF联接A', 'ETF'), ('黄金ETF', 'ETF联接')])
+def test_gold_etf_feeder_remains_off_exchange_t1_even_with_quote(name, kind):
+    profile = infer_trading_profile('000216', name, kind, {'price': 4})
+    assert profile['market_type'] == 'off_exchange'
+    assert profile['trade_mode'] == 't1'
+    assert profile['subscription_confirm_days'] == 1
+    assert profile['redemption_confirm_days'] == 1
+    assert profile['trading_profile_needs_confirmation']
+
+
 def test_profile_marks_off_exchange_rules_for_confirmation():
     profile = infer_trading_profile("000001", "普通基金", "混合型")
     assert profile["market_type"] == "off_exchange"
