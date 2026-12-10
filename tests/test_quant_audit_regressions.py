@@ -74,7 +74,7 @@ def test_futures_close_uses_trading_day_and_mixed_lot_fees():
     def trade(identity, direction, day, volume):
         signal = Signal(id=identity, strategy="test", symbol="AU", direction=direction, price=100, volume=volume)
         engine.submit(signal)
-        fills = engine.on_bar(SimpleNamespace(symbol="AU", close=100, extra={"trading_day": day}))
+        fills = engine.on_bar(SimpleNamespace(symbol="AU", close=100, volume=1000, extra={"trading_day": day}))
         return signal, fills[0]
 
     trade("old", Direction.LONG, "2025-01-02", 1)
@@ -90,15 +90,15 @@ def test_futures_night_close_requires_explicit_exchange_trading_day():
     signal = Signal(id="open", strategy="test", symbol="AU", direction=Direction.LONG, price=100, volume=1)
     engine.submit(signal)
     with pytest.raises(ValueError, match="交易日"):
-        engine.on_bar(SimpleNamespace(symbol="AU", close=100, datetime=datetime(2025, 1, 3, 21)))
+        engine.on_bar(SimpleNamespace(symbol="AU", close=100, volume=1000, datetime=datetime(2025, 1, 3, 21)))
 
 
 def test_gold_strategy_reads_core_cash_and_marked_position():
     engine = FuturesExecutionEngine(slippage_per_lot=0, dynamic_slippage=False)
     engine.set_capital(100000)
     engine.submit(Signal(id="open", strategy="test", symbol="AU", direction=Direction.LONG, price=100, volume=1))
-    engine.on_bar(SimpleNamespace(symbol="AU", close=100, extra={"trading_day": "2025-01-02"}))
-    engine.on_bar(SimpleNamespace(symbol="AU", close=110))
+    engine.on_bar(SimpleNamespace(symbol="AU", close=100, volume=1000, extra={"trading_day": "2025-01-02"}))
+    engine.on_bar(SimpleNamespace(symbol="AU", close=110, volume=1000))
     adapter = GoldStrategyAdapter()
     adapter.ctx = SimpleNamespace(execution=engine)
     position = adapter.get_position("AU")

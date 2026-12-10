@@ -33,6 +33,9 @@ class GoldBarData(BaseModel):
     volume: float = 0
     turnover: float = 0
     open_interest: float = 0
+    tradestatus: Optional[int] = None
+    limit_up: Optional[float] = None
+    limit_down: Optional[float] = None
 
 
 class GoldTickData(BaseModel):

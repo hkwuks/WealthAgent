@@ -1,17 +1,11 @@
-"""黄金领域风控检查 — 继承 core.RiskCheck
-
-独特性（你问的"回调/独特模式"）：
-  1. SQLite 持久化 — 黄金风控状态跨会话保存
-  2. ATR 波动率 — 期货特有指标
-  3. 保证金占比 — 期货特有
-  4. RiskCheck 是"回调"：每个 check() 被 RiskPipeline.run_signal() 遍历调用
-"""
+"""黄金领域风控检查；状态由统一风控上下文提供。"""
 from __future__ import annotations
 
 from datetime import date
 from typing import Optional
 
-from backend.core import RiskCheck, RiskContext, RiskVerdict, RiskLevel, Signal
+from backend.core import RiskCheck, RiskContext, RiskVerdict, RiskLevel, Signal, Direction
+from math import isfinite
 
 try:
     from backend.gold.data.storage import GoldDataStore
@@ -21,29 +15,30 @@ except ImportError:
     GoldSettings = None
 
 
-class GoldDrawdownCheck(RiskCheck):
-    """回撤检查 — 使用 SQLite 持久化当前权益
+def _no_opening(signal):
+    return signal is None or signal.direction in (Direction.CLOSE_LONG, Direction.CLOSE_SHORT)
 
-    独特模式：check() 内访问数据库查询历史权益。
-    RiskCheck.check(ctx, signal) 是回调接口，RiskPipeline 遍历调用。
-    """
+
+class GoldDrawdownCheck(RiskCheck):
+    """根据历史权益峰值计算回撤。"""
     name = "gold_drawdown"
 
     def __init__(self, drawdown_limit: float = 0.15,
                  data_store: Optional["GoldDataStore"] = None,
                  config: Optional["GoldSettings"] = None):
         self._limit = drawdown_limit
-        self._store = data_store or (GoldDataStore() if GoldDataStore else None)
+        self._store = data_store
         self._config = config or (GoldSettings() if GoldSettings else None)
 
     def check(self, ctx: RiskContext, signal: Signal | None = None) -> RiskVerdict:
-        if signal is None:
+        if _no_opening(signal):
             return RiskVerdict(passed=True, check_name=self.name)
         initial = ctx.extra.get("initial_capital", self._config.backtest_capital if self._config else ctx.portfolio_value)
         current = ctx.portfolio_value
         if current <= 0 or initial <= 0:
-            return RiskVerdict(passed=True, check_name=self.name)
-        drawdown = (initial - current) / initial
+            return RiskVerdict(passed=False, level=RiskLevel.REJECT, reason="权益或初始资金无效", check_name=self.name)
+        peak = max(ctx.peak_value, initial)
+        drawdown = (peak - current) / peak
         if drawdown > self._limit:
             return RiskVerdict(passed=False, level=RiskLevel.REJECT,
                                reason=f"回撤 {drawdown:.1%} > 限值 {self._limit:.0%}",
@@ -52,10 +47,7 @@ class GoldDrawdownCheck(RiskCheck):
 
 
 class GoldDailyLossCheck(RiskCheck):
-    """日内亏损检查 — SQLite 持久化当日累计亏损
-
-    独特模式：使用 ctx.extra 传递当日 PnL，或从数据库恢复。
-    """
+    """依据上下文中的当日盈亏限制新开仓。"""
     name = "gold_daily_loss"
 
     def __init__(self, max_loss_pct: float = 0.03,
@@ -64,13 +56,13 @@ class GoldDailyLossCheck(RiskCheck):
                  config: Optional["GoldSettings"] = None):
         self._max_loss = max_loss_pct * capital
         self._max_loss_pct = max_loss_pct
-        self._store = data_store or (GoldDataStore() if GoldDataStore else None)
+        self._store = data_store
         self._config = config or (GoldSettings() if GoldSettings else None)
         if self._config:
             self._max_loss = self._config.max_daily_loss_pct * self._config.backtest_capital
 
     def check(self, ctx: RiskContext, signal: Signal | None = None) -> RiskVerdict:
-        if signal is None:
+        if _no_opening(signal):
             return RiskVerdict(passed=True, check_name=self.name)
         total_pnl = ctx.extra.get("daily_pnl", 0.0)
         limit = self._max_loss_pct * ctx.extra["initial_capital"] if "initial_capital" in ctx.extra else self._max_loss
@@ -93,7 +85,7 @@ class GoldConsecutiveLossCheck(RiskCheck):
         self._consecutive: int = 0
 
     def check(self, ctx: RiskContext, signal: Signal | None = None) -> RiskVerdict:
-        if signal is None:
+        if _no_opening(signal):
             return RiskVerdict(passed=True, check_name=self.name)
         consecutive = ctx.extra.get("consecutive_losses", self._consecutive)
         if consecutive >= self._max:
@@ -117,6 +109,8 @@ class GoldVarCheck(RiskCheck):
         self._limit = var_limit
 
     def check(self, ctx: RiskContext, signal: Signal | None = None) -> RiskVerdict:
+        if _no_opening(signal):
+            return RiskVerdict(passed=True, check_name=self.name)
         import math
         daily_vol = 0.15 / math.sqrt(252)
         var_95 = 1.645 * daily_vol * ctx.portfolio_value
@@ -141,7 +135,7 @@ class AtrVolatilityCheck(RiskCheck):
         self._warn = warn_ratio
 
     def check(self, ctx: RiskContext, signal: Signal | None = None) -> RiskVerdict:
-        if signal is None:
+        if _no_opening(signal):
             return RiskVerdict(passed=True, check_name=self.name)
         atr = ctx.extra.get("atr_value")
         price = ctx.extra.get("current_price")
@@ -173,21 +167,33 @@ class GoldPositionLimitCheck(RiskCheck):
     def check(self, ctx: RiskContext, signal: Signal | None = None) -> RiskVerdict:
         if signal is None:
             return RiskVerdict(passed=True, check_name=self.name)
+        if signal.direction in (Direction.CLOSE_LONG, Direction.CLOSE_SHORT):
+            return RiskVerdict(passed=True, check_name=self.name)
+        if signal.direction not in (Direction.LONG, Direction.SHORT):
+            return RiskVerdict(passed=False, level=RiskLevel.REJECT, reason="未知开仓方向", check_name=self.name)
+        if any(not isinstance(v, (int, float)) or not isfinite(v) or v <= 0 for v in (signal.price, signal.volume)):
+            return RiskVerdict(passed=False, level=RiskLevel.REJECT, reason="开仓价格或数量无效", check_name=self.name)
         positions = ctx.extra.get("positions", [])
         # 同品种手数
         prefix = signal.symbol.rstrip("0123456789")
         same = [p for p in positions
                 if p.get("symbol", "").rstrip("0123456789") == prefix]
         total = sum(p.get("volume", 0) for p in same)
-        if total >= self._max_lots:
+        projected = total + signal.volume
+        if projected > self._max_lots:
             return RiskVerdict(passed=False, level=RiskLevel.REJECT,
-                               reason=f"{prefix} 总持仓 {total} 手 >= 上限 {self._max_lots}",
+                               reason=f"{prefix} 预计持仓 {projected} 手 > 上限 {self._max_lots}",
                                check_name=self.name)
         # 保证金占比
         account = ctx.extra.get("account", {})
-        margin = account.get("margin", 0) or 0
-        balance = account.get("balance", 1) or 1
-        margin_ratio = margin / balance if balance > 0 else 0
+        margin = account.get("margin")
+        balance = account.get("balance")
+        multiplier = ctx.extra.get("multiplier")
+        rate = ctx.extra.get("margin_rate")
+        values = (margin, balance, multiplier, rate, signal.price, signal.volume)
+        if any(not isinstance(v, (int, float)) or not isfinite(v) for v in values) or balance <= 0 or multiplier <= 0 or rate <= 0 or signal.price <= 0 or signal.volume <= 0 or margin < 0:
+            return RiskVerdict(passed=False, level=RiskLevel.REJECT, reason="缺少有效持仓或保证金数据", check_name=self.name)
+        margin_ratio = (margin + signal.price * signal.volume * multiplier * rate) / balance
         if margin_ratio > self._max_margin:
             return RiskVerdict(passed=False, level=RiskLevel.REJECT,
                                reason=f"保证金占比 {margin_ratio:.0%} > {self._max_margin:.0%}",

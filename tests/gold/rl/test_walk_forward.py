@@ -5,6 +5,11 @@ import pandas as pd
 from backend.gold.ml.rl.walk_forward import RLWalkForwardValidator, FoldResult
 
 
+@pytest.fixture(autouse=True)
+def isolated_model_directory(monkeypatch, tmp_path):
+    monkeypatch.setattr("backend.gold.ml.rl.walk_forward._ensure_model_dir", lambda: str(tmp_path))
+
+
 def _make_synthetic_df(n=500):
     """生成模拟K线DataFrame"""
     np.random.seed(42)
@@ -68,6 +73,7 @@ class TestRLWalkForwardValidator:
         assert "n_splits" in result
         assert "oos_avg_sharpe" in result
         assert "folds" in result
+        assert all("rlwf_fold_" not in fold["model_path"] for fold in result["folds"])
 
     @pytest.mark.slow
     def test_summary_after_validate(self):

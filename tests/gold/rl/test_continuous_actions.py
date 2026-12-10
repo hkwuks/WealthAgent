@@ -10,6 +10,7 @@ def _make_df(n=200):
     np.random.seed(42)
     closes = 4000 + np.cumsum(np.random.randn(n) * 5)
     df = __import__("pandas").DataFrame({
+        "date": __import__("pandas").date_range("2024-01-01", periods=n),
         "close": closes, "open": closes*0.999, "high": closes*1.005,
         "low": closes*0.995, "volume": np.random.randint(1000, 10000, n),
     })

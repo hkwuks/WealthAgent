@@ -32,7 +32,7 @@ class LSTMActorCritic(nn.Module):
             hidden_size=hidden_dim,
             num_layers=2,
             batch_first=True,
-            dropout=0.1,
+            dropout=0,
         )
         self.ln = nn.LayerNorm(hidden_dim)
 
@@ -61,6 +61,7 @@ class LSTMActorCritic(nn.Module):
 
         # 历史窗口
         self._obs_history = deque(maxlen=history_len)
+        self._last_sequence = None
 
     def _build_sequence(self, obs: torch.Tensor) -> torch.Tensor:
         """把当前obs加入历史，返回 (batch, history_len, obs_dim)"""
@@ -75,6 +76,7 @@ class LSTMActorCritic(nn.Module):
     def reset_history(self):
         """重置历史（新episode时调用）"""
         self._obs_history.clear()
+        self._last_sequence = None
 
     def forward(self, obs):
         seq = self._build_sequence(obs)
@@ -94,6 +96,7 @@ class LSTMActorCritic(nn.Module):
 
     def act(self, obs, deterministic=False):
         seq = self._build_sequence(obs)
+        self._last_sequence = seq.detach().cpu()
         lstm_out, _ = self.lstm(seq)
         features = self.ln(lstm_out[:, -1, :])
 
@@ -115,19 +118,20 @@ class LSTMActorCritic(nn.Module):
         return action, log_prob, entropy, value
 
     def evaluate(self, obs, actions):
-        seq = self._build_sequence(obs)
-        lstm_out, _ = self.lstm(seq)
+        lstm_out, _ = self.lstm(obs)
         features = self.ln(lstm_out[:, -1, :])
 
         if self.action_space == "continuous":
             dist = self.actor.get_distribution(features)
+            log_probs = dist.log_prob(((actions + 1) / 2).unsqueeze(-1)).squeeze(-1) - torch.log(torch.tensor(2.0, device=actions.device))
+            entropy = dist.entropy().squeeze(-1) + torch.log(torch.tensor(2.0, device=actions.device))
         else:
             x = self.actor_net(features)
             logits = self.actor_head(x)
             probs = F.softmax(logits, dim=-1)
             dist = torch.distributions.Categorical(probs)
-        log_probs = dist.log_prob(actions)
-        entropy = dist.entropy()
+            log_probs = dist.log_prob(actions)
+            entropy = dist.entropy()
 
         values = self.critic_net(features).squeeze(-1)
         return values, log_probs, entropy

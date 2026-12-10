@@ -1,5 +1,6 @@
 """RL专用的Walk-Forward验证框架"""
 import os
+from uuid import uuid4
 from dataclasses import dataclass, field
 from typing import Optional
 import numpy as np
@@ -8,7 +9,6 @@ from loguru import logger
 
 from .env import GoldTradingEnv
 from .agent import PPOAgent, PPORolloutBuffer
-from ..features import FeatureEngineer
 
 
 # 模型保存目录
@@ -22,29 +22,8 @@ def _ensure_model_dir():
 
 
 def _bars_to_dataframe(bars: list) -> pd.DataFrame:
-    """K线列表 → 训练DataFrame（含特征工程）"""
-    rows = []
-    for b in bars:
-        rows.append({
-            "date": b.datetime.strftime("%Y-%m-%d") if hasattr(b.datetime, "strftime") else str(b.datetime),
-            "open": float(b.open),
-            "high": float(b.high),
-            "low": float(b.low),
-            "close": float(b.close),
-            "volume": float(b.volume),
-        })
-    df = pd.DataFrame(rows)
-
-    fe = FeatureEngineer()
-    try:
-        df_feat = fe.create_technical_features(df)
-        df_feat["date"] = df["date"]
-    except Exception as e:
-        logger.warning(f"Feature engineering failed: {e}")
-        df_feat = df
-
-    df_feat = df_feat.replace([np.inf, -np.inf], np.nan).fillna(0)
-    return df_feat
+    from . import bars_to_dataframe
+    return bars_to_dataframe(bars)
 
 
 @dataclass
@@ -60,7 +39,7 @@ class FoldResult:
     oos_return_pct: float
     oos_sharpe: float
     oos_max_dd_pct: float
-    oos_win_rate: float
+    oos_win_rate: Optional[float]
     oos_trades: int
     oos_volatility: float
     training_loss: list = field(default_factory=list)
@@ -107,6 +86,7 @@ class RLWalkForwardValidator:
         """执行Walk-Forward验证，返回完整结果"""
         self._df = df
         self.fold_results.clear()
+        run_id = uuid4().hex
 
         n = len(df)
         if n < 200:
@@ -129,7 +109,7 @@ class RLWalkForwardValidator:
             if train_end < 100:
                 continue
 
-            result = self._run_fold(i, df, train_end, test_start, test_end)
+            result = self._run_fold(i, df, train_end, test_start, test_end, run_id)
             if result is not None:
                 folds.append(result)
 
@@ -146,6 +126,7 @@ class RLWalkForwardValidator:
         train_end: int,
         test_start: int,
         test_end: int,
+        run_id: str,
     ) -> Optional[FoldResult]:
         """运行单个fold: 训练PPO -> 在OOS测试集上评估"""
         train_df = df.iloc[:train_end].reset_index(drop=True)
@@ -180,7 +161,7 @@ class RLWalkForwardValidator:
 
         # ---- 3. 保存模型 ----
         model_path = os.path.join(
-            _ensure_model_dir(), f"rlwf_fold_{fold_index}.pt"
+            _ensure_model_dir(), f"rlwf_{run_id}_fold_{fold_index}.pt"
         )
         agent.save(model_path, {"fold": fold_index, "train_bars": len(train_df)})
 
@@ -226,7 +207,7 @@ class RLWalkForwardValidator:
         returns = [f.oos_return_pct for f in folds]
         sharpes = [f.oos_sharpe for f in folds]
         dds = [f.oos_max_dd_pct for f in folds]
-        win_rates = [f.oos_win_rate for f in folds]
+        win_rates = [f.oos_win_rate for f in folds if f.oos_win_rate is not None]
 
         return {
             "method": "rl_walk_forward",
@@ -239,8 +220,8 @@ class RLWalkForwardValidator:
             "oos_std_sharpe": round(float(np.std(sharpes)), 2),
             "oos_min_sharpe": round(float(min(sharpes)), 2),
             "oos_avg_max_dd_pct": round(float(np.mean(dds)), 2),
-            "oos_worst_dd_pct": round(float(min(dds)), 2),
-            "oos_avg_win_rate": round(float(np.mean(win_rates)), 1),
+            "oos_worst_dd_pct": round(float(max(dds)), 2),
+            "oos_avg_win_rate": round(float(np.mean(win_rates)), 1) if win_rates else None,
             "positive_return_ratio": round(
                 sum(1 for r in returns if r > 0) / len(returns) * 100, 1
             ),

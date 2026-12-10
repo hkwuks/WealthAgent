@@ -103,7 +103,7 @@ class ContinuousActor(nn.Module):
         # [0,1] → [-1,1]
         mapped = 2.0 * action - 1.0
         log_prob = dist.log_prob(action).squeeze(-1) - torch.log(torch.tensor(2.0, device=action.device))
-        entropy = dist.entropy().squeeze(-1)
+        entropy = dist.entropy().squeeze(-1) + torch.log(torch.tensor(2.0, device=action.device))
         return mapped, log_prob, entropy
 
 
@@ -148,7 +148,11 @@ class ActorCritic(nn.Module):
     def evaluate(self, obs, actions):
         features = self.feature_net(obs)
         dist = self.actor.get_distribution(features)
-        log_probs = dist.log_prob(actions)
-        entropy = dist.entropy()
+        if self.action_space == "continuous":
+            log_probs = dist.log_prob(((actions + 1) / 2).unsqueeze(-1)).squeeze(-1) - torch.log(torch.tensor(2.0, device=actions.device))
+            entropy = dist.entropy().squeeze(-1) + torch.log(torch.tensor(2.0, device=actions.device))
+        else:
+            log_probs = dist.log_prob(actions)
+            entropy = dist.entropy()
         values = self.critic(features)
         return values, log_probs, entropy

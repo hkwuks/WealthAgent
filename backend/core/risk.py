@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from .signal import Signal, Position
+from .signal import Signal, Position, Direction
 
 
 class RiskLevel(str, Enum):
@@ -110,10 +110,11 @@ class SignalFrequencyCheck(RiskCheck):
 
     >>> c = SignalFrequencyCheck(max_per_day=5)
     >>> ctx = RiskContext(daily_signal_count=3)
-    >>> c.check(ctx).passed
+    >>> signal = Signal(id="", strategy="x", symbol="a", direction=Direction.LONG, price=1, volume=1)
+    >>> c.check(ctx, signal).passed
     True
-    >>> ctx.daily_signal_count = 10
-    >>> c.check(ctx).level == RiskLevel.REJECT
+    >>> ctx.daily_signal_count = 11
+    >>> c.check(ctx, signal).level == RiskLevel.REJECT
     True
     """
     name = "signal_frequency"
@@ -122,11 +123,13 @@ class SignalFrequencyCheck(RiskCheck):
         self._max = max_per_day
 
     def check(self, ctx: RiskContext, signal: Signal | None = None) -> RiskVerdict:
-        ok = ctx.daily_signal_count < self._max
+        if signal is None or signal.direction in (Direction.CLOSE_LONG, Direction.CLOSE_SHORT):
+            return RiskVerdict(passed=True, check_name=self.name)
+        ok = ctx.daily_signal_count <= self._max
         return RiskVerdict(
             passed=ok,
             level=RiskLevel.PASS if ok else RiskLevel.REJECT,
-            reason=f"daily_signals={ctx.daily_signal_count} >= max={self._max}" if not ok else "",
+            reason=f"daily_signals={ctx.daily_signal_count} > max={self._max}" if not ok else "",
             check_name=self.name,
         )
 

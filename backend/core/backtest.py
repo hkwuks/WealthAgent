@@ -31,6 +31,38 @@ def _valid_position_order(signal: Signal, position: Position | None, volume: flo
     return False
 
 
+def futures_target_signals(symbol: str, current: float, target: float, price: float,
+                           strategy: str, sequence: int) -> list[Signal]:
+    """Translate an observed position and target into minimal futures orders."""
+    signals = []
+    if current and (target * current <= 0 or abs(target) < abs(current)):
+        volume = abs(current) if target * current <= 0 else abs(current) - abs(target)
+        direction = Direction.CLOSE_LONG if current > 0 else Direction.CLOSE_SHORT
+        signals.append(Signal(id=f"{sequence}_close", strategy=strategy, symbol=symbol,
+                              direction=direction, price=price, volume=volume))
+    if target and (target * current <= 0 or abs(target) > abs(current)):
+        volume = abs(target) if target * current <= 0 else abs(target) - abs(current)
+        direction = Direction.LONG if target > 0 else Direction.SHORT
+        signals.append(Signal(id=f"{sequence}_open", strategy=strategy, symbol=symbol,
+                              direction=direction, price=price, volume=volume))
+    return signals
+
+
+def futures_risk_verdicts(execution, risk_pipeline, risk_ctx, signal):
+    risk_ctx.extra.update(execution.risk_snapshot())
+    risk_ctx.portfolio_value = execution.portfolio_value
+    risk_ctx.peak_value = max(risk_ctx.peak_value, risk_ctx.portfolio_value)
+    risk_ctx.extra["daily_pnl"] = risk_ctx.portfolio_value - risk_ctx.extra["day_start_equity"]
+    consecutive = 0
+    for trade in reversed(execution.get_net_closed_trades()):
+        if trade["net_pnl"] >= 0:
+            break
+        consecutive += 1
+    risk_ctx.extra["consecutive_losses"] = consecutive
+    risk_ctx.daily_signal_count += 1
+    return risk_pipeline.run_signal(signal, risk_ctx)
+
+
 # ═══════════════════════════════════════════
 # 滑点模型
 # ═══════════════════════════════════════════
@@ -479,6 +511,10 @@ class FuturesExecutionEngine(ExecutionEngine):
         self._current_prices: dict[str, float] = {}
         self._current_atr: float = 0.0
         self._trades: list[dict] = []
+        self._settled_fills: set[int] = set()
+        self._fill_ids: set[int] = set()
+        self.blocked: list[dict] = []
+        self.execution_warnings: set[str] = set()
 
     def set_capital(self, capital: float):
         self._capital = capital
@@ -496,6 +532,15 @@ class FuturesExecutionEngine(ExecutionEngine):
     def deduct_cost(self, cost: float):
         """从可用资金中扣除交易成本（BacktestEngine 在 cost_model.calc() 后调用）"""
         self._capital -= cost
+
+    def settle_fill_cost(self, fill: Fill, cost: float):
+        if id(fill) in self._settled_fills or not isfinite(cost) or cost < 0:
+            raise ValueError("成交费用无效或已经结算")
+        if id(fill) not in self._fill_ids:
+            raise ValueError("成交不属于当前执行器")
+        fill.commission = cost
+        self._capital -= cost
+        self._settled_fills.add(id(fill))
 
     def submit(self, signal: Signal) -> Order:
         oid = f"o_{signal.id}"
@@ -532,6 +577,45 @@ class FuturesExecutionEngine(ExecutionEngine):
     def get_trades(self) -> list[dict]:
         return list(self._trades)
 
+    def risk_snapshot(self) -> dict:
+        positions = [{"symbol": p.symbol, "volume": p.volume} for p in self.positions()]
+        margin = sum(self.position_metrics(p.symbol)[0] for p in self.positions())
+        for entry in self._pending:
+            signal = entry["signal"]
+            if signal.direction not in (Direction.LONG, Direction.SHORT):
+                continue
+            order = self._orders[entry["order_id"]]
+            volume = order.volume - order.filled_volume
+            positions.append({"symbol": signal.symbol, "volume": volume})
+            price = signal.price
+            if not isinstance(price, (int, float)) or not isfinite(price) or price <= 0:
+                price = float("inf")
+            price = max(price, self._current_prices.get(signal.symbol, 0))
+            margin += price * self._multiplier * self._margin_rate * volume
+        return {"positions": positions, "account": {"margin": margin, "balance": self.portfolio_value},
+                "multiplier": self._multiplier, "margin_rate": self._margin_rate}
+
+    def get_net_closed_trades(self) -> list[dict]:
+        if len(self._trades) != len(self._fills) or any(id(fill) not in self._settled_fills for fill in self._fills):
+            raise ValueError("成交费用尚未完整结算")
+        inventory = {}
+        closed = []
+        for trade, fill in zip(self._trades, self._fills):
+            symbol = trade["symbol"]
+            volume, fees = inventory.get(symbol, (0.0, 0.0))
+            if trade["type"] == "open":
+                inventory[symbol] = (volume + fill.volume, fees + fill.commission)
+            else:
+                if volume < fill.volume - 1e-9:
+                    raise ValueError("平仓数量超过已核对持仓")
+                allocated = fees * fill.volume / volume
+                remaining = volume - fill.volume
+                inventory[symbol] = (remaining, fees - allocated) if remaining > 1e-9 else (0.0, 0.0)
+                closed.append({**trade, "commission": fill.commission,
+                               "entry_commission": allocated,
+                               "net_pnl": trade["pnl"] - fill.commission - allocated})
+        return closed
+
     def position_metrics(self, symbol):
         pos = self._positions[symbol]
         price = self._current_prices.get(symbol, pos.avg_price)
@@ -567,13 +651,51 @@ class FuturesExecutionEngine(ExecutionEngine):
             return stamp.date()
         raise ValueError("期货行情缺少交易所交易日，夜盘必须提供 trading_day")
 
+    @staticmethod
+    def market_available(bar: Bar) -> bool:
+        volume = getattr(bar, "volume", None)
+        status = getattr(bar, "extra", {}).get("tradestatus")
+        return status != 0 and isinstance(volume, (int, float)) and isfinite(volume) and volume > 0
+
+    def mark_bar(self, bar: Bar) -> bool:
+        status = getattr(bar, "extra", {}).get("tradestatus")
+        if status is None:
+            self.execution_warnings.add("交易状态未提供")
+        if status not in (None, 0, 1):
+            raise ValueError("期货交易状态无效")
+        if not self.market_available(bar):
+            if status != 0:
+                self.execution_warnings.add("成交量缺失或为零，未模拟成交")
+            return False
+        if not isinstance(bar.close, (int, float)) or not isfinite(bar.close) or bar.close <= 0:
+            raise ValueError("期货收盘价无效")
+        self._current_prices[bar.symbol] = bar.close
+        return True
 
     def on_bar(self, bar: Bar) -> list[Fill]:
-        self._current_prices[bar.symbol] = bar.close
+        tradeable = self.mark_bar(bar)
         import random
 
         fills: list[Fill] = []
         remaining: list[dict] = []
+        if not tradeable:
+            for entry in self._pending:
+                if entry["signal"].symbol == bar.symbol:
+                    self.blocked.append({"order_id": entry["order_id"], "reason": "suspended_or_no_volume"})
+                    self.execution_warnings.add("未成交委托按跨行情柱保留，实际有效期需核验")
+            self._bar_index += 1
+            return fills
+        available_volume = int(bar.volume)
+        self.execution_warnings.add("总成交量只作为粗略上限，无法证明盘口可成交")
+        limits = getattr(bar, "extra", {})
+        upper, lower = limits.get("limit_up"), limits.get("limit_down")
+        if upper is None or lower is None:
+            self.execution_warnings.add("涨跌停价格未提供，无法核验价格边界")
+        for edge in (upper, lower):
+            if edge is not None and (not isinstance(edge, (int, float)) or not isfinite(edge) or edge <= 0):
+                raise ValueError("期货涨跌停价格无效")
+        if upper is not None and lower is not None and lower >= upper:
+            raise ValueError("期货涨跌停价格顺序无效")
 
         for entry in self._pending:
             if entry["signal"].symbol != bar.symbol:
@@ -589,14 +711,26 @@ class FuturesExecutionEngine(ExecutionEngine):
             order = self._orders[oid]
             outstanding = order.volume - order.filled_volume
             if not _valid_position_order(signal, self._positions.get(signal.symbol), outstanding):
+                waiting_for_close = signal.direction in (Direction.LONG, Direction.SHORT) and any(
+                    pending["signal"].symbol == signal.symbol and pending["signal"].direction in
+                    (Direction.CLOSE_LONG, Direction.CLOSE_SHORT) for pending in remaining)
+                if waiting_for_close:
+                    self.blocked.append({"order_id": oid, "reason": "waiting_for_close"})
+                    remaining.append(entry)
+                    continue
                 order.status = OrderStatus.REJECTED
                 continue
 
             # 部分成交
-            effective_vol = outstanding
+            effective_vol = min(outstanding, available_volume)
+            if effective_vol < 1:
+                self.blocked.append({"order_id": oid, "reason": "bar_volume_exhausted"})
+                self.execution_warnings.add("未成交委托按跨行情柱保留，实际有效期需核验")
+                remaining.append(entry)
+                continue
             if self._fill_ratio < 1.0:
                 if random.random() > self._fill_ratio:
-                    effective_vol = min(outstanding, max(1, int(outstanding * random.uniform(0.1, 0.9))))
+                    effective_vol = min(effective_vol, max(1, int(outstanding * random.uniform(0.1, 0.9))))
 
             if effective_vol < 0.5:
                 order.status = OrderStatus.REJECTED
@@ -613,6 +747,13 @@ class FuturesExecutionEngine(ExecutionEngine):
                 fill_price = bar.close + slip_price_adj
             else:
                 fill_price = bar.close - slip_price_adj
+            buying = signal.direction in (Direction.LONG, Direction.CLOSE_SHORT)
+            if ((upper is not None and (fill_price > upper or buying and bar.close >= upper)) or
+                    (lower is not None and (fill_price < lower or not buying and bar.close <= lower))):
+                self.blocked.append({"order_id": oid, "reason": "price_limit"})
+                self.execution_warnings.add("未成交委托按跨行情柱保留，实际有效期需核验")
+                remaining.append(entry)
+                continue
 
             # 开仓：检查保证金 + 滑点成本
             if signal.direction in (Direction.LONG, Direction.SHORT):
@@ -705,9 +846,12 @@ class FuturesExecutionEngine(ExecutionEngine):
             order.filled_volume += effective_vol
             order.status = OrderStatus.FILLED if order.filled_volume >= order.volume else OrderStatus.PARTIAL
             if order.status == OrderStatus.PARTIAL:
+                self.execution_warnings.add("未成交委托按跨行情柱保留，实际有效期需核验")
                 remaining.append(entry)
             fills.append(fill)
             self._fills.append(fill)
+            self._fill_ids.add(id(fill))
+            available_volume -= effective_vol
 
         self._pending = remaining
         self._bar_index += 1
@@ -794,7 +938,8 @@ class BacktestEngine:
             raise ValueError("预热 bar 数无效")
 
         # ATR 序列（OHLC 数据可用时计算）
-        atr_values = self._calc_atr_series(bars) if bars and hasattr(bars[0], 'high') else None
+        atr_values = (self._calc_futures_atr_series(bars) if isinstance(execution, FuturesExecutionEngine)
+                      else self._calc_atr_series(bars)) if bars and hasattr(bars[0], 'high') else None
 
         # 期货引擎初始化
         if hasattr(execution, 'set_capital'):
@@ -823,8 +968,9 @@ class BacktestEngine:
         # 所有待成交订单的信号映射（跨 bar 积累，T+1 撮合需要）
         _pending_signal_map: dict[str, Signal] = {}
 
-        risk_ctx = RiskContext(portfolio_value=self.config.initial_capital)
+        risk_ctx = RiskContext(portfolio_value=self.config.initial_capital, peak_value=self.config.initial_capital)
         risk_ctx.extra["initial_capital"] = self.config.initial_capital
+        risk_ctx.extra["day_start_equity"] = self.config.initial_capital
         equity = self.config.initial_capital
         report = BacktestReport()
         report.equity_curve.append({"bar": 0, "equity": equity})
@@ -852,8 +998,11 @@ class BacktestEngine:
         def _submit_signals(bar):
             for signal in _signals_published:
                 if risk_pipeline:
-                    risk_ctx.daily_signal_count += 1
-                    signal_results = risk_pipeline.run_signal(signal, risk_ctx)
+                    if isinstance(execution, FuturesExecutionEngine):
+                        signal_results = futures_risk_verdicts(execution, risk_pipeline, risk_ctx, signal)
+                    else:
+                        risk_ctx.daily_signal_count += 1
+                        signal_results = risk_pipeline.run_signal(signal, risk_ctx)
                     if any(r.level == RiskLevel.REJECT for r in signal_results):
                         bus.publish(Event(EventType.SIGNAL_RISK_REJECT, signal, source="risk"))
                         continue
@@ -889,16 +1038,24 @@ class BacktestEngine:
                 session_symbols.add(bar.fund_code)
             is_day_end = i == len(bars) - 1 or _bar_date(bars[i + 1]) != _bar_date(bar)
             if i < warmup_bars:
-                strategy.on_warmup_data(bar)
+                if not isinstance(execution, FuturesExecutionEngine) or execution.mark_bar(bar):
+                    strategy.on_warmup_data(bar)
                 if is_day_end:
                     report.equity_curve.append({"bar": i + 1, "equity": self.config.initial_capital,
                                                 "date": _bar_date(bar)})
                 continue
             if i == 0 or _bar_date(bars[i - 1]) != _bar_date(bar):
                 risk_ctx.daily_signal_count = 0
+                risk_ctx.extra["day_start_equity"] = report.equity_curve[-1]["equity"]
+            tradeable = True
+            if isinstance(execution, FuturesExecutionEngine):
+                tradeable = execution.mark_bar(bar)
+                risk_ctx.peak_value = max(risk_ctx.peak_value, execution.portfolio_value)
             # 设置 ATR（期货引擎动态滑点用）
             if hasattr(execution, 'set_atr') and atr_values:
                 execution.set_atr(atr_values[i] if i < len(atr_values) else 0.0)
+                risk_ctx.extra["atr_value"] = atr_values[i]
+                risk_ctx.extra["current_price"] = bar.close
 
             # 更新策略可读的组合总权益（配置策略用于目标金额计算）
             if hasattr(execution, 'portfolio_value'):
@@ -931,8 +1088,9 @@ class BacktestEngine:
                     continue
 
             # Strategy 处理数据
-            strategy.on_data(bar)
-            _submit_signals(bar)
+            if tradeable:
+                strategy.on_data(bar)
+                _submit_signals(bar)
 
             # ExecutionEngine 撮合
             if execution:
@@ -947,7 +1105,9 @@ class BacktestEngine:
                         cost = fill.commission if handles_cost else cost_model.calc(orig_signal, fill)
                         fill.commission = cost
                         # 通知执行引擎扣除交易成本（有 deduct_cost 的引擎才扣）
-                        if not handles_cost and hasattr(execution, 'deduct_cost'):
+                        if not handles_cost and hasattr(execution, 'settle_fill_cost'):
+                            execution.settle_fill_cost(fill, cost)
+                        elif not handles_cost and hasattr(execution, 'deduct_cost'):
                             execution.deduct_cost(cost)
                         strategy.on_fill(fill.order_id, fill)
                         report.total_trades += 1
@@ -960,7 +1120,7 @@ class BacktestEngine:
                     risk_ctx.positions = [p.symbol for p in execution.positions()]
                     risk_ctx.extra["portfolio"] = _risk_portfolio()
                 expected = {symbol for symbol, first in first_seen.items() if first <= _bar_date(bar)}
-                if not strategy.requires_complete_session or session_symbols == expected:
+                if tradeable and (not strategy.requires_complete_session or session_symbols == expected):
                     strategy.on_session_end(_bar_date(bar))
                     _submit_signals(bar)
 
@@ -993,6 +1153,22 @@ class BacktestEngine:
         return report
 
     @staticmethod
+    def _calc_futures_atr_series(bars, period: int = 14) -> list[float] | None:
+        valid = [FuturesExecutionEngine.market_available(bar) for bar in bars]
+        compact = [bar for bar, usable in zip(bars, valid) if usable]
+        values = BacktestEngine._calc_atr_series(compact, period)
+        if values is None:
+            return [0.0] * len(bars)
+        iterator = iter(values)
+        last = 0.0
+        result = []
+        for usable in valid:
+            if usable:
+                last = next(iterator)
+            result.append(last)
+        return result
+
+    @staticmethod
     def _calc_atr_series(bars, period: int = 14) -> list[float] | None:
         """计算 ATR 序列 — 从 bars 提取 OHLC，每根 bar 的 ATR = 前 period 根 TR 均值
 
@@ -1014,7 +1190,7 @@ class BacktestEngine:
             return None
         atr_values = [0.0] * len(bars)
         for i in range(1, len(bars)):
-            window = trs[max(0, i - period):i]
+            window = trs[max(0, i - period - 1):i - 1]
             atr_values[i] = sum(window) / len(window) if window else 0.0
         return atr_values
 
