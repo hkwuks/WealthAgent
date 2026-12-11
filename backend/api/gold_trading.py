@@ -684,16 +684,28 @@ async def generate_signal(
     return {"success": True, "data": advice}
 
 
-async def _check_risk_with_ctp(signal: GoldSignal) -> RiskCheckResult:
+async def _check_risk_with_ctp(signal: GoldSignal, equity: float = None) -> RiskCheckResult:
     """风控检查（含交易后端持仓/资金检查）"""
-    positions = await query_ctp_positions_raw()
-    account = await query_ctp_account_raw()
+    from backend.gold.trading.connectors.ctp_client import CtpQueryError
+    adapter = await _get_adapter()
+    if adapter is None:
+        return RiskCheckResult(passed=False, risk_level=RiskLevel.REJECT,
+                               reason="交易后端未连接，无法核验持仓与资金")
+    try:
+        positions = await adapter.query_positions()
+        account = await adapter.query_account()
+    except CtpQueryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if not account:
+        raise HTTPException(status_code=503, detail="柜台未返回资金账户，无法进行风控")
 
     risk_checker = RiskChecker()
     risk_result = risk_checker.check(
         signal,
         positions=positions,
         account=account,
+        current_equity=equity,
+        initial_capital=equity,
     )
 
     return risk_result
@@ -746,40 +758,6 @@ async def execute_signal(
     # 执行
     execution = await _execute_signal_to_ctp(store, signal)
     return {"success": True, "data": execution}
-
-
-# 模块级缓存（避免重复查询交易后端）
-_last_ctp_positions: list = []
-_last_ctp_positions_time: float = 0
-
-async def query_ctp_positions_raw() -> list:
-    """获取持仓（带缓存，避免高频查询）"""
-    global _last_ctp_positions, _last_ctp_positions_time
-    now = time.time()
-    if now - _last_ctp_positions_time < 10:
-        return _last_ctp_positions
-    adapter = await _get_adapter()
-    if adapter is None:
-        return []
-    _last_ctp_positions = await adapter.query_positions()
-    _last_ctp_positions_time = now
-    return _last_ctp_positions
-
-async def query_ctp_account_raw() -> dict:
-    """获取资金（带缓存）"""
-    global _last_ctp_account, _last_ctp_account_time
-    now = time.time()
-    if now - _last_ctp_account_time < 10:
-        return _last_ctp_account
-    adapter = await _get_adapter()
-    if adapter is None:
-        return {}
-    _last_ctp_account = await adapter.query_account()
-    _last_ctp_account_time = now
-    return _last_ctp_account
-
-_last_ctp_account: dict = {}
-_last_ctp_account_time: float = 0
 
 
 async def _generate_ml_signal(strategy_name: str, bars: list, gateway, auto_execute: bool = False) -> dict:
@@ -889,14 +867,8 @@ async def _generate_ml_signal(strategy_name: str, bars: list, gateway, auto_exec
 
     risk_checker = RiskChecker()
     risk_checker.record_signal(signal)
-    positions = await query_ctp_positions_raw()
-    account = await query_ctp_account_raw()
     # 传显式权益，避免被 SET equity(price) 搞坏的 DB 值影响
-    risk_result = risk_checker.check(
-        signal, positions=positions, account=account,
-        current_equity=GoldSettings().backtest_capital,
-        initial_capital=GoldSettings().backtest_capital,
-    )
+    risk_result = await _check_risk_with_ctp(signal, equity=GoldSettings().backtest_capital)
 
     signal_output = SignalOutput()
     advice = signal_output.output(signal, risk_result)
@@ -944,13 +916,7 @@ async def _generate_rl_signal(strategy_name: str, bars: list, gateway, auto_exec
     # 风控检查
     risk_checker = RiskChecker()
     risk_checker.record_signal(signal)
-    positions = await query_ctp_positions_raw()
-    account = await query_ctp_account_raw()
-    risk_result = risk_checker.check(
-        signal, positions=positions, account=account,
-        current_equity=GoldSettings().backtest_capital,
-        initial_capital=GoldSettings().backtest_capital,
-    )
+    risk_result = await _check_risk_with_ctp(signal, equity=GoldSettings().backtest_capital)
 
     # 输出交易建议（内含保存信号+创建订单）
     signal_output = SignalOutput()
@@ -2052,36 +2018,49 @@ async def get_ctp_status():
 @router.get("/ctp/positions")
 async def get_ctp_positions():
     """实时持仓"""
+    from backend.gold.trading.connectors.ctp_client import CtpQueryError
     client = await _get_adapter()
     if client is None:
         return {"success": True, "data": [], "message": "未启用"}
-    positions = await client.query_positions()
+    try:
+        positions = await client.query_positions()
+    except CtpQueryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"success": True, "data": positions}
 
 
 @router.get("/ctp/account")
 async def get_ctp_account():
     """账户资金信息"""
+    from backend.gold.trading.connectors.ctp_client import CtpQueryError
     client = await _get_adapter()
     if client is None:
         return {"success": True, "data": {}, "message": "未启用"}
-    account = await client.query_account()
+    try:
+        account = await client.query_account()
+    except CtpQueryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"success": True, "data": account}
 
 
 @router.get("/ctp/orders")
 async def get_ctp_orders():
     """当日委托记录"""
+    from backend.gold.trading.connectors.ctp_client import CtpQueryError
     client = await _get_adapter()
     if client is None:
         return {"success": True, "data": [], "message": "未启用"}
-    orders = await client.query_orders()
+    try:
+        orders = await client.query_orders()
+    except CtpQueryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"success": True, "data": orders}
 
 
 @router.get("/ctp/data")
 async def get_ctp_data():
     """全量数据（一次调用返回状态+持仓+资金+委托）"""
+    from backend.gold.trading.connectors.ctp_client import CtpQueryError
     client = await _get_adapter()
     if client is None:
         from backend.gold.core.config import GoldSettings
@@ -2100,9 +2079,12 @@ async def get_ctp_data():
         }
 
     status = client.get_status()
-    positions = await client.query_positions()
-    account = await client.query_account()
-    orders = await client.query_orders()
+    try:
+        positions = await client.query_positions()
+        account = await client.query_account()
+        orders = await client.query_orders()
+    except CtpQueryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     return {
         "success": True,
