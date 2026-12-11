@@ -696,12 +696,11 @@ class AllWeatherAurora(Strategy):
     def _rebalance(self, date_str: str):
         """用内联全天候权重 → 调仓至目标（无 DB 前视）"""
         pool = self._pool_codes()
-        # 收集截至该日的净值序列
-        nav_series: dict[str, list[float]] = {}
-        for code in pool:
-            series = [n for d, n in self._hist.get(code, []) if d <= date_str]
-            if len(series) >= 20:
-                nav_series[code] = series
+        from backend.core.aligned_nav import align_nav_histories
+        eligible = [code for code in pool if sum(d <= date_str for d, _ in self._hist.get(code, [])) >= 20]
+        nav_series = align_nav_histories(self._hist, eligible, through=date_str)
+        if len(eligible) >= 2 and not nav_series:
+            raise ValueError('基金共同日期的净值数据不足，无法计算组合权重')
 
         if not nav_series:
             return
@@ -1056,12 +1055,11 @@ class AuroraBlQuadrant(Strategy):
 
     def _rebalance(self, date_str: str):
         pool = self._pool_codes()
-        # 收集截至该日的净值序列（只用已到数据，无前视）
-        nav_series: dict[str, list[float]] = {}
-        for code in pool:
-            series = [n for d, n in self._hist.get(code, []) if d <= date_str]
-            if len(series) >= 20:
-                nav_series[code] = series
+        from backend.core.aligned_nav import align_nav_histories
+        eligible = [code for code in pool if sum(d <= date_str for d, _ in self._hist.get(code, [])) >= 20]
+        nav_series = align_nav_histories(self._hist, eligible, through=date_str)
+        if len(eligible) >= 2 and not nav_series:
+            raise ValueError('基金共同日期的净值数据不足，无法计算组合权重')
 
         if not nav_series:
             return
@@ -1227,11 +1225,12 @@ class _AuroraAllocationBase(Strategy):
         return {c: w * scale for c, w in weights.items()}
 
     def _rebalance(self, date_str: str):
-        nav_series: dict[str, list[float]] = {}
-        for code in self._pool_codes():
-            series = [n for d, n in self._hist.get(code, []) if d <= date_str]
-            if len(series) >= 20:
-                nav_series[code] = series
+        from backend.core.aligned_nav import align_nav_histories
+        eligible = [code for code in self._pool_codes()
+                    if sum(d <= date_str for d, _ in self._hist.get(code, [])) >= 20]
+        nav_series = align_nav_histories(self._hist, eligible, through=date_str)
+        if len(eligible) >= 2 and not nav_series:
+            raise ValueError('基金共同日期的净值数据不足，无法计算组合权重')
 
         valid_codes = list(nav_series.keys())
         if len(valid_codes) < 2:

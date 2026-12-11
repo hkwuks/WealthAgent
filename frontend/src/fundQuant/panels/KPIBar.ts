@@ -95,7 +95,7 @@ export class KPIBar extends PanelBase {
         max_drawdown: d.max_drawdown ?? 0,
         sharpe_ratio: d.sharpe_ratio ?? 0,
         volatility: d.volatility ?? 0,
-        benchmark_return: d.benchmark_return ?? 0,
+        benchmark_return: d.benchmark_return ?? null,
         signal_count: d.signal_count ?? { buy: 0, sell: 0, hold: 0 },
       })
     } catch {
@@ -138,7 +138,7 @@ export class KPIBar extends PanelBase {
         case 'annual_return':
           valEl.textContent = d.annual_return != null ? fmtPct(d.annual_return) : '--'
           valEl.className = `kpi-value ${cls(d.annual_return ?? 0)}`
-          if (subEl && d.benchmark_return != null) subEl.textContent = `基准: ${fmtPct(d.benchmark_return)}`
+          if (subEl) subEl.textContent = d.benchmark_return != null ? `基准: ${fmtPct(d.benchmark_return)}` : '基准: 暂无'
           break
         case 'max_drawdown':
           valEl.textContent = d.max_drawdown != null ? fmtPct(d.max_drawdown) : '--'

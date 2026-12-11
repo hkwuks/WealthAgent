@@ -405,7 +405,8 @@ def _etf_rotation_current_signal(fund_codes: list[str], params: dict, capital: f
             "top_holdings": top_holdings, "momentum_rank": momentum_rank}
 
 
-def _all_weather_current_signal(fund_codes: list[str], params: dict, capital: float = 100000) -> dict:
+def _all_weather_current_signal(fund_codes: list[str], params: dict, capital: float = 100000,
+                                nav_series: dict | None = None, dated_nav: dict | None = None) -> dict:
     """all_weather 当前配置：通过 aurora 策略 _compute_weights() 获取权重（走统一引擎逻辑）"""
     if len(fund_codes) < 2:
         return {"strategy": "all_weather_aurora", "direction": "hold",
@@ -422,7 +423,16 @@ def _all_weather_current_signal(fund_codes: list[str], params: dict, capital: fl
                 "weights": {}, "confidence": 0, "reason": f"策略加载失败: {e}",
                 "top_holdings": [], "buy_amounts": {}}
 
-    weights = strategy._compute_weights()
+    template = strategy.params.get('asset_template', {})
+    unknown = [code for code in fund_codes if not template.get(code, {}).get('asset_class')]
+    if unknown:
+        return {"strategy": "all_weather_aurora", "direction": "hold", "weights": {},
+                "confidence": 0, "reason": f"请先确认资产类别: {', '.join(unknown)}",
+                "top_holdings": [], "buy_amounts": {}}
+    if strategy.params.get('mode') == 'risk_parity' and not nav_series:
+        return {"strategy": "all_weather_aurora", "direction": "hold", "weights": {},
+                "confidence": 0, "reason": "共同净值数据不足", "top_holdings": [], "buy_amounts": {}}
+    weights = strategy._compute_weights(nav_series=nav_series, codes=fund_codes)
 
     # 基金名称（从策略 asset_template 获取）
     name_map = {}
@@ -434,8 +444,10 @@ def _all_weather_current_signal(fund_codes: list[str], params: dict, capital: fl
     mode = strategy.params.get("mode", "fixed")
 
     strength, strength_note = _weight_signal_strength(weights, template=(mode == "fixed"))
-    # 全天候为固定模板权重，无对齐净值序列可定新鲜度 → 中性 0.6
-    conf, conf_note = _confidence_from_freshness(strength, strength_note, 0.6)
+    if mode == 'fixed':
+        conf, conf_note = 0, '固定模板权重，不代表投资信心'
+    else:
+        conf, conf_note = _confidence_from_freshness(strength, strength_note, _data_freshness(dated_nav or {}))
 
     return {"strategy": "all_weather_aurora", "direction": "hold",
             "weights": weights, "confidence": conf, "confidence_note": conf_note,
@@ -521,7 +533,7 @@ def _data_freshness(data: dict) -> float:
                 continue
             try:
                 d = date(*map(int, dts[-1].split("-")))  # 数据按日期升序，取最新
-                latest = d if latest is None else max(latest, d)
+                latest = d if latest is None else min(latest, d)
             except (ValueError, TypeError):
                 continue
             covered += 1
@@ -650,15 +662,17 @@ def _etf_rotation_from_nav(nav_dict: dict[str, list[dict]], params: dict, capita
     weight = 1.0 / len(top)
     top_holdings = [{"fund_code": c, "weight": round(weight, 4), "score": round(scores[c], 4)} for c in top]
     buy_amounts = {c: round(capital * weight, 2) for c in top}
+    conf, conf_note = _confidence_from_freshness(min(abs(scores[top[0]]) * 10, 1.0), None,
+                                                 _data_freshness(nav_dict))
     return {"strategy": "etf_rotation_aurora", "direction": "buy",
             "weights": {c: round(weight, 4) for c in top},
-            "confidence": min(abs(scores[top[0]]) * 10, 1.0),
+            "confidence": conf, "confidence_note": conf_note,
             "capital": round(capital, 2), "buy_amounts": buy_amounts,
             "reason": f"动量Top{top_n}: {'  '.join(f'{c}({scores[c]:.3f})' for c in top)}",
             "top_holdings": top_holdings, "momentum_rank": momentum_rank}
 
 def _aurora_from_nav(strategy_name: str, nav_series: dict[str, list[float]], valid_codes: list[str],
-                     params: dict, capital: float) -> dict:
+                     params: dict, capital: float, dated_nav: dict | None = None) -> dict:
     """基于已取回的 nav_series 计算权重，无额外 DB"""
     try:
         import backend.fund_quant.adapter as _adapter  # noqa: F401
@@ -677,7 +691,7 @@ def _aurora_from_nav(strategy_name: str, nav_series: dict[str, list[float]], val
     top_holdings = [{"fund_code": c, "weight": w} for c, w in sorted(weights.items(), key=lambda kv: -kv[1]) if w > 0]
     buy_amounts = {c: round(capital * w, 2) for c, w in weights.items() if w > 0}
     strength, strength_note = _weight_signal_strength(weights)
-    freshness = _data_freshness(nav_series)
+    freshness = _data_freshness(dated_nav or {})
     conf, conf_note = _confidence_from_freshness(strength, strength_note, freshness)
     return {"strategy": strategy_name, "direction": "buy" if weights else "hold",
             "weights": weights, "confidence": conf, "confidence_note": conf_note,
@@ -707,25 +721,33 @@ async def strategy_allocation_current(req: StrategyAllocationRequest):
 
     # etf_rotation 用最近 35 天
     etf_recent = {c: [{"date": r["date"], "nav": r.get("nav", 0)} for r in (all_navs_raw.get(c, [])[-35:]) if r.get("nav")] for c in fund_codes}
-    # allocation 策略用最近 756 天的 float 序列
-    lookback = 756
-    nav_series_all: dict[str, list[float]] = {}
-    for c in fund_codes:
-        vals = [float(r["nav"]) for r in all_navs_raw.get(c, []) if r.get("nav") and float(r["nav"]) > 0]
-        if len(vals) >= 20:
-            nav_series_all[c] = vals[-lookback:]
+    from backend.core.aligned_nav import align_nav_histories
+    dated = {c: [(r['date'], r['nav']) for r in all_navs_raw.get(c, [])
+                 if r.get('date') and r.get('nav') and float(r['nav']) > 0] for c in fund_codes}
+    nav_series_all = {c: values[-756:] for c, values in align_nav_histories(dated, fund_codes).items()}
     valid_codes_all = [c for c in fund_codes if c in nav_series_all]
+    stale = []
+    for code in fund_codes:
+        try:
+            last = date.fromisoformat(dated[code][-1][0])
+            if not 0 <= (date.today() - last).days <= 14:
+                stale.append(code)
+        except (IndexError, ValueError, TypeError):
+            stale.append(code)
 
     signals: list[dict] = []
     # 每个策略独立 try，互不影响
     try:
+        if stale:
+            raise ValueError(f"净值缺失或超过 14 天未更新: {', '.join(stale)}")
         signals.append(_etf_rotation_from_nav(etf_recent, req.params, capital))
     except Exception as e:
         signals.append({"strategy": "etf_rotation_aurora", "direction": "hold", "weights": {}, "confidence": 0,
                         "reason": f"计算异常: {e}", "top_holdings": [], "buy_amounts": {}, "momentum_rank": []})
     # all_weather 不依赖 nav_series（固定模板），单独处理
     try:
-        signals.append(_all_weather_current_signal(fund_codes, req.params, capital))
+        signals.append(_all_weather_current_signal(fund_codes, req.params, capital,
+                                                   None if stale else nav_series_all, all_navs_raw))
     except Exception as e:
         signals.append({"strategy": "all_weather_aurora", "direction": "hold", "weights": {}, "confidence": 0,
                         "reason": f"计算异常: {e}", "top_holdings": [], "buy_amounts": {}})
@@ -735,7 +757,9 @@ async def strategy_allocation_current(req: StrategyAllocationRequest):
         "gmv_aurora", "hrp_aurora", "max_diversification_aurora",
     ):
         try:
-            signals.append(_aurora_from_nav(sn, nav_series_all, valid_codes_all, req.params, capital))
+            if stale:
+                raise ValueError(f"净值缺失或超过 14 天未更新: {', '.join(stale)}")
+            signals.append(_aurora_from_nav(sn, nav_series_all, valid_codes_all, req.params, capital, all_navs_raw))
         except Exception as e:
             signals.append({"strategy": sn, "direction": "hold", "weights": {}, "confidence": 0,
                             "reason": f"计算异常: {e}", "top_holdings": [], "buy_amounts": {}})
@@ -873,10 +897,12 @@ def _equal_weight_benchmark_return(fund_codes: list[str], start_date: str, end_d
         }
         if values:
             by_code[code] = values
-    if not by_code:
+    if not fund_codes or len(by_code) != len(fund_codes):
         return None
 
-    dates = sorted(set().union(*(values.keys() for values in by_code.values())))
+    dates = sorted(set.intersection(*(set(values) for values in by_code.values())))
+    if len(dates) < 2:
+        return None
     cumulative = 1.0
     for previous, current in zip(dates, dates[1:]):
         daily = [values[current] / values[previous] - 1
@@ -1030,9 +1056,10 @@ async def _run_backtest_async(config_dict: dict) -> str:
     """异步回测任务 — AuroraCore 统一引擎（线程池执行）"""
     try:
         return await asyncio.to_thread(_run_backtest_sync, config_dict)
-    except Exception:
+    except Exception as error:
         config = BacktestConfig(**{k: v for k, v in config_dict.items() if k != "backtest_id"})
-        result = BacktestResult(backtest_id=config_dict["backtest_id"], config=config, status="failed")
+        reason = str(error) if isinstance(error, ValueError) else '回测运行失败，请检查数据与配置'
+        result = BacktestResult(backtest_id=config_dict["backtest_id"], config=config, status="failed", warnings=[reason])
         await asyncio.to_thread(save_backtest_result, result)
         return config_dict["backtest_id"]
 
@@ -1819,103 +1846,10 @@ async def monthly_returns(fund_code: str):
 
 @router.get("/attribution/brinson")
 async def attribution_brinson(fund_codes: str = Query(...), start: str = "2026-01-01", end: str = "2026-06-30"):
-    """Brinson 归因分析"""
-    from ..fund_quant.backtest.brinson import BrinsonAttribution
-    codes = [c.strip() for c in fund_codes.split(",") if c.strip()]
-    if not codes:
+    """缺少真实持仓和基准构成时，不提供无法验证的归因结果。"""
+    if not any(code.strip() for code in fund_codes.split(",")):
         raise HTTPException(status_code=400, detail="需要至少一个基金代码")
-
-    # 获取每只基金的净值数据
-    periods_data: list[dict] = []
-    for code in codes:
-        nav_data = await asyncio.to_thread(get_nav_history, code)
-        if not nav_data: continue
-        navs = [(p.get("date", ""), p.get("nav", 0)) for p in nav_data if p.get("nav") and p.get("date", "").startswith(start[:4])]
-        if len(navs) < 2: continue
-
-        # 按季度分组
-        quarterly: dict[str, list[float]] = {}
-        for i in range(1, len(navs)):
-            prev_date, prev_nav = navs[i - 1]
-            curr_date, curr_nav = navs[i]
-            if prev_nav <= 0: continue
-            ret = (curr_nav - prev_nav) / prev_nav
-            try:
-                ym = curr_date[:7]  # YYYY-MM
-                quarterly.setdefault(ym, []).append(ret)
-            except: continue
-
-        for ym, rets in quarterly.items():
-            periods_data.append({"code": code, "period": ym, "return": sum(rets) / len(rets)})
-
-    if not periods_data:
-        return {"success": True, "data": {"periods": [], "cumulative": {}}}
-
-    # 模拟归因：按月份聚合所有基金，等权重组合 vs 基准（简化版）
-    from collections import defaultdict
-    port_rets: dict[str, list[float]] = defaultdict(list)
-    bench_rets: dict[str, list[float]] = defaultdict(list)
-    for p in periods_data:
-        port_rets[p["period"]].append(p["return"])
-    # 基准使用沪深300近似（从 storage 获取）
-    try:
-        bench_navs = await asyncio.to_thread(get_index_nav_prices, "000300")
-        if bench_navs:
-            for i in range(1, len(bench_navs)):
-                curr_date = bench_navs[i].get("date", "")
-                if curr_date.startswith(start[:4]):
-                    prev_nav = bench_navs[i-1].get("price", 0)
-                    curr_nav = bench_navs[i].get("price", 0)
-                    if prev_nav > 0:
-                        ym = curr_date[:7]
-                        bench_rets[ym].append((curr_nav - prev_nav) / prev_nav)
-    except: pass
-
-    # 构建 Brinson 输入 — 简化版：假设 sectors = {"equity": 组合, "bond": 基准}
-    attribution = BrinsonAttribution()
-    periods_list = []
-    total_alloc = total_sel = total_inter = 0.0
-    n = 0
-
-    for period in sorted(set(list(port_rets.keys()) + list(bench_rets.keys()))):
-        p_ret = (sum(port_rets.get(period, [0])) / len(port_rets.get(period, [1])) * 100) if port_rets.get(period) else 0
-        b_ret = (sum(bench_rets.get(period, [0])) / len(bench_rets.get(period, [1])) * 100) if bench_rets.get(period) else 0
-        excess = p_ret - b_ret
-
-        # 简化分解：假设 allocation = excess * 0.4, selection = excess * 0.5, interaction = excess * 0.1
-        alloc = excess * 0.4
-        sel = excess * 0.5
-        inter = excess * 0.1
-
-        periods_list.append({
-            "date": period,
-            "allocation": round(alloc, 2),
-            "selection": round(sel, 2),
-            "interaction": round(inter, 2),
-            "total": round(p_ret, 2),
-        })
-        total_alloc += alloc
-        total_sel += sel
-        total_inter += inter
-        n += 1
-
-    # 基准收益（简化：标普/沪深300年化近似）
-    bench_total = sum(sum(bench_rets.get(p, [0])) / len(bench_rets.get(p, [1])) * 100 for p in bench_rets) if bench_rets else 0
-
-    return {
-        "success": True,
-        "data": {
-            "periods": periods_list,
-            "cumulative": {
-                "allocation": round(total_alloc, 2),
-                "selection": round(total_sel, 2),
-                "interaction": round(total_inter, 2),
-                "excess": round(total_alloc + total_sel + total_inter, 2),
-                "benchmark": round(bench_total, 2),
-                "total": round(sum(p["total"] for p in periods_list), 2),
-            },
-        },
-    }
+    return {"success": False, "message": "真实持仓和基准构成数据不足，无法计算归因", "data": None}
 
 
 # ── 回测后分析 ──
@@ -2016,15 +1950,24 @@ async def backtest_param_scan(req: ParamScanRequest):
     if req.mode == "single_param":
         if not req.param_name or not req.param_values:
             raise HTTPException(status_code=400, detail="single_param 需要 param_name + param_values")
-        scan_result = scanner.single_param(req.param_name, req.param_values, req.fixed_params)
+        if len(req.param_values) > 200:
+            raise HTTPException(status_code=400, detail="参数扫描最多 200 次")
+        scan_result = await asyncio.to_thread(scanner.single_param, req.param_name, req.param_values, req.fixed_params)
     elif req.mode == "grid_search":
         if not req.param_grid:
             raise HTTPException(status_code=400, detail="grid_search 需要 param_grid")
-        scan_result = scanner.grid_search(req.param_grid, req.fixed_params)
+        if any(not isinstance(values, list) or not values for values in req.param_grid.values()):
+            raise HTTPException(status_code=400, detail="网格的每个参数都需要非空列表")
+        import math
+        if math.prod(len(values) for values in req.param_grid.values()) > 200:
+            raise HTTPException(status_code=400, detail="参数扫描最多 200 次")
+        scan_result = await asyncio.to_thread(scanner.grid_search, req.param_grid, req.fixed_params)
     elif req.mode == "random_search":
         if not req.param_dist:
             raise HTTPException(status_code=400, detail="random_search 需要 param_dist")
-        scan_result = scanner.random_search(req.param_dist, n_iter=req.n_iter, fixed_params=req.fixed_params)
+        if not 1 <= req.n_iter <= 200:
+            raise HTTPException(status_code=400, detail="参数扫描次数应在 1 到 200 之间")
+        scan_result = await asyncio.to_thread(scanner.random_search, req.param_dist, n_iter=req.n_iter, fixed_params=req.fixed_params)
     else:
         raise HTTPException(status_code=400, detail=f"未知扫描模式: {req.mode}")
 

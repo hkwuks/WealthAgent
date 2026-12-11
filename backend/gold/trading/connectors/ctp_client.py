@@ -32,13 +32,14 @@ _THOST_F_CLOSETODAY = "2"  # THOST_FTDC_F_CloseToday
 # 订单状态映射
 _ORDER_STATUS_MAP = {
     "0": "all_traded",     # 全部成交
-    "1": "part_traded",    # 部分成交
-    "2": "not_traded",     # 未成交
-    "3": "canceled",       # 已撤销
-    "4": "part_canceled",  # 部分撤销
-    "5": "unknown",        # 未知
-    "a": "not_traded",     # 未成交
-    "b": "trading",        # 正在申报
+    "1": "part_traded",    # 部分成交，剩余仍在队列
+    "2": "part_traded_not_queueing",  # 部分成交，不在队列
+    "3": "not_traded",     # 未成交，仍在队列
+    "4": "not_traded_not_queueing",  # 未成交，不在队列
+    "5": "canceled",       # 已撤销
+    "a": "unknown",        # 未知
+    "b": "not_touched",    # 条件单未触发
+    "c": "touched",        # 条件单已触发
 }
 
 
@@ -128,6 +129,8 @@ class CtpClient:
         self._td_logged_in = False
         self._front_id = 0
         self._session_id = 0
+        self._order_ref_lock = threading.Lock()
+        self._next_order_ref = 1
 
         # 异步队列
         self.tick_queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
@@ -227,14 +230,22 @@ class CtpClient:
             def OnRspUserLogin(self, pRspUserLogin, pRspInfo, nRequestID, bIsLast):
                 if pRspInfo.ErrorID == 0:
                     logger.info(f"[CTP Trader] 交易登录成功 front_id={pRspUserLogin.FrontID} session_id={pRspUserLogin.SessionID}")
-                    client._td_logged_in = True
+                    try:
+                        next_ref = int(pRspUserLogin.MaxOrderRef or 0) + 1
+                    except (AttributeError, TypeError, ValueError):
+                        logger.error("[CTP Trader] 柜台委托编号无效，停止下单")
+                        client._td_logged_in = False
+                        return
                     client._front_id = pRspUserLogin.FrontID
                     client._session_id = pRspUserLogin.SessionID
+                    with client._order_ref_lock:
+                        client._next_order_ref = max(client._next_order_ref, next_ref)
+                    client._td_logged_in = True
                 else:
                     logger.error(f"[CTP Trader] 交易登录失败: {pRspInfo.ErrorID} {pRspInfo.ErrorMsg}")
 
             def OnRspOrderInsert(self, pInputOrder, pRspInfo, nRequestID, bIsLast):
-                ref = pInputOrder.RequestID
+                ref = pInputOrder.OrderRef
                 if pRspInfo.ErrorID != 0:
                     logger.warning(f"[CTP] 下单失败 ref={ref}: {pRspInfo.ErrorMsg}")
                     client._notify({"type": "order_rejected", "ref": ref, "error": pRspInfo.ErrorMsg})
@@ -421,7 +432,12 @@ class CtpClient:
             logger.error("[CTP] 未登录，无法下单")
             return -1
 
-        ref = order_ref or int(time.time() * 1000) % 1000000
+        if order_ref:
+            ref = order_ref
+        else:
+            with self._order_ref_lock:
+                ref = self._next_order_ref
+                self._next_order_ref += 1
 
         field = self._td_module.CThostFtdcInputOrderField()
         field.BrokerID = self._cfg.broker_id

@@ -35,7 +35,7 @@ export interface PortfolioKPI {
   max_drawdown: number
   sharpe_ratio: number
   volatility: number
-  benchmark_return: number
+  benchmark_return: number | null
   signal_count: { buy: number; sell: number; hold: number }
 }
 

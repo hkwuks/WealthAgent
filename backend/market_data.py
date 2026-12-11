@@ -275,8 +275,7 @@ class StockPriceAPI:
 
     async def _ensure_session(self):
         if self.session is None or self.session.closed:
-            # 移除 cookie_jar 避免反爬问题，ssl=False 避免某些平台的 SSL 验证问题
-            connector = aiohttp.TCPConnector(limit=10, limit_per_host=5, ttl_dns_cache=300, ssl=False)
+            connector = aiohttp.TCPConnector(limit=10, limit_per_host=5, ttl_dns_cache=300)
             self.session = aiohttp.ClientSession(connector=connector)
         return self.session
 
@@ -1269,8 +1268,7 @@ class IndexPriceAPI:
 
     async def _ensure_session(self):
         if self.session is None or self.session.closed:
-            # 移除 cookie_jar 避免反爬问题，ssl=False 避免某些平台的 SSL 验证问题
-            connector = aiohttp.TCPConnector(limit=10, limit_per_host=5, ttl_dns_cache=300, ssl=False)
+            connector = aiohttp.TCPConnector(limit=10, limit_per_host=5, ttl_dns_cache=300)
             self.session = aiohttp.ClientSession(connector=connector)
         return self.session
 
@@ -1547,7 +1545,7 @@ class BondIndexAPI:
 
     async def _ensure_session(self):
         if self.session is None or self.session.closed:
-            connector = aiohttp.TCPConnector(limit=10, limit_per_host=5, ttl_dns_cache=300, ssl=False)
+            connector = aiohttp.TCPConnector(limit=10, limit_per_host=5, ttl_dns_cache=300)
             self.session = aiohttp.ClientSession(connector=connector)
         return self.session
 
