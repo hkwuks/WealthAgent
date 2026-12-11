@@ -67,7 +67,7 @@ class GoldSignal(BaseModel):
 
 
 class OrderStatus(str, Enum):
-    PENDING = "pending"          # 待风控
+    PENDING = "pending"          # 待处理或待柜台确认
     ACCEPTED = "accepted"        # 风控通过，待成交
     REJECTED = "rejected"        # 风控拒绝
     PARTIAL = "partial"          # 部分成交

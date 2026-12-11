@@ -46,13 +46,30 @@ export class Attribution extends PanelBase {
   async refresh(): Promise<void> {
     if (!this.el) return
     const codes = state.get('fundPool').map(f => f.fund_code)
-    if (!codes.length) return
+    if (!codes.length) {
+      this.showMessage('请选择基金后再查看归因')
+      return
+    }
     try {
       const res = await fundQuantApi.getAttribution(codes, '2026-01-01', '2026-06-30')
-      if (!res.success) return
+      if (!res.success || !res.data) {
+        this.showMessage(res.message || '数据不足，无法计算归因')
+        return
+      }
       this.renderChart(res.data)
       this.renderSummary(res.data.cumulative)
-    } catch { /* ignore */ }
+    } catch {
+      this.showMessage('归因数据获取失败，请稍后重试')
+    }
+  }
+
+  private showMessage(message: string): void {
+    this.chart?.dispose()
+    this.chart = null
+    const chartEl = this.el?.querySelector<HTMLElement>('.attr-chart')
+    if (chartEl) chartEl.textContent = message
+    const summaryEl = this.el?.querySelector<HTMLElement>('.attr-summary')
+    if (summaryEl) summaryEl.textContent = ''
   }
 
   private renderChart(data: AttributionResult): void {

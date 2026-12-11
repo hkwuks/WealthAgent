@@ -28,8 +28,8 @@ def test_estimated_fill_does_not_mark_exchange_order_filled():
                             SimpleNamespace(simulate_fill=lambda *args: estimate))
     result = executor.execute(signal, 500)
     assert result["ctp_status"] == "sent"
-    assert result["order"]["status"] == OrderStatus.ACCEPTED
-    assert result["sim_trade"]["price"] == 500
+    assert result["order"]["status"] == OrderStatus.PENDING
+    assert result["sim_trade"] is None
 
 
 def test_failed_request_is_not_reported_as_submitted():
@@ -39,6 +39,7 @@ def test_failed_request_is_not_reported_as_submitted():
     sim = Mock()
     result = LiveExecutor(SimpleNamespace(send_order=lambda **kwargs: -1), manager, sim).execute(signal, 500)
     assert not result["executed"]
+    assert result["order"]["status"] == OrderStatus.REJECTED
     assert result["ctp_status"] == "failed"
     assert result["reason"]
     sim.simulate_fill.assert_not_called()

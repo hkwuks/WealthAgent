@@ -26,7 +26,6 @@ class LiveExecutor:
         self.adapter = adapter
         self.om = order_manager
         self.sim = sim_account or InternalSimAccount()
-        self._ref_counter: int = 0
 
     def execute(self, signal: GoldSignal, market_price: float = 0) -> dict:
         """
@@ -50,22 +49,22 @@ class LiveExecutor:
             return {"order": order, "executed": False, "reason": "风控拒绝"}
 
         # 发送到交易后端
-        self._ref_counter += 1
+        order.status = OrderStatus.PENDING
         ref = self.adapter.send_order(
             symbol=signal.symbol,
             direction=signal.direction,
             price=signal.price,
             volume=signal.volume,
-            order_ref=self._ref_counter,
+            order_ref=0,
         )
 
         executed = ref > 0
         ctp_status = "sent" if executed else "failed"
+        if not executed:
+            order.status = OrderStatus.REJECTED
 
         # 内部模拟
         sim_trade = None
-        if executed and market_price > 0:
-            sim_trade = self.sim.simulate_fill(signal, market_price)
 
         return {
             "order": order.model_dump(),
