@@ -162,14 +162,7 @@ class CtpAdapter(TradingAdapter):
             raise CtpQueryError("柜台回报记录尚未启动")
         started_at = datetime.now(timezone.utc).isoformat()
         events = await self._client.query_execution_snapshot(trading_day)
-        if len(self._journal_tasks) >= 10000:
-            raise CtpQueryError("回报写入繁忙，请稍后重试补查")
-        write = asyncio.create_task(self._record_snapshot(trading_day, started_at, events))
-        self._track_journal_write(write)
-        try:
-            inserted = await asyncio.shield(write)
-        except Exception as exc:
-            raise CtpQueryError("柜台补查结果未能写入账本") from exc
+        inserted = await self._commit_recovery(self._journal.record_broker_snapshot, trading_day, started_at, events)
         reconciliation = await self.query_reconciliation(trading_day)
         return {
             **reconciliation,
@@ -178,9 +171,29 @@ class CtpAdapter(TradingAdapter):
             "events_inserted": inserted,
         }
 
-    async def _record_snapshot(self, trading_day: str, started_at: str, events: list[dict]) -> int:
+    async def check_settlement_statement(self, trading_day: str) -> dict:
+        if self._journal is None:
+            raise CtpQueryError("柜台回报记录尚未启动")
+        checked_at = datetime.now(timezone.utc).isoformat()
+        receipt = await self._client.query_settlement_statement(trading_day)
+        if receipt is None:
+            return {"status": "not_returned"}
+        await self._commit_recovery(self._journal.record_settlement_receipt, trading_day, checked_at, receipt)
+        return {"status": "received", "checked_at": checked_at, **receipt}
+
+    async def _commit_recovery(self, write_record, *args):
+        if len(self._journal_tasks) >= 10000:
+            raise CtpQueryError("回报写入繁忙，请稍后重试补查")
+        write = asyncio.create_task(self._record_recovery(write_record, *args))
+        self._track_journal_write(write)
+        try:
+            return await asyncio.shield(write)
+        except Exception as exc:
+            raise CtpQueryError("柜台补查结果未能写入账本") from exc
+
+    async def _record_recovery(self, write_record, *args):
         async with self._journal_lock:
-            return await asyncio.to_thread(self._journal.record_broker_snapshot, trading_day, started_at, events)
+            return await asyncio.to_thread(write_record, *args)
 
     def get_status(self) -> dict:
         s = self._client.get_status()

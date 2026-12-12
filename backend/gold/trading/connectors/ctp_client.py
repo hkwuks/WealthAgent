@@ -21,6 +21,7 @@ from loguru import logger
 
 from backend.gold.core.models import GoldTickData, SignalDirection, OrderStatus
 from backend.gold.trading.connectors.ctp_config import CtpConfig
+from backend.gold.trading.connectors.ctp_settlement import settlement_fragment, settlement_receipt
 
 
 # ── 交易方向/开平映射（CTP → 系统） ────────────────────────────
@@ -67,6 +68,9 @@ def _trade_event(trade) -> dict:
         "trading_day": trade.TradingDay, "exchange_id": trade.ExchangeID,
         "order_sys_id": trade.OrderSysID,
     }
+
+
+_QUERY_ROW_BUILDERS = {"order": _order_event, "trade": _trade_event, "settlement": settlement_fragment}
 
 
 # ── 模块选择 ──────────────────────────────────────────────────
@@ -461,6 +465,10 @@ class CtpClient:
                 if self._generation == client._generation:
                     client._collect_snapshot("trade", pTrade, pRspInfo, nRequestID, bIsLast)
 
+            def OnRspQrySettlementInfo(self, pSettlementInfo, pRspInfo, nRequestID, bIsLast):
+                if self._generation == client._generation:
+                    client._collect_snapshot("settlement", pSettlementInfo, pRspInfo, nRequestID, bIsLast)
+
             def OnRspError(self, pRspInfo, nRequestID, bIsLast):
                 if self._generation == client._generation and pRspInfo and pRspInfo.ErrorID:
                     client._collect_snapshot(None, None, pRspInfo, nRequestID, bIsLast)
@@ -647,8 +655,14 @@ class CtpClient:
 
     def _submit_query(self, method: str, field, request_id: int) -> int:
         with self._native_request('td', require_login=True) as api:
+            request = getattr(api, method, None)
+            if not callable(request):
+                raise CtpQueryError("当前柜台 SDK 未提供该查询")
             self._next_query_at = time.monotonic() + _QUERY_INTERVAL_SECONDS
-            return getattr(api, method)(field, request_id)
+            try:
+                return request(field, request_id)
+            except NotImplementedError as exc:
+                raise CtpQueryError("当前柜台 SDK 未实现该查询") from exc
 
     async def _dispatch_query(self, method: str, query, request_id: int) -> int:
         delay = self._next_query_at - time.monotonic()
@@ -671,7 +685,7 @@ class CtpClient:
         event = None
         if row is not None and error is None:
             try:
-                event = _order_event(row) if kind == "order" else _trade_event(row)
+                event = _QUERY_ROW_BUILDERS[kind](row)
             except (AttributeError, TypeError, ValueError):
                 error = "柜台补查返回了无法解析的回报"
         self._loop.call_soon_threadsafe(self._receive_snapshot, request_id, event, error, last)
@@ -691,17 +705,22 @@ class CtpClient:
         if pending is not None:
             self._loop.call_soon_threadsafe(self._receive_snapshot, pending.request_id, None, error, True)
 
-    def _snapshot_session(self, trading_day: str) -> tuple:
+    def _broker_query_session(self) -> tuple[tuple[int, int, int], str]:
         with self._native_request('td', require_login=True) as api:
             with self._order_ref_lock:
                 identity = self._generation, self._front_id, self._session_id
-            if trading_day != str(api.GetTradingDay()).strip():
-                raise CtpQueryError("柜台只支持补查当前交易日")
+            broker_day = str(api.GetTradingDay()).strip()
             with self._order_ref_lock:
                 if (self._closing or not self._td_logged_in or
                         identity != (self._generation, self._front_id, self._session_id)):
                     raise CtpQueryError("补查期间交易会话已变化")
-            return identity
+            return identity, broker_day
+
+    def _snapshot_session(self, trading_day: str) -> tuple:
+        identity, broker_day = self._broker_query_session()
+        if trading_day != broker_day:
+            raise CtpQueryError("柜台只支持补查当前交易日")
+        return identity
 
     async def query_execution_snapshot(self, trading_day: str) -> list[dict]:
         """Fetch the current session's full order and trade responses."""
@@ -718,10 +737,37 @@ class CtpClient:
                 raise CtpQueryError("柜台补查返回了不同交易日的回报")
             return events
 
-    async def _fetch_snapshot_rows(self, kind: str, sdk_suffix: str) -> list[dict]:
-        query = getattr(self._td_module, f"CThostFtdcQry{sdk_suffix}Field")()
+    async def query_settlement_statement(self, trading_day: str) -> dict | None:
+        """Check a past daily broker statement and return its receipt only."""
+        async with self._order_query_lock:
+            session = await asyncio.to_thread(self._broker_query_session)
+            broker_day = session[1]
+            try:
+                if len(trading_day) != 8 or len(broker_day) != 8:
+                    raise ValueError
+                requested = datetime.strptime(trading_day, "%Y%m%d").date()
+                current = datetime.strptime(broker_day, "%Y%m%d").date()
+            except ValueError as exc:
+                raise CtpQueryError("无法确认结算单查询的交易日期") from exc
+            if requested >= current:
+                raise CtpQueryError("只支持核验柜台当前交易日之前的日结算单")
+            fragments = await self._fetch_snapshot_rows("settlement", "SettlementInfo", trading_day=trading_day)
+            if await asyncio.to_thread(self._broker_query_session) != session:
+                raise CtpQueryError("查询期间柜台交易日或会话发生变化")
+            try:
+                return settlement_receipt(fragments, trading_day, self._cfg.broker_id, self._cfg.user_id)
+            except ValueError as exc:
+                raise CtpQueryError(str(exc)) from exc
+
+    async def _fetch_snapshot_rows(self, kind: str, sdk_suffix: str, *, trading_day: str | None = None) -> list[dict]:
+        field_factory = getattr(self._td_module, f"CThostFtdcQry{sdk_suffix}Field", None)
+        if not callable(field_factory):
+            raise CtpQueryError("当前柜台 SDK 未提供该查询")
+        query = field_factory()
         query.BrokerID = self._cfg.broker_id
         query.InvestorID = self._cfg.user_id
+        if trading_day is not None:
+            query.TradingDay = trading_day
         pending = _SnapshotQuery(self._allocate_query_id(), kind, self._loop.create_future())
         self._snapshot_query = pending
         try:

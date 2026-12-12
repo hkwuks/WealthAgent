@@ -2112,6 +2112,27 @@ async def get_ctp_reconciliation_history(limit: int = Query(30, ge=1, le=90)):
     return {"success": True, "data": {"mode": config.mode, "days": days}}
 
 
+@router.post("/ctp/reconciliation/settlement/check")
+async def check_ctp_settlement_statement(trading_day: str = Query(..., pattern=r"^[0-9]{8}$")):
+    """Check a historic daily statement and store only its receipt."""
+    from backend.gold.trading.connectors.ctp_client import CtpQueryError
+
+    try:
+        datetime.strptime(trading_day, "%Y%m%d")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="交易日期无效") from exc
+
+    client = await _get_adapter()
+    if client is None:
+        raise HTTPException(status_code=503, detail="交易后端未启用")
+    try:
+        receipt = await client.check_settlement_statement(trading_day)
+    except CtpQueryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"success": True, "data": {"trading_day": trading_day, **receipt,
+                                        "recovery_complete": False}}
+
+
 @router.get("/ctp/data")
 async def get_ctp_data():
     """全量数据（一次调用返回状态+持仓+资金+委托）"""

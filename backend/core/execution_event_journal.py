@@ -62,6 +62,15 @@ class ExecutionEventJournal:
                 events_inserted INTEGER NOT NULL,
                 PRIMARY KEY(scope, trading_day)
             )''')
+            conn.execute('''CREATE TABLE IF NOT EXISTS execution_settlement_receipts (
+                scope TEXT NOT NULL,
+                trading_day TEXT NOT NULL,
+                checked_at TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                content_bytes INTEGER NOT NULL,
+                fragment_count INTEGER NOT NULL,
+                PRIMARY KEY(scope, trading_day)
+            )''')
 
     @contextmanager
     def _connect(self):
@@ -82,10 +91,7 @@ class ExecutionEventJournal:
     def record_broker_snapshot(self, trading_day: str, started_at: str, events: list[dict]) -> int:
         """Record the query and its events together, including a complete empty response."""
         self._validate_day(trading_day)
-        timestamp = datetime.fromisoformat(started_at)
-        if timestamp.tzinfo is None:
-            raise ValueError('snapshot timestamp must specify a timezone')
-        started_at = timestamp.astimezone(timezone.utc).isoformat()
+        started_at = self._utc_timestamp(started_at)
         if any(event.get('trading_day') != trading_day or event.get('type') not in {'order_status', 'trade'}
                for event in events):
             raise ValueError('snapshot contains a different trading day or unsupported row')
@@ -101,6 +107,28 @@ class ExecutionEventJournal:
                 WHERE excluded.started_at >= execution_broker_snapshots.started_at''',
                 (self._scope, trading_day, started_at, len(events), inserted))
             return inserted
+
+    def record_settlement_receipt(self, trading_day: str, checked_at: str, receipt: dict):
+        """Persist the receipt without treating the opaque statement as an execution event."""
+        self._validate_day(trading_day)
+        checked_at = self._utc_timestamp(checked_at)
+        with self._connect() as conn:
+            conn.execute('''INSERT INTO execution_settlement_receipts
+                    (scope, trading_day, checked_at, content_sha256, content_bytes, fragment_count)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scope, trading_day) DO UPDATE SET
+                    checked_at=excluded.checked_at, content_sha256=excluded.content_sha256,
+                    content_bytes=excluded.content_bytes, fragment_count=excluded.fragment_count
+                WHERE excluded.checked_at >= execution_settlement_receipts.checked_at''',
+                (self._scope, trading_day, checked_at, receipt['content_sha256'],
+                 receipt['content_bytes'], receipt['fragment_count']))
+
+    @staticmethod
+    def _utc_timestamp(value: str) -> str:
+        timestamp = datetime.fromisoformat(value)
+        if timestamp.tzinfo is None:
+            raise ValueError('timestamp must specify a timezone')
+        return timestamp.astimezone(timezone.utc).isoformat()
 
     def _insert_events(self, conn: sqlite3.Connection, events: list[dict]) -> int:
         cursor = conn.executemany(
@@ -172,8 +200,9 @@ class ExecutionEventJournal:
                     SELECT trading_day FROM execution_order_links WHERE scope = ?
                     UNION SELECT trading_day FROM execution_provider_events WHERE scope = ?
                     UNION SELECT trading_day FROM execution_broker_snapshots WHERE scope = ?
+                UNION SELECT trading_day FROM execution_settlement_receipts WHERE scope = ?
                 ) WHERE length(trading_day) = 8 AND trading_day NOT GLOB '*[^0-9]*'
-                ORDER BY trading_day DESC LIMIT ?''', (self._scope, self._scope, self._scope, limit)).fetchall()
+                ORDER BY trading_day DESC LIMIT ?''', (self._scope, self._scope, self._scope, self._scope, limit)).fetchall()
         return [{'trading_day': day, **self.reconciliation(day)['coverage']} for (day,) in days]
 
     def reconciliation(self, trading_day: str) -> dict:
@@ -187,6 +216,9 @@ class ExecutionEventJournal:
                 WHERE scope = ? AND trading_day = ? ORDER BY id''', (self._scope, trading_day)).fetchall()
             snapshot_row = conn.execute('''SELECT started_at, events_received, events_inserted
                 FROM execution_broker_snapshots WHERE scope = ? AND trading_day = ?''',
+                (self._scope, trading_day)).fetchone()
+            settlement_row = conn.execute('''SELECT checked_at, content_sha256, content_bytes, fragment_count
+                FROM execution_settlement_receipts WHERE scope = ? AND trading_day = ?''',
                 (self._scope, trading_day)).fetchone()
         local_orders = [{'front_id': front, 'session_id': session, 'ref': ref,
                          'local_order': json.loads(payload), 'submission_state': state}
@@ -252,11 +284,11 @@ class ExecutionEventJournal:
         for order in local_orders:
             identity = (order['front_id'], order['session_id'], order['ref'])
             order['provider_events'] = order_events.get(identity, [])
-        coverage = _summarize_coverage(local_orders, results, snapshot_row, bool(event_rows))
+        coverage = _summarize_coverage(local_orders, results, snapshot_row, settlement_row, bool(event_rows))
         return {'orders': local_orders, 'trades': results, 'coverage': coverage}
 
 
-def _summarize_coverage(orders: list[dict], trades: list[dict], snapshot_row, has_events: bool) -> dict:
+def _summarize_coverage(orders: list[dict], trades: list[dict], snapshot_row, settlement_row, has_events: bool) -> dict:
     confirmed_lots = {}
     trade_counts = dict.fromkeys(('matched', 'unmatched', 'conflict', 'incomplete'), 0)
     for trade in trades:
@@ -288,15 +320,23 @@ def _summarize_coverage(orders: list[dict], trades: list[dict], snapshot_row, ha
     if snapshot_row is not None:
         started_at, received, inserted = snapshot_row
         snapshot = {'started_at': started_at, 'events_received': received, 'events_inserted': inserted}
+    settlement = None
+    if settlement_row is not None:
+        checked_at, digest, size, fragments = settlement_row
+        settlement = {
+            'checked_at': checked_at, 'content_sha256': digest,
+            'content_bytes': size, 'fragment_count': fragments,
+        }
     problematic_trades = trade_counts['conflict'] + trade_counts['incomplete']
     if awaiting_final or missing_reported_fills or problematic_trades or trade_counts['unmatched']:
         status = 'needs_review'
     elif snapshot is not None:
         status = 'snapshot_recorded'
     else:
-        status = 'no_snapshot' if orders or has_events else 'not_observed'
+        status = 'no_snapshot' if orders or has_events or settlement else 'not_observed'
     return {
         'status': status, 'broker_snapshot': snapshot,
+        'settlement_statement': settlement,
         'orders_awaiting_final_report': awaiting_final,
         'orders_missing_reported_fills': missing_reported_fills,
         'trades_unmatched': trade_counts['unmatched'],
