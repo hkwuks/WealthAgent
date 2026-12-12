@@ -176,7 +176,7 @@ def test_stale_fund_blocks_data_dependent_allocation(monkeypatch):
 def test_parameter_scan_does_not_block_event_loop(monkeypatch):
     from backend.fund_quant.backtest.param_scanner import ParameterScanner, ScanResult
     monkeypatch.setattr(ParameterScanner, 'single_param', lambda *args: (time.sleep(.2) or ScanResult('single_param', [], [], 0)))
-    request = fund_quant.ParamScanRequest(strategy_name='all_weather_aurora', fund_codes=['A'],
+    request = fund_quant.ParamScanRequest(strategy_name='all_weather_aurora', fund_codes=['000001'],
                                          start_date='2020-01-01', end_date='2020-12-31',
                                          param_name='x', param_values=[1])
     async def check():
@@ -195,7 +195,7 @@ def test_parameter_scan_does_not_block_event_loop(monkeypatch):
 
 def test_parameter_scan_rejects_unbounded_grid():
     from fastapi import HTTPException
-    request = fund_quant.ParamScanRequest(strategy_name='all_weather_aurora', fund_codes=['A'],
+    request = fund_quant.ParamScanRequest(strategy_name='all_weather_aurora', fund_codes=['000001'],
                                          start_date='2020-01-01', end_date='2020-12-31',
                                          mode='grid_search', param_grid={'x': list(range(201))})
     with pytest.raises(HTTPException, match='200'):

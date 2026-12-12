@@ -75,8 +75,9 @@ class TestFundQuantAPI:
     def test_walk_forward_endpoint(self, client, monkeypatch):
         captured = {}
 
-        def validate(req):
+        def validate(req, confirmation_delays):
             captured["benchmark"] = req.benchmark
+            captured["confirmation_delays"] = confirmation_delays
             return {"method": "walk_forward", "summary": {"valid_windows": 1}}
 
         monkeypatch.setattr(
@@ -85,7 +86,7 @@ class TestFundQuantAPI:
         )
         res = client.post("/api/fund-quant/backtest/walk-forward", json={
             "strategy_name": "all_weather_aurora",
-            "fund_codes": ["510300", "518880"],
+            "fund_codes": ["000001", "000002"],
             "start_date": "2020-01-01",
             "end_date": "2024-01-01",
             "benchmark": "csi300",
@@ -94,6 +95,7 @@ class TestFundQuantAPI:
         assert res.status_code == 200
         assert res.json()["data"]["summary"]["valid_windows"] == 1
         assert captured["benchmark"] == "csi300"
+        assert captured["confirmation_delays"]["000001"]["cash_arrival_days"] == 3
 
         res = client.get("/api/fund-quant/backtest/list")
         assert res.status_code == 200

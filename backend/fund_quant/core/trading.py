@@ -27,6 +27,15 @@ DEFAULT_RULE = {
 }
 
 
+def off_exchange_delays(trade_mode: str) -> dict[str, int]:
+    slow_confirmation = trade_mode == "t2"
+    return {
+        "subscription_confirm_days": 2 if slow_confirmation else 1,
+        "redemption_confirm_days": 2 if slow_confirmation else 1,
+        "cash_arrival_days": 7 if slow_confirmation else 3,
+    }
+
+
 def infer_trading_profile(fund_code: str, fund_name: str = "", fund_type: str = "",
                           etf_quote: dict[str, Any] | None = None,
                           purchase_channel: str | None = None) -> dict[str, Any]:
@@ -51,12 +60,10 @@ def infer_trading_profile(fund_code: str, fund_name: str = "", fund_type: str = 
             "trading_profile_needs_confirmation": not verified_gold,
         }
     if market_type == "off_exchange":
-        is_qdii = "QDII" in f"{fund_name}{fund_type}".upper()
+        trade_mode = "t2" if "QDII" in description.upper() else "t1"
         return {
-            "market_type": market_type, "trade_mode": "t2" if is_qdii else "t1",
-            "subscription_confirm_days": 2 if is_qdii else 1,
-            "redemption_confirm_days": 2 if is_qdii else 1,
-            "cash_arrival_days": 7 if is_qdii else 3,
+            "market_type": market_type, "trade_mode": trade_mode,
+            **off_exchange_delays(trade_mode),
             "trading_profile_source": "东方财富基金资料/F10",
             "trading_profile_confidence": 0.7,
             "trading_profile_needs_confirmation": True,
