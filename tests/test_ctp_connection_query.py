@@ -393,15 +393,19 @@ def test_signal_dispatch_uses_the_checked_adapter_and_session(monkeypatch, switc
     from backend.gold.risk import order_manager
 
     signal = SimpleNamespace(signal_id="synthetic", price=500)
+    resolved = SimpleNamespace(signal_id="synthetic", symbol="au2702", price=510)
+    quote = object()
     positions, account = [], {"balance": 1000, "order_revision": 7}
     session = ((1, 4, 8), "20261211")
     old = SimpleNamespace(
         name="simnow", query_positions=AsyncMock(return_value=positions), query_account=AsyncMock(return_value=account),
         query_risk_state=AsyncMock(return_value=(session, positions, account)),
+        resolve_execution_signal=Mock(return_value=(resolved, quote)),
     )
     new = SimpleNamespace(name="openctp")
 
-    def verify_risk(*_args, **_kwargs):
+    def verify_risk(checked_signal, **_kwargs):
+        assert checked_signal is resolved
         if switch:
             gold_trading._adapter = new
         return SimpleNamespace(passed=passed, reason="已拒绝")
@@ -424,8 +428,9 @@ def test_signal_dispatch_uses_the_checked_adapter_and_session(monkeypatch, switc
     elif passed:
         assert dispatch.call_args.args[0] is old
         dispatch.return_value.execute.assert_called_once_with(
-            signal, market_price=500, broker_session=session, order_revision=7,
+            resolved, market_price=510, broker_session=session, order_revision=7, quote=quote,
         )
+        assert (result["symbol"], result["price"]) == ("au2702", 510)
     else:
         dispatch.assert_not_called()
 

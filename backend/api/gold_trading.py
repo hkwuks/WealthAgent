@@ -5,7 +5,7 @@
 """
 
 from fastapi import APIRouter, HTTPException, Query
-from typing import Optional
+from typing import NamedTuple, Optional
 from pydantic import BaseModel
 from datetime import datetime, timedelta
 import asyncio
@@ -23,7 +23,9 @@ from backend.gold.core.models import (
     GoldSignal, SignalDirection,
 )
 from backend.gold.core.config import GoldSettings
-from backend.gold.trading.connectors.base import BrokerSession, TradingAdapter
+from backend.gold.trading.connectors.base import (
+    BrokerSession, ExecutionQuote, ExecutionQuoteUnavailable, TradingAdapter,
+)
 from backend.data_sync import get_gold_training_data
 from loguru import logger
 
@@ -674,7 +676,7 @@ async def generate_signal(
     # 自动执行
     execution = None
     if auto_execute and risk_result.passed:
-        execution = await _execute_signal_to_ctp(store, signal_data, risk_binding)
+        execution = await _execute_signal_to_ctp(store, risk_binding)
         risk_checker.set_equity(GoldSettings().backtest_capital)  # 更新权益估算
 
     # 输出交易建议
@@ -685,9 +687,17 @@ async def generate_signal(
     return {"success": True, "data": advice}
 
 
+class _CheckedExecution(NamedTuple):
+    adapter: TradingAdapter
+    session: BrokerSession
+    revision: int
+    signal: GoldSignal
+    quote: ExecutionQuote | None
+
+
 async def _check_risk_with_ctp(
     signal: GoldSignal, equity: float | None = None,
-) -> tuple[RiskCheckResult, tuple[TradingAdapter, BrokerSession, int] | None]:
+) -> tuple[RiskCheckResult, _CheckedExecution | None]:
     """风控检查（含交易后端持仓/资金检查）"""
     from backend.gold.trading.connectors.ctp_client import CtpQueryError
     adapter = await _get_adapter()
@@ -700,17 +710,21 @@ async def _check_risk_with_ctp(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     if not account:
         raise HTTPException(status_code=503, detail="柜台未返回资金账户，无法进行风控")
+    try:
+        execution_signal, quote = adapter.resolve_execution_signal(signal, positions, session[1])
+    except ExecutionQuoteUnavailable as exc:
+        return RiskCheckResult(passed=False, risk_level=RiskLevel.REJECT, reason=str(exc)), None
 
     def evaluate():
-        return RiskChecker().check(signal, positions=positions, account=account,
+        return RiskChecker().check(execution_signal, positions=positions, account=account,
                                    current_equity=equity, initial_capital=equity)
 
     result = await asyncio.to_thread(evaluate)
-    return result, (adapter, session, account['order_revision']) if result.passed else None
+    binding = _CheckedExecution(adapter, session, account['order_revision'], execution_signal, quote)
+    return result, binding if result.passed else None
 
 
-async def _execute_signal_to_ctp(store, signal: GoldSignal,
-                                 risk_binding: tuple[TradingAdapter, BrokerSession, int] | None) -> dict:
+async def _execute_signal_to_ctp(store, risk_binding: _CheckedExecution | None) -> dict:
     """执行信号到当前交易后端"""
     try:
         from backend.gold.trading.execution.executor import LiveExecutor
@@ -719,7 +733,7 @@ async def _execute_signal_to_ctp(store, signal: GoldSignal,
 
         if risk_binding is None:
             return {"executed": False, "reason": "交易后端未通过风控核验"}
-        adapter, session, revision = risk_binding
+        adapter, session, revision, signal, quote = risk_binding
         async with _adapter_lock:
             if adapter is not _adapter:
                 return {"executed": False, "reason": "柜台会话已变化，请重新核验风控"}
@@ -728,7 +742,7 @@ async def _execute_signal_to_ctp(store, signal: GoldSignal,
         sim = InternalSimAccount()
         executor = LiveExecutor(adapter, om, sim)
         result = await asyncio.to_thread(executor.execute, signal, market_price=signal.price,
-                                         broker_session=session, order_revision=revision)
+                                         broker_session=session, order_revision=revision, quote=quote)
         return {
             "executed": result["executed"],
             "reason": result.get("reason"),
@@ -736,6 +750,8 @@ async def _execute_signal_to_ctp(store, signal: GoldSignal,
             "ctp_status": result.get("ctp_status"),
             "order_id": result.get("order", {}).get("order_id"),
             "sim_trade": result.get("sim_trade"),
+            "symbol": signal.symbol,
+            "price": signal.price,
         }
     except Exception as e:
         logger.error(f"执行失败: {e}")
@@ -759,7 +775,7 @@ async def execute_signal(
         return {"success": True, "data": {"executed": False, "reason": risk_result.reason}}
 
     # 执行
-    execution = await _execute_signal_to_ctp(store, signal, risk_binding)
+    execution = await _execute_signal_to_ctp(store, risk_binding)
     return {"success": True, "data": execution}
 
 
@@ -878,7 +894,7 @@ async def _generate_ml_signal(strategy_name: str, bars: list, gateway, auto_exec
 
     # 自动执行（仅 auto_execute=True 时）
     if auto_execute and risk_result.passed:
-        execution = await _execute_signal_to_ctp(store, signal, risk_binding)
+        execution = await _execute_signal_to_ctp(store, risk_binding)
         risk_checker.set_equity(GoldSettings().backtest_capital)
         advice["execution"] = execution
 
@@ -933,7 +949,7 @@ async def _generate_rl_signal(strategy_name: str, bars: list, gateway, auto_exec
 
     # 自动执行
     if auto_execute and risk_result.passed:
-        execution = await _execute_signal_to_ctp(GoldDataStore(), signal, risk_binding)
+        execution = await _execute_signal_to_ctp(GoldDataStore(), risk_binding)
         risk_checker.set_equity(GoldSettings().backtest_capital)
         advice["execution"] = execution
 

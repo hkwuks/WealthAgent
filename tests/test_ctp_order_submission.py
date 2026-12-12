@@ -1,13 +1,16 @@
 import threading
+import time
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from backend.gold.core.models import GoldSignal, OrderStatus, SignalDirection
+from backend.gold.core.models import GoldSignal, GoldTickData, OrderStatus, SignalDirection
 from backend.gold.risk.order_manager import OrderManager
-from backend.gold.trading.connectors.base import BrokerSessionChanged
-from backend.gold.trading.connectors.ctp_client import CtpClient
+from backend.gold.trading.connectors.base import BrokerSessionChanged, ExecutionQuote, ExecutionQuoteUnavailable
+from backend.gold.trading.connectors.ctp_adapter import CtpAdapter
+from backend.gold.trading.connectors.ctp_client import CtpClient, _SHANGHAI_TIME
 from backend.gold.trading.execution.executor import LiveExecutor
 
 
@@ -89,3 +92,70 @@ def test_native_submission_rechecks_the_risk_session(generation, broker_day, acc
         with pytest.raises(BrokerSessionChanged, match="重新核验风控"):
             submit()
         send.assert_not_called()
+
+
+def test_au0_resolves_open_and_close_using_quotes_from_the_selected_month():
+    adapter = CtpAdapter.__new__(CtpAdapter)
+    client = adapter._client = CtpClient.__new__(CtpClient)
+    client._main_contract = "au2702"
+    client._order_ref_lock = threading.RLock()
+    client._generation, client._market_epoch = 1, 0
+    client._md_logged_in, client._closing = True, False
+    client._execution_quotes = {}
+    day = "20261211"
+    now = datetime.now(_SHANGHAI_TIME)
+    for symbol, price in [("au2702", 641.02), ("au2704", 646.0)]:
+        tick = GoldTickData(symbol=symbol, datetime=now, last_price=price)
+        client._record_execution_quote(tick, day, now.strftime("%H:%M:%S"), 1)
+    signal = GoldSignal(signal_id="s", strategy_id="a", strategy_name="test", symbol="AU0",
+                        direction=SignalDirection.LONG, price=600, volume=1, stop_loss=590)
+    opened, quote = adapter.resolve_execution_signal(signal, [], day)
+    assert (opened.signal_id, opened.symbol, opened.price, opened.stop_loss) == ("s", "au2702", 641.02, None)
+    assert quote is not None and quote.symbol == opened.symbol
+    assert (signal.symbol, signal.price, signal.stop_loss) == ("AU0", 600, 590)
+    closing = signal.model_copy(update={"direction": SignalDirection.CLOSE_LONG})
+    positions = [{"symbol": "AU2704", "direction": "long", "volume": 2}]
+    closed, _ = adapter.resolve_execution_signal(closing, positions, day)
+    assert (closed.symbol, closed.price) == ("au2704", 646)
+    with pytest.raises(ExecutionQuoteUnavailable, match="唯一"):
+        adapter.resolve_execution_signal(
+            closing, [*positions, {"symbol": "au2702", "direction": "long", "volume": 1}], day,
+        )
+    with pytest.raises(ExecutionQuoteUnavailable, match="不足"):
+        adapter.resolve_execution_signal(closing.model_copy(update={"volume": 3}), positions, day)
+    with pytest.raises(ExecutionQuoteUnavailable, match="失效"):
+        adapter.resolve_execution_signal(signal, [], "20261214")
+    client._market_epoch += 1
+    with pytest.raises(ExecutionQuoteUnavailable, match="失效"):
+        adapter.resolve_execution_signal(signal, [], day)
+
+
+@pytest.mark.parametrize("symbol, offset, accepted", [("AU0", 5, False), ("au2702", -1, False), ("au2702", 5, True)])
+def test_native_order_uses_resolved_contract_and_rejects_expired_quote(symbol, offset, accepted):
+    client = CtpClient.__new__(CtpClient)
+    client._td_logged_in, client._md_logged_in, client._closing = True, True, False
+    client._generation, client._market_epoch = 1, 0
+    client._td_module = SimpleNamespace(CThostFtdcInputOrderField=SimpleNamespace)
+    client._cfg = SimpleNamespace(broker_id="test", user_id="test")
+    day = "20261211"
+    sent = Mock(return_value=0)
+    client._td_api = SimpleNamespace(GetTradingDay=lambda: day, ReqOrderInsert=sent)
+    client._trading_day, client._front_id, client._session_id = day, 4, 8
+    client._order_ref_lock = threading.RLock()
+    client._native_condition = threading.Condition(client._order_ref_lock)
+    client._native_inflight = 0
+    client._request_context = {"42": (day, 4, 8)}
+    quote = ExecutionQuote("au2702", 641.02, day, time.monotonic() + offset, (1, 0))
+
+    def submit():
+        return client.send_order(symbol, SignalDirection.LONG, 641.02, 1, 42,
+                                 broker_session=((1, 4, 8), day), quote=quote)
+
+    if accepted:
+        assert submit() == 42
+        order = sent.call_args.args[0]
+        assert (order.InstrumentID, order.LimitPrice) == ("au2702", 641.02)
+    else:
+        with pytest.raises(ExecutionQuoteUnavailable):
+            submit()
+        sent.assert_not_called()
