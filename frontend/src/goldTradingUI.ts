@@ -24,6 +24,23 @@ const PERIOD_LABELS: Record<string, string> = {
   'd': '日线', '60': '60分钟', '30': '30分钟', '15': '15分钟', '5': '5分钟', '1': '1分钟',
 }
 
+type CtpReconciliationDay = {
+  trading_day: string
+  status: 'needs_review' | 'snapshot_recorded' | 'no_snapshot' | 'not_observed'
+  orders_awaiting_final_report: number
+  orders_missing_reported_fills: number
+  trades_unmatched: number
+  trades_conflicting_or_incomplete: number
+  settlement_statement: object | null
+}
+
+const CTP_RECONCILIATION_STATUS: Record<CtpReconciliationDay['status'], string> = {
+  needs_review: '有记录待核对',
+  snapshot_recorded: '已记录柜台快照',
+  no_snapshot: '尚无柜台快照',
+  not_observed: '尚无回报记录',
+}
+
 // K线周期列表
 const PERIODS = [
   { value: 'd', label: '日线' },
@@ -76,6 +93,7 @@ export class GoldTradingUI {
   private ctpTimer: ReturnType<typeof setInterval> | null = null
   private ctpRequestId = 0
   private ctpLoading = false
+  private reconciliationRequestId = 0
   private riskTimer: ReturnType<typeof setInterval> | null = null
 
   init(container: HTMLDivElement) {
@@ -106,6 +124,7 @@ export class GoldTradingUI {
       if (!this.ctpLoading) this.loadCtpData()
     }, 10000)
     this.loadCtpData()
+    void this.loadCtpReconciliation()
     const savedInterval = localStorage.getItem('gold_signal_auto_interval')
     if (savedInterval) {
       const sel = document.getElementById('sig-auto-select') as HTMLSelectElement
@@ -489,6 +508,14 @@ export class GoldTradingUI {
                 <div class="empty-text">加载中...</div>
               </div>
             </div>
+            <div class="ctp-card">
+              <div class="ctp-card-title">柜台对账</div>
+              <div class="ctp-card-body">
+                <button type="button" class="btn btn-ghost btn-xs" id="ctp-reconciliation-refresh">刷新对账</button>
+                <div id="ctp-reconciliation-summary" role="status" class="empty-text">加载中…</div>
+                <div id="ctp-reconciliation-days"></div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -551,6 +578,7 @@ export class GoldTradingUI {
 
     // 交易模式切换
     document.getElementById('trading-mode-switch')?.addEventListener('click', () => this.switchTradingMode())
+    document.getElementById('ctp-reconciliation-refresh')?.addEventListener('click', () => void this.loadCtpReconciliation())
 
     // 风险监控刷新
     document.getElementById('risk-overview-btn')?.addEventListener('click', () => this.loadRiskOverview())
@@ -1563,6 +1591,42 @@ export class GoldTradingUI {
     }
   }
 
+  private async loadCtpReconciliation() {
+    const summary = document.getElementById('ctp-reconciliation-summary')
+    const list = document.getElementById('ctp-reconciliation-days')
+    if (!summary || !list) return
+    const requestId = ++this.reconciliationRequestId
+    summary.textContent = '正在读取本地回报…'
+    list.replaceChildren()
+    try {
+      const response = await api.get<{ success: boolean; data: {
+        mode: 'simnow' | 'openctp'
+        days: CtpReconciliationDay[]
+        exchange_corrections_connected: boolean
+      } }>('/gold/trading/ctp/reconciliation/history?limit=7')
+      if (requestId !== this.reconciliationRequestId) return
+      const data = response.data
+      if (!response.success || !Array.isArray(data?.days) ||
+          typeof data.exchange_corrections_connected !== 'boolean') throw new Error('对账响应无效')
+      const mode = data.mode === 'simnow' ? 'SimNow' : 'openctp TTS'
+      const corrections = data.exchange_corrections_connected ? '已接入交易所撤销事件' : '交易所撤销事件未接入'
+      summary.textContent = `${mode} · ${corrections}${data.days.length ? '' : ' · 暂无本地对账记录'}`
+      for (const day of data.days) {
+        const row = document.createElement('div')
+        const stamp = day.trading_day.replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3')
+        row.textContent = `${stamp} · ${CTP_RECONCILIATION_STATUS[day.status] || '状态未知'}` +
+          ` · 待最终回报 ${day.orders_awaiting_final_report} 笔 · 缺成交回报 ${day.orders_missing_reported_fills} 笔` +
+          ` · 未匹配成交 ${day.trades_unmatched} 笔 · 冲突或不全 ${day.trades_conflicting_or_incomplete} 笔` +
+          (day.settlement_statement ? ' · 已核验结算单回执' : '')
+        list.append(row)
+      }
+    } catch (error) {
+      if (requestId !== this.reconciliationRequestId) return
+      list.replaceChildren()
+      summary.textContent = error instanceof Error ? error.message : '对账记录暂不可用'
+    }
+  }
+
   // ===== 风险监控面板 =====
 
   private async loadRiskOverview() {
@@ -1665,6 +1729,10 @@ export class GoldTradingUI {
     const sel = document.getElementById('trading-mode-select') as HTMLSelectElement
     if (!sel) return
     const mode = sel.value
+    ++this.reconciliationRequestId
+    const summary = document.getElementById('ctp-reconciliation-summary')
+    if (summary) summary.textContent = '正在切换柜台…'
+    document.getElementById('ctp-reconciliation-days')?.replaceChildren()
     try {
       const resp = await api.setTradingMode(mode)
       if (resp.success) {
@@ -1675,6 +1743,8 @@ export class GoldTradingUI {
       }
     } catch (e) {
       toast.error('切换失败')
+    } finally {
+      void this.loadCtpReconciliation()
     }
   }
 

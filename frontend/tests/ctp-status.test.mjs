@@ -100,6 +100,40 @@ test('older responses cannot override the newest failure or success', async () =
   assert.match(elements.get('ctp-badge').textContent, /已连接/)
 })
 
+test('reconciliation shows saved coverage while disconnected and clears rows on failure', async () => {
+  const ui = setup()
+  const summary = { textContent: '' }
+  const list = {
+    rows: [],
+    replaceChildren() { this.rows = [] },
+    append(node) { this.rows.push(node.textContent) },
+  }
+  elements.set('ctp-reconciliation-summary', summary)
+  elements.set('ctp-reconciliation-days', list)
+  globalThis.document.createElement = () => ({ textContent: '' })
+  api.get = async () => ({ success: true, data: {
+    mode: 'simnow', exchange_corrections_connected: false, days: [{
+      trading_day: '20261211', status: 'needs_review', orders_awaiting_final_report: 0,
+      orders_missing_reported_fills: 1, trades_unmatched: 0,
+      trades_conflicting_or_incomplete: 0, settlement_statement: {},
+    }],
+  } })
+  await ui.loadCtpReconciliation()
+  assert.match(summary.textContent, /交易所撤销事件未接入/)
+  assert.match(list.rows[0], /2026-12-11.*有记录待核对.*缺成交回报 1 笔.*已核验结算单回执/)
+
+  let resolveOld
+  const oldGet = api.get
+  api.get = () => new Promise(resolve => { resolveOld = resolve })
+  const old = ui.loadCtpReconciliation()
+  api.get = async () => { throw new Error('无法读取柜台回报账本') }
+  await ui.loadCtpReconciliation()
+  resolveOld(await oldGet())
+  await old
+  assert.match(summary.textContent, /无法读取/)
+  assert.deepEqual(list.rows, [])
+})
+
 test('periodic refresh waits for the current query instead of cancelling it', async () => {
   const ui = setup()
   const originalInterval = globalThis.setInterval

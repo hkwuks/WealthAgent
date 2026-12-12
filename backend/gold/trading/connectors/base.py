@@ -111,7 +111,7 @@ class TradingAdapter(abc.ABC):
 
     @abc.abstractmethod
     def resolve_execution_signal(self, signal: GoldSignal, positions: list[dict],
-                                 trading_day: str) -> tuple[GoldSignal, ExecutionQuote | None]:
+                                 trading_day: str, account: dict) -> tuple[GoldSignal, ExecutionQuote | None]:
         """Resolve a signal to the instrument and price used by risk and submission."""
         ...
 

@@ -21,7 +21,7 @@ from typing import Callable, Optional
 
 from loguru import logger
 
-from backend.gold.core.models import GoldTickData, SignalDirection, OrderStatus
+from backend.gold.core.models import CloseOffset, GoldTickData, SignalDirection, OrderStatus
 from backend.gold.trading.connectors.base import (
     BrokerSession, BrokerSessionChanged, ExecutionQuote, ExecutionQuoteUnavailable,
 )
@@ -40,8 +40,6 @@ _EXECUTION_QUOTE_SECONDS = 15
 _SHANGHAI_TIME = timezone(timedelta(hours=8))
 _GOLD_MONTH = re.compile(r"au[0-9]{2}(?:0[1-9]|1[0-2])", re.IGNORECASE | re.ASCII)
 _THOST_F_OPEN = "0"        # THOST_FTDC_F_Open
-_THOST_F_CLOSE = "1"       # THOST_FTDC_F_Close
-_THOST_F_CLOSETODAY = "2"  # THOST_FTDC_F_CloseToday
 
 
 def is_gold_month_contract(symbol: str) -> bool:
@@ -431,6 +429,9 @@ class CtpClient:
                         "pnl": pPosition.PositionProfit,
                         "margin": pPosition.UseMargin,
                         "yd_volume": pPosition.YdPosition,
+                        "position_date": getattr(pPosition, "PositionDate", None),
+                        "hedge_flag": getattr(pPosition, "HedgeFlag", None),
+                        "close_frozen": getattr(pPosition, "ShortFrozen" if direction == "long" else "LongFrozen", None),
                     })
                 if bIsLast:
                     client._position_done.set()
@@ -867,7 +868,8 @@ class CtpClient:
 
     def send_order(self, symbol: str, direction: SignalDirection,
                    price: float, volume: int,
-                   order_ref: int, *, broker_session: BrokerSession, quote: ExecutionQuote | None = None) -> int:
+                   order_ref: int, *, broker_session: BrokerSession, quote: ExecutionQuote | None = None,
+                   close_offset: str | None = None) -> int:
         if symbol.strip().casefold() == "au0":
             raise ExecutionQuoteUnavailable("AU0 必须先解析为带有效报价的月份合约")
         if self._closing or not self._td_logged_in:
@@ -887,8 +889,10 @@ class CtpClient:
 
         if direction in (SignalDirection.LONG, SignalDirection.SHORT):
             field.CombOffsetFlag = _THOST_F_OPEN
+        elif close_offset in set(CloseOffset):
+            field.CombOffsetFlag = close_offset
         else:
-            field.CombOffsetFlag = _THOST_F_CLOSE
+            raise ExecutionQuoteUnavailable("平仓委托缺少经核验的平今或平昨标志")
 
         if direction in (SignalDirection.LONG, SignalDirection.CLOSE_SHORT):
             field.Direction = _THOST_OPT_LONG

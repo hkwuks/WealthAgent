@@ -369,7 +369,7 @@ def test_risk_snapshot_counts_partial_and_local_open_orders_once(tmp_path):
         )
     orders = [
         {'ref': ref, 'trading_day': day, 'front_id': 4, 'session_id': 8, 'symbol': 'au2612',
-         'price': 500, 'volume': 3, 'traded': 1, 'offset': offset, 'status': status}
+         'price': 500, 'volume': 3, 'traded': 1, 'offset': offset, 'status': status, 'direction': 'sell'}
         for ref, offset, status in [
             ('1', '0', 'part_traded'), ('2', '1', 'not_traded'), ('3', '0', 'canceled'),
         ]
@@ -384,6 +384,40 @@ def test_risk_snapshot_counts_partial_and_local_open_orders_once(tmp_path):
     assert [(order['volume'], order['broker_reported']) for order in account['pending_open_orders']] == [
         (2, True), (3, False),
     ]
+    assert [(order['volume'], order['offset']) for order in account['pending_close_orders']] == [(2, '4')]
+
+
+def test_risk_snapshot_does_not_release_a_local_close_during_position_query():
+    from backend.gold.core.models import GoldSignal, SignalDirection
+    from backend.gold.trading.connectors.base import ExecutionQuoteUnavailable
+    from backend.gold.trading.connectors.ctp_adapter import CtpAdapter
+
+    day = "20261211"
+    stale_position = {"symbol": "au2702", "direction": "long", "volume": 1,
+                      "hedge_flag": "1", "position_date": "1", "close_frozen": 0}
+    local = [{"trading_day": day, "front_id": 4, "session_id": 8, "ref": "1",
+              "local_order": {"symbol": "au2702", "direction": "close_long", "volume": 1, "close_offset": "3"}}]
+
+    async def query_positions(_symbol):
+        local.clear()  # The fill callback reaches the journal after this position snapshot.
+        return [stale_position]
+
+    adapter = CtpAdapter.__new__(CtpAdapter)
+    adapter._journal = SimpleNamespace(order_revision=lambda: 1, pending_local_orders=lambda _: list(local))
+    adapter._journal_tasks = set()
+    adapter._journal_failed = False
+    adapter._client = SimpleNamespace(
+        get_broker_query_session=lambda: ((1, 4, 8), day),
+        query_positions=query_positions,
+        query_account=AsyncMock(return_value={"balance": 1000}),
+        query_orders=AsyncMock(return_value=[]),
+    )
+    _, positions, account = asyncio.run(adapter.query_risk_state())
+    assert local == []
+    signal = GoldSignal(signal_id="new-close", strategy_id="test", strategy_name="test", symbol="au2702",
+                        direction=SignalDirection.CLOSE_LONG, price=640, volume=1)
+    with pytest.raises(ExecutionQuoteUnavailable, match="今仓 0 手"):
+        adapter.resolve_execution_signal(signal, positions, day, account)
 
 
 @pytest.mark.parametrize('switch,passed', [(True, True), (False, True), (False, False)])
