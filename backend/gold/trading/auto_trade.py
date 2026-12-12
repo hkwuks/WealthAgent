@@ -43,6 +43,7 @@ from backend.gold.ml.rl import RLTrainer, bars_to_dataframe
 from backend.gold.ml.model_registry import ModelRegistry
 from backend.gold.risk.checks import RiskChecker
 from backend.gold.trading.connectors import create_adapter
+from backend.gold.trading.connectors.base import BrokerSession, TradingAdapter
 from backend.gold.trading.connectors.bar_assembler import BarAssembler
 from backend.gold.trading.execution.executor import LiveExecutor
 from backend.gold.trading.execution.sim_account import InternalSimAccount
@@ -267,10 +268,9 @@ class AutoTradeEngine:
             )
 
             # 风控检查
-            positions = await self._query_positions()
-            account = await self._query_account()
-            risk_result = self._risk_checker.check(
-                signal, positions=positions, account=account,
+            adapter, session, positions, account = await self._query_risk_state()
+            risk_result = await asyncio.to_thread(
+                self._risk_checker.check, signal, positions=positions, account=account,
                 atr_value=atr, current_price=current_price,
             )
 
@@ -279,18 +279,20 @@ class AutoTradeEngine:
                 return
 
             # 执行到CTP
-            await self._execute(signal, current_price)
+            await self._execute(signal, current_price, adapter, session)
 
         except Exception as e:
             logger.error(f"[AutoTrade] 信号生成/执行失败: {e}")
 
-    async def _execute(self, signal: GoldSignal, market_price: float):
+    async def _execute(self, signal: GoldSignal, market_price: float,
+                       adapter: TradingAdapter, session: BrokerSession):
         """执行信号到CTP"""
         try:
             om = OrderManager(self.store)
             sim = InternalSimAccount()
-            executor = LiveExecutor(self.adapter, om, sim)
-            result = await asyncio.to_thread(executor.execute, signal, market_price=market_price)
+            executor = LiveExecutor(adapter, om, sim)
+            result = await asyncio.to_thread(executor.execute, signal, market_price=market_price,
+                                             broker_session=session)
             if result["executed"]:
                 self._risk_checker.record_signal(signal)
                 logger.info(f"[AutoTrade] 委托请求已提交: ref={result.get('ctp_ref')}")
@@ -299,18 +301,12 @@ class AutoTradeEngine:
         except Exception as e:
             logger.error(f"[AutoTrade] 执行异常: {e}")
 
-    async def _query_positions(self) -> list:
-        if not self.adapter:
+    async def _query_risk_state(self) -> tuple[TradingAdapter, BrokerSession, list[dict], dict]:
+        adapter = self.adapter
+        if adapter is None:
             raise RuntimeError("交易后端未连接，无法核验持仓")
-        return await self.adapter.query_positions()
-
-    async def _query_account(self) -> dict:
-        if not self.adapter:
-            raise RuntimeError("交易后端未连接，无法核验资金")
-        account = await self.adapter.query_account()
-        if not account:
-            raise RuntimeError("柜台未返回资金账户，无法进行风控")
-        return account
+        session, positions, account = await adapter.query_risk_state()
+        return adapter, session, positions, account
 
     # ── 工具 ──────────────────────────────────────────────
 

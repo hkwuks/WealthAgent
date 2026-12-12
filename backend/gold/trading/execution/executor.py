@@ -12,7 +12,7 @@ from backend.gold.core.models import (
     GoldSignal, GoldOrder, GoldTrade, OrderStatus,
 )
 from backend.gold.risk.order_manager import OrderManager
-from backend.gold.trading.connectors import TradingAdapter
+from backend.gold.trading.connectors.base import BrokerSession, BrokerSessionChanged, TradingAdapter
 from backend.gold.trading.execution.sim_account import InternalSimAccount
 from loguru import logger
 
@@ -27,7 +27,7 @@ class LiveExecutor:
         self.om = order_manager
         self.sim = sim_account or InternalSimAccount()
 
-    def execute(self, signal: GoldSignal, market_price: float = 0) -> dict:
+    def execute(self, signal: GoldSignal, market_price: float = 0, *, broker_session: BrokerSession) -> dict:
         """
         执行信号
 
@@ -39,6 +39,7 @@ class LiveExecutor:
         Args:
             signal: 已通过风控的信号
             market_price: 当前市场价（用于内部模拟）
+            broker_session: 提供风控持仓与资金的柜台会话
 
         Returns:
             执行结果 dict
@@ -46,7 +47,7 @@ class LiveExecutor:
         order = self.om.create_from_signal(signal)
 
         if order.status == OrderStatus.REJECTED:
-            return {"order": order, "executed": False, "reason": "风控拒绝"}
+            return {"order": order.model_dump(), "executed": False, "reason": "风控拒绝"}
 
         # 发送到交易后端
         order.status = OrderStatus.PENDING
@@ -57,7 +58,11 @@ class LiveExecutor:
                 price=signal.price,
                 volume=signal.volume,
                 local_order=order.model_dump(mode="json"),
+                broker_session=broker_session,
             )
+        except BrokerSessionChanged as exc:
+            order.status = OrderStatus.REJECTED
+            return {"order": order.model_dump(), "executed": False, "reason": str(exc), "ctp_status": "failed"}
         except Exception:
             return {
                 "order": order.model_dump(), "executed": False,

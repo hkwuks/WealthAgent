@@ -20,6 +20,7 @@ from typing import Callable, Optional
 from loguru import logger
 
 from backend.gold.core.models import GoldTickData, SignalDirection, OrderStatus
+from backend.gold.trading.connectors.base import BrokerSession, BrokerSessionChanged
 from backend.gold.trading.connectors.ctp_config import CtpConfig
 from backend.gold.trading.connectors.ctp_settlement import settlement_fragment, settlement_receipt
 
@@ -705,7 +706,7 @@ class CtpClient:
         if pending is not None:
             self._loop.call_soon_threadsafe(self._receive_snapshot, pending.request_id, None, error, True)
 
-    def get_broker_query_session(self) -> tuple[tuple[int, int, int], str]:
+    def get_broker_query_session(self) -> BrokerSession:
         """Identify the broker session and trading day for grouped queries."""
         with self._native_request('td', require_login=True) as api:
             with self._order_ref_lock:
@@ -716,6 +717,14 @@ class CtpClient:
                         identity != (self._generation, self._front_id, self._session_id)):
                     raise CtpQueryError("补查期间交易会话已变化")
             return identity, broker_day
+
+    def require_broker_session(self, broker_session: BrokerSession) -> None:
+        try:
+            current = self.get_broker_query_session()
+        except CtpQueryError as exc:
+            raise BrokerSessionChanged("柜台会话已变化，请重新核验风控") from exc
+        if current != broker_session:
+            raise BrokerSessionChanged("柜台会话已变化，请重新核验风控")
 
     def _snapshot_session(self, trading_day: str) -> tuple:
         identity, broker_day = self.get_broker_query_session()
@@ -800,11 +809,12 @@ class CtpClient:
 
     def send_order(self, symbol: str, direction: SignalDirection,
                    price: float, volume: int,
-                   order_ref: int, expected_session: tuple[str, int, int]) -> int:
+                   order_ref: int, *, broker_session: BrokerSession) -> int:
         if self._closing or not self._td_logged_in:
-            logger.error("[CTP] 未登录，无法下单")
-            return -1
+            raise BrokerSessionChanged("柜台会话已变化，请重新核验风控")
         ref = order_ref
+        (generation, front_id, session_id), trading_day = broker_session
+        expected_session = trading_day, front_id, session_id
 
         field = self._td_module.CThostFtdcInputOrderField()
         field.BrokerID = self._cfg.broker_id
@@ -835,14 +845,17 @@ class CtpClient:
         field.MinVolume = 1
 
         try:
-            with self._native_request('td', require_login=True, expected_session=expected_session, ref=ref) as api:
+            with self._native_request('td', require_login=True, expected_session=expected_session, ref=ref,
+                                      expected_generation=generation) as api:
+                self.require_broker_session(broker_session)
                 result = api.ReqOrderInsert(field, ref)
                 with self._order_ref_lock:
                     if (self._closing or not self._td_logged_in or expected_session !=
-                            (self._trading_day, self._front_id, self._session_id)):
+                            (self._trading_day, self._front_id, self._session_id)
+                            or generation != self._generation):
                         raise RuntimeError("交易会话变化，委托结果未知")
-        except CtpRequestUnavailable:
-            return -1
+        except CtpRequestUnavailable as exc:
+            raise BrokerSessionChanged("柜台会话已变化，请重新核验风控") from exc
         if result == 0:
             logger.info(f"[CTP] 委托请求已提交: {symbol} {direction.value} {volume}手 @{price} ref={ref}")
         else:

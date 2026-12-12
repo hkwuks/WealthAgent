@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from backend.core.execution_event_journal import ExecutionEventJournal
 from backend.gold.core.config import gold_settings
-from backend.gold.trading.connectors.base import TradingAdapter
+from backend.gold.trading.connectors.base import BrokerSession, BrokerSessionChanged, TradingAdapter
 from backend.gold.trading.connectors.ctp_client import CtpClient, CtpQueryError
 from backend.gold.trading.connectors.ctp_config import CtpConfig
 from backend.gold.core.models import GoldTickData, SignalDirection
@@ -106,12 +106,14 @@ class CtpAdapter(TradingAdapter):
                 raise
 
     def send_order(self, symbol: str, direction: SignalDirection,
-                   price: float, volume: int, *, local_order: dict) -> int:
+                   price: float, volume: int, *, local_order: dict, broker_session: BrokerSession) -> int:
         if self._journal is None or self._journal_failed or self._journal_tasks:
             return -1
+        self._client.require_broker_session(broker_session)
         identity = self._client.reserve_order()
-        if identity is None:
-            return -1
+        (_, front_id, session_id), trading_day = broker_session
+        if identity is None or identity[:3] != (trading_day, front_id, session_id):
+            raise BrokerSessionChanged("柜台会话已变化，请重新核验风控")
         day, front, session, ref = identity
         local_order = {**local_order, 'execution_direction': (
             'long' if direction in (SignalDirection.LONG, SignalDirection.CLOSE_SHORT) else 'short'
@@ -122,10 +124,12 @@ class CtpAdapter(TradingAdapter):
             self._journal_failed = True
             return -1
         try:
-            result = self._client.send_order(symbol, direction, price, volume, ref, identity[:3])
-        except Exception:
+            result = self._client.send_order(symbol, direction, price, volume, ref,
+                                             broker_session=broker_session)
+        except Exception as exc:
             try:
-                self._journal.mark_submission(local_order['order_id'], 'unknown')
+                state = 'failed' if isinstance(exc, BrokerSessionChanged) else 'unknown'
+                self._journal.mark_submission(local_order['order_id'], state)
             except Exception:
                 self._journal_failed = True
             raise
@@ -149,7 +153,7 @@ class CtpAdapter(TradingAdapter):
     async def query_orders(self, symbol: str = "") -> list[dict]:
         return await self._client.query_orders(symbol)
 
-    async def query_trading_state(self) -> dict:
+    async def query_risk_state(self) -> tuple[BrokerSession, list[dict], dict]:
         get_session = self._client.get_broker_query_session
         session = await asyncio.to_thread(get_session)
         trading_day = session[1]
@@ -158,12 +162,20 @@ class CtpAdapter(TradingAdapter):
 
         positions = await self.query_positions()
         account = await self.query_account()
-        orders = await self.query_orders()
-        status = self.get_status()
         if await asyncio.to_thread(get_session) != session:
             raise CtpQueryError("查询期间柜台会话或交易日已变化，请重试")
+        if not account:
+            raise CtpQueryError("柜台未返回资金账户，无法进行风控")
+        return session, positions, account
 
-        status["trading_day"] = trading_day
+    async def query_trading_state(self) -> dict:
+        session, positions, account = await self.query_risk_state()
+        orders = await self.query_orders()
+        status = self.get_status()
+        if await asyncio.to_thread(self._client.get_broker_query_session) != session:
+            raise CtpQueryError("查询期间柜台会话或交易日已变化，请重试")
+
+        status["trading_day"] = session[1]
         return {"status": status, "account": account, "positions": positions, "orders": orders}
 
     async def query_reconciliation(self, trading_day: str) -> dict:
