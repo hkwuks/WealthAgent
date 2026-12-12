@@ -300,20 +300,17 @@ class AutoTradeEngine:
             logger.error(f"[AutoTrade] 执行异常: {e}")
 
     async def _query_positions(self) -> list:
-        if self.adapter:
-            try:
-                return await self.adapter.query_positions()
-            except Exception:
-                return []
-        return []
+        if not self.adapter:
+            raise RuntimeError("交易后端未连接，无法核验持仓")
+        return await self.adapter.query_positions()
 
     async def _query_account(self) -> dict:
-        if self.adapter:
-            try:
-                return await self.adapter.query_account()
-            except Exception:
-                return {}
-        return {}
+        if not self.adapter:
+            raise RuntimeError("交易后端未连接，无法核验资金")
+        account = await self.adapter.query_account()
+        if not account:
+            raise RuntimeError("柜台未返回资金账户，无法进行风控")
+        return account
 
     # ── 工具 ──────────────────────────────────────────────
 

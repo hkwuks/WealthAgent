@@ -25,6 +25,7 @@ from backend.gold.trading.connectors.ctp_config import CtpConfig
 
 _THOST_OPT_LONG = "0"      # THOST_FTDC_OPT_Long
 _THOST_OPT_SHORT = "1"     # THOST_FTDC_OPT_Short
+_POSITION_DIRECTIONS = {"2": "long", "3": "short"}
 _THOST_F_OPEN = "0"        # THOST_FTDC_F_Open
 _THOST_F_CLOSE = "1"       # THOST_FTDC_F_Close
 _THOST_F_CLOSETODAY = "2"  # THOST_FTDC_F_CloseToday
@@ -91,6 +92,10 @@ def _get_ctp_modules(mode: str):
 
 # ── 客户端类 ──────────────────────────────────────────────────
 
+class CtpQueryError(RuntimeError):
+    """柜台查询失败；不能将失败解释为没有委托。"""
+
+
 class CtpClient:
     """
     CTP 客户端 — 行情订阅 + 交易下单
@@ -143,6 +148,15 @@ class CtpClient:
         self._account_done: threading.Event = threading.Event()
         self._order_result: list = []
         self._order_done: threading.Event = threading.Event()
+        self._order_query_lock = asyncio.Lock()
+        self._order_request_id = 0
+        self._order_query_error = None
+        self._risk_query_lock = asyncio.Lock()
+        self._risk_request_id = 1000000
+        self._position_request_id = 0
+        self._account_request_id = 0
+        self._position_query_error = None
+        self._account_query_error = None
 
         # 行情回调挂钩（给 BarAssembler 用）
         self.on_tick_callback: Optional[Callable] = None
@@ -172,6 +186,7 @@ class CtpClient:
             def OnFrontDisconnected(self, nReason):
                 logger.warning(f"[CTP Md] 行情前置断开 reason={nReason}")
                 client._md_connected = False
+                client._md_logged_in = False
                 client._notify({"type": "md_connected", "ok": False})
 
             def OnRspUserLogin(self, pRspUserLogin, pRspInfo, nRequestID, bIsLast):
@@ -217,6 +232,13 @@ class CtpClient:
             def OnFrontDisconnected(self, nReason):
                 logger.warning(f"[CTP Trader] 交易前置断开 reason={nReason}")
                 client._td_connected = False
+                client._td_logged_in = False
+                client._order_query_error = "交易连接已断开"
+                client._order_done.set()
+                client._position_query_error = "交易连接已断开"
+                client._account_query_error = "交易连接已断开"
+                client._position_done.set()
+                client._account_done.set()
                 client._notify({"type": "td_connected", "ok": False})
 
             def OnRspAuthenticate(self, pRspAuthenticate, pRspInfo, nRequestID, bIsLast):
@@ -278,12 +300,23 @@ class CtpClient:
                 })
 
             def OnRspQryInvestorPosition(self, pPosition, pRspInfo, nRequestID, bIsLast):
+                if nRequestID != client._position_request_id:
+                    return
+                if pRspInfo and pRspInfo.ErrorID:
+                    client._position_query_error = f"柜台查询持仓错误 {pRspInfo.ErrorID}"
                 if pPosition:
+                    direction = _POSITION_DIRECTIONS.get(pPosition.PosiDirection)
+                    if direction is None:
+                        client._position_query_error = "柜台返回无法识别的持仓方向"
+                        if bIsLast:
+                            client._position_done.set()
+                        return
                     client._position_result.append({
                         "symbol": pPosition.InstrumentID,
-                        "direction": "long" if pPosition.PosiDirection == _THOST_OPT_LONG else "short",
+                        "direction": direction,
                         "volume": pPosition.Position,
-                        "avg_price": pPosition.OpenCost / pPosition.Position if pPosition.Position > 0 else 0,
+                        # 没有合约乘数时无法计算均价，不能把每手成本当作价格。
+                        "avg_price": None,
                         "pnl": pPosition.PositionProfit,
                         "margin": pPosition.UseMargin,
                         "yd_volume": pPosition.YdPosition,
@@ -292,6 +325,10 @@ class CtpClient:
                     client._position_done.set()
 
             def OnRspQryTradingAccount(self, pAccount, pRspInfo, nRequestID, bIsLast):
+                if nRequestID != client._account_request_id:
+                    return
+                if pRspInfo and pRspInfo.ErrorID:
+                    client._account_query_error = f"柜台查询资金错误 {pRspInfo.ErrorID}"
                 if pAccount:
                     client._account_result = {
                         "balance": pAccount.Balance,
@@ -306,11 +343,15 @@ class CtpClient:
                     client._account_done.set()
 
             def OnRspQryOrder(self, pOrder, pRspInfo, nRequestID, bIsLast):
+                if nRequestID != client._order_request_id:
+                    return
+                if pRspInfo and pRspInfo.ErrorID:
+                    client._order_query_error = f"柜台查询错误 {pRspInfo.ErrorID}"
                 if pOrder:
                     client._order_result.append({
                         "ref": pOrder.OrderRef,
                         "symbol": pOrder.InstrumentID,
-                        "direction": "buy" if pOrder.CombOffsetFlag[0] == _THOST_F_OPEN and pOrder.Direction == _THOST_OPT_LONG else "sell",
+                        "direction": "buy" if pOrder.Direction == _THOST_OPT_LONG else "sell",
                         "price": pOrder.LimitPrice,
                         "volume": pOrder.VolumeTotalOriginal,
                         "traded": pOrder.VolumeTraded,
@@ -421,6 +462,12 @@ class CtpClient:
         self._td_connected = False
         self._md_logged_in = False
         self._td_logged_in = False
+        self._order_query_error = "交易连接已关闭"
+        self._order_done.set()
+        self._position_query_error = "交易连接已关闭"
+        self._account_query_error = "交易连接已关闭"
+        self._position_done.set()
+        self._account_done.set()
         logger.info("[CTP] 已关闭")
 
     # ── 下单 ───────────────────────────────────────────────────
@@ -491,49 +538,76 @@ class CtpClient:
 
     async def query_positions(self, symbol: str = "") -> list[dict]:
         if not self._td_logged_in:
-            return []
-        self._position_result = []
-        self._position_done.clear()
-        field = self._td_module.CThostFtdcQryInvestorPositionField()
-        field.BrokerID = self._cfg.broker_id
-        field.InvestorID = self._cfg.user_id
-        if symbol:
-            field.InstrumentID = symbol
-        self._td_api.ReqQryInvestorPosition(field, 1)
-        done = await self._loop.run_in_executor(None, lambda: self._position_done.wait(5.0))
-        if not done:
-            logger.warning("[CTP] 查询持仓超时")
-        return self._position_result
+            raise CtpQueryError("交易柜台未登录")
+        async with self._risk_query_lock:
+            if not self._td_logged_in:
+                raise CtpQueryError("交易柜台未登录")
+            self._position_result = []
+            self._position_query_error = None
+            self._position_done.clear()
+            self._risk_request_id += 1
+            self._position_request_id = self._risk_request_id
+            field = self._td_module.CThostFtdcQryInvestorPositionField()
+            field.BrokerID = self._cfg.broker_id
+            field.InvestorID = self._cfg.user_id
+            if symbol:
+                field.InstrumentID = symbol
+            result = self._td_api.ReqQryInvestorPosition(field, self._position_request_id)
+            if result != 0:
+                raise CtpQueryError(f"柜台未接受持仓查询: {result}")
+            if not await asyncio.to_thread(self._position_done.wait, 5.0):
+                raise CtpQueryError("查询持仓超时")
+            if self._position_query_error:
+                raise CtpQueryError(self._position_query_error)
+            return list(self._position_result)
 
     async def query_account(self) -> dict:
         if not self._td_logged_in:
-            return {}
-        self._account_result = {}
-        self._account_done.clear()
-        field = self._td_module.CThostFtdcQryTradingAccountField()
-        field.BrokerID = self._cfg.broker_id
-        field.InvestorID = self._cfg.user_id
-        self._td_api.ReqQryTradingAccount(field, 1)
-        done = await self._loop.run_in_executor(None, lambda: self._account_done.wait(5.0))
-        if not done:
-            logger.warning("[CTP] 查询资金超时")
-        return self._account_result
+            raise CtpQueryError("交易柜台未登录")
+        async with self._risk_query_lock:
+            if not self._td_logged_in:
+                raise CtpQueryError("交易柜台未登录")
+            self._account_result = {}
+            self._account_query_error = None
+            self._account_done.clear()
+            self._risk_request_id += 1
+            self._account_request_id = self._risk_request_id
+            field = self._td_module.CThostFtdcQryTradingAccountField()
+            field.BrokerID = self._cfg.broker_id
+            field.InvestorID = self._cfg.user_id
+            result = self._td_api.ReqQryTradingAccount(field, self._account_request_id)
+            if result != 0:
+                raise CtpQueryError(f"柜台未接受资金查询: {result}")
+            if not await asyncio.to_thread(self._account_done.wait, 5.0):
+                raise CtpQueryError("查询资金超时")
+            if self._account_query_error:
+                raise CtpQueryError(self._account_query_error)
+            if not self._account_result:
+                raise CtpQueryError("柜台未返回资金账户")
+            return dict(self._account_result)
 
     async def query_orders(self, symbol: str = "") -> list[dict]:
-        if not self._td_logged_in:
-            return []
-        self._order_result = []
-        self._order_done.clear()
-        field = self._td_module.CThostFtdcQryOrderField()
-        field.BrokerID = self._cfg.broker_id
-        field.InvestorID = self._cfg.user_id
-        if symbol:
-            field.InstrumentID = symbol
-        self._td_api.ReqQryOrder(field, 1)
-        done = await self._loop.run_in_executor(None, lambda: self._order_done.wait(5.0))
-        if not done:
-            logger.warning("[CTP] 查询委托超时")
-        return self._order_result
+        async with self._order_query_lock:
+            if not self._td_logged_in:
+                raise CtpQueryError("交易柜台未登录")
+            self._order_result = []
+            self._order_query_error = None
+            self._order_done.clear()
+            self._order_request_id += 1
+            field = self._td_module.CThostFtdcQryOrderField()
+            field.BrokerID = self._cfg.broker_id
+            field.InvestorID = self._cfg.user_id
+            if symbol:
+                field.InstrumentID = symbol
+            result = self._td_api.ReqQryOrder(field, self._order_request_id)
+            if result != 0:
+                raise CtpQueryError(f"柜台未接受委托查询: {result}")
+            done = await asyncio.to_thread(self._order_done.wait, 5.0)
+            if not done:
+                raise CtpQueryError("查询委托超时")
+            if self._order_query_error:
+                raise CtpQueryError(self._order_query_error)
+            return list(self._order_result)
 
     # ── 状态 ───────────────────────────────────────────────────
 

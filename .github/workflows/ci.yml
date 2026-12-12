@@ -58,6 +58,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Test simulated trading status
+        run: node --test tests/ctp-status.test.mjs
+
       - name: Build frontend
         run: npm run build
 
