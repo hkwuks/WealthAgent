@@ -41,7 +41,7 @@ def create_adapter(mode: str = None, **kwargs) -> TradingAdapter:
         from backend.gold.trading.connectors.ctp_adapter import CtpAdapter
         from backend.gold.trading.connectors.ctp_config import CtpConfig
         cfg = CtpConfig(mode=mode)
-        return CtpAdapter(cfg, name=mode)
+        return CtpAdapter(cfg)
 
     else:
         raise ValueError(f"未知交易模式: {mode}，支持: simnow, openctp")

@@ -2090,6 +2090,28 @@ async def recover_ctp_reconciliation(trading_day: str = Query(..., pattern=r"^\d
                                         "exchange_corrections_connected": False}}
 
 
+@router.get("/ctp/reconciliation/history")
+async def get_ctp_reconciliation_history(limit: int = Query(30, ge=1, le=90)):
+    """Read coverage for observed local trading days, including when the broker is offline."""
+    from sqlite3 import Error as DatabaseError
+
+    from backend.gold.trading.connectors.ctp_adapter import open_ctp_execution_journal
+    from backend.gold.trading.connectors.ctp_config import CtpConfig
+
+    config = CtpConfig()
+    if not config.user_id:
+        raise HTTPException(status_code=503, detail="请先配置模拟柜台账户")
+
+    def read_history():
+        return open_ctp_execution_journal(config).reconciliation_history(limit)
+
+    try:
+        days = await asyncio.to_thread(read_history)
+    except (DatabaseError, OSError) as exc:
+        raise HTTPException(status_code=503, detail="无法读取柜台回报账本") from exc
+    return {"success": True, "data": {"mode": config.mode, "days": days}}
+
+
 @router.get("/ctp/data")
 async def get_ctp_data():
     """全量数据（一次调用返回状态+持仓+资金+委托）"""

@@ -10,6 +10,10 @@ import math
 import os
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timezone
+
+
+_FINAL_ORDER_STATUSES = {'all_traded', 'part_traded_not_queueing', 'not_traded_not_queueing', 'canceled'}
 
 
 class ExecutionEventJournal:
@@ -50,6 +54,14 @@ class ExecutionEventJournal:
                 PRIMARY KEY(scope, trading_day, front_id, session_id, ref),
                 UNIQUE(scope, order_id)
             )''')
+            conn.execute('''CREATE TABLE IF NOT EXISTS execution_broker_snapshots (
+                scope TEXT NOT NULL,
+                trading_day TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                events_received INTEGER NOT NULL,
+                events_inserted INTEGER NOT NULL,
+                PRIMARY KEY(scope, trading_day)
+            )''')
 
     @contextmanager
     def _connect(self):
@@ -64,15 +76,40 @@ class ExecutionEventJournal:
         return bool(self.append_many([event]))
 
     def append_many(self, events: list[dict]) -> int:
-        """Commit a complete snapshot atomically using the live event identity."""
         with self._connect() as conn:
-            conn.executemany(
-                '''INSERT OR IGNORE INTO execution_provider_events
-                   (scope, fingerprint, event_type, trading_day, exchange_id, order_sys_id, payload)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)''',
-                (self._event_values(event) for event in events),
-            )
-            return conn.total_changes
+            return self._insert_events(conn, events)
+
+    def record_broker_snapshot(self, trading_day: str, started_at: str, events: list[dict]) -> int:
+        """Record the query and its events together, including a complete empty response."""
+        self._validate_day(trading_day)
+        timestamp = datetime.fromisoformat(started_at)
+        if timestamp.tzinfo is None:
+            raise ValueError('snapshot timestamp must specify a timezone')
+        started_at = timestamp.astimezone(timezone.utc).isoformat()
+        if any(event.get('trading_day') != trading_day or event.get('type') not in {'order_status', 'trade'}
+               for event in events):
+            raise ValueError('snapshot contains a different trading day or unsupported row')
+        with self._connect() as conn:
+            inserted = self._insert_events(conn, events)
+            conn.execute('''INSERT INTO execution_broker_snapshots
+                    (scope, trading_day, started_at, events_received, events_inserted)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(scope, trading_day) DO UPDATE SET
+                    started_at=excluded.started_at,
+                    events_received=excluded.events_received,
+                    events_inserted=excluded.events_inserted
+                WHERE excluded.started_at >= execution_broker_snapshots.started_at''',
+                (self._scope, trading_day, started_at, len(events), inserted))
+            return inserted
+
+    def _insert_events(self, conn: sqlite3.Connection, events: list[dict]) -> int:
+        cursor = conn.executemany(
+            '''INSERT OR IGNORE INTO execution_provider_events
+               (scope, fingerprint, event_type, trading_day, exchange_id, order_sys_id, payload)
+               VALUES (?, ?, ?, ?, ?, ?, ?)''',
+            (self._event_values(event) for event in events),
+        )
+        return cursor.rowcount
 
     def _event_values(self, event: dict) -> tuple:
         if event.get('type') not in {'order_status', 'order_rejected', 'trade'}:
@@ -123,9 +160,24 @@ class ExecutionEventJournal:
     def reconcile_trades(self, trading_day: str) -> list[dict]:
         return self.reconciliation(trading_day)['trades']
 
-    def reconciliation(self, trading_day: str) -> dict:
+    @staticmethod
+    def _validate_day(trading_day: str):
         if len(trading_day) != 8 or not trading_day.isdigit():
             raise ValueError('trading_day must be YYYYMMDD')
+
+    def reconciliation_history(self, limit: int) -> list[dict]:
+        """List days with local activity or a completed broker query."""
+        with self._connect() as conn:
+            days = conn.execute('''SELECT trading_day FROM (
+                    SELECT trading_day FROM execution_order_links WHERE scope = ?
+                    UNION SELECT trading_day FROM execution_provider_events WHERE scope = ?
+                    UNION SELECT trading_day FROM execution_broker_snapshots WHERE scope = ?
+                ) WHERE length(trading_day) = 8 AND trading_day NOT GLOB '*[^0-9]*'
+                ORDER BY trading_day DESC LIMIT ?''', (self._scope, self._scope, self._scope, limit)).fetchall()
+        return [{'trading_day': day, **self.reconciliation(day)['coverage']} for (day,) in days]
+
+    def reconciliation(self, trading_day: str) -> dict:
+        self._validate_day(trading_day)
         with self._connect() as conn:
             conn.execute('BEGIN')
             link_rows = conn.execute('''SELECT front_id, session_id, ref, local_order, submission_state
@@ -133,6 +185,9 @@ class ExecutionEventJournal:
                 (self._scope, trading_day)).fetchall()
             event_rows = conn.execute('''SELECT payload FROM execution_provider_events
                 WHERE scope = ? AND trading_day = ? ORDER BY id''', (self._scope, trading_day)).fetchall()
+            snapshot_row = conn.execute('''SELECT started_at, events_received, events_inserted
+                FROM execution_broker_snapshots WHERE scope = ? AND trading_day = ?''',
+                (self._scope, trading_day)).fetchone()
         local_orders = [{'front_id': front, 'session_id': session, 'ref': ref,
                          'local_order': json.loads(payload), 'submission_state': state}
                         for front, session, ref, payload, state in link_rows]
@@ -197,4 +252,53 @@ class ExecutionEventJournal:
         for order in local_orders:
             identity = (order['front_id'], order['session_id'], order['ref'])
             order['provider_events'] = order_events.get(identity, [])
-        return {'orders': local_orders, 'trades': results}
+        coverage = _summarize_coverage(local_orders, results, snapshot_row, bool(event_rows))
+        return {'orders': local_orders, 'trades': results, 'coverage': coverage}
+
+
+def _summarize_coverage(orders: list[dict], trades: list[dict], snapshot_row, has_events: bool) -> dict:
+    confirmed_lots = {}
+    trade_counts = dict.fromkeys(('matched', 'unmatched', 'conflict', 'incomplete'), 0)
+    for trade in trades:
+        trade_counts[trade['status']] += 1
+        if trade['status'] == 'matched':
+            order_id = trade['local_order']['order_id']
+            confirmed_lots[order_id] = confirmed_lots.get(order_id, 0) + trade['event']['volume']
+
+    awaiting_final = 0
+    missing_reported_fills = 0
+    for order in orders:
+        events = order['provider_events']
+        confirmed = confirmed_lots.get(order['local_order']['order_id'], 0)
+        final = any(event['type'] == 'order_rejected' or event.get('status') in _FINAL_ORDER_STATUSES
+                    for event in events)
+        local_volume = order['local_order'].get('volume')
+        has_volume = type(local_volume) is int and local_volume > 0
+        fully_matched = has_volume and confirmed == local_volume
+        if not final and not fully_matched and (order['submission_state'] != 'failed' or events):
+            awaiting_final += 1
+        reported = max((event['traded_volume'] for event in events
+                        if type(event.get('traded_volume')) is int), default=0)
+        if has_volume and any(event.get('status') == 'all_traded' for event in events):
+            reported = max(reported, local_volume)
+        if reported > confirmed:
+            missing_reported_fills += 1
+
+    snapshot = None
+    if snapshot_row is not None:
+        started_at, received, inserted = snapshot_row
+        snapshot = {'started_at': started_at, 'events_received': received, 'events_inserted': inserted}
+    problematic_trades = trade_counts['conflict'] + trade_counts['incomplete']
+    if awaiting_final or missing_reported_fills or problematic_trades or trade_counts['unmatched']:
+        status = 'needs_review'
+    elif snapshot is not None:
+        status = 'snapshot_recorded'
+    else:
+        status = 'no_snapshot' if orders or has_events else 'not_observed'
+    return {
+        'status': status, 'broker_snapshot': snapshot,
+        'orders_awaiting_final_report': awaiting_final,
+        'orders_missing_reported_fills': missing_reported_fills,
+        'trades_unmatched': trade_counts['unmatched'],
+        'trades_conflicting_or_incomplete': problematic_trades,
+    }

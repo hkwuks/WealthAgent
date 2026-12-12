@@ -5,6 +5,7 @@ q 与直接使用 CtpClient 的代码完全兼容，
   但新代码应当走 TradingAdapter / create_adapter。
 """
 import asyncio
+from datetime import datetime, timezone
 
 from backend.core.execution_event_journal import ExecutionEventJournal
 from backend.gold.core.config import gold_settings
@@ -14,13 +15,19 @@ from backend.gold.trading.connectors.ctp_config import CtpConfig
 from backend.gold.core.models import GoldTickData, SignalDirection
 
 
+def open_ctp_execution_journal(config: CtpConfig) -> ExecutionEventJournal:
+    return ExecutionEventJournal(
+        gold_settings.gold_db_path, config.mode, f"{config.broker_id}:{config.user_id}",
+    )
+
+
 class CtpAdapter(TradingAdapter):
     """CTP 适配器 — 包装 CtpClient"""
 
-    def __init__(self, config: CtpConfig, name: str = None):
+    def __init__(self, config: CtpConfig):
         super().__init__()
         self._client = CtpClient(config)
-        self._name = name or "simnow"
+        self._name = config.mode
         self._config = config
         self._journal = None
         self._journal_tasks: set[asyncio.Task] = set()
@@ -81,10 +88,7 @@ class CtpAdapter(TradingAdapter):
         return self._client.get_main_contract()
 
     async def start(self):
-        self._journal = await asyncio.to_thread(
-            ExecutionEventJournal, gold_settings.gold_db_path,
-            self._name, f"{self._config.broker_id}:{self._config.user_id}",
-        )
+        self._journal = await asyncio.to_thread(open_ctp_execution_journal, self._config)
         self._journal_failed = False
         self._client.on_tick_callback = self._on_client_tick
         self._client.event_callback = self._on_client_event
@@ -156,10 +160,11 @@ class CtpAdapter(TradingAdapter):
     async def recover_reconciliation(self, trading_day: str) -> dict:
         if self._journal is None:
             raise CtpQueryError("柜台回报记录尚未启动")
+        started_at = datetime.now(timezone.utc).isoformat()
         events = await self._client.query_execution_snapshot(trading_day)
         if len(self._journal_tasks) >= 10000:
             raise CtpQueryError("回报写入繁忙，请稍后重试补查")
-        write = asyncio.create_task(self._record_snapshot(events))
+        write = asyncio.create_task(self._record_snapshot(trading_day, started_at, events))
         self._track_journal_write(write)
         try:
             inserted = await asyncio.shield(write)
@@ -173,9 +178,9 @@ class CtpAdapter(TradingAdapter):
             "events_inserted": inserted,
         }
 
-    async def _record_snapshot(self, events: list[dict]) -> int:
+    async def _record_snapshot(self, trading_day: str, started_at: str, events: list[dict]) -> int:
         async with self._journal_lock:
-            return await asyncio.to_thread(self._journal.append_many, events)
+            return await asyncio.to_thread(self._journal.record_broker_snapshot, trading_day, started_at, events)
 
     def get_status(self) -> dict:
         s = self._client.get_status()
