@@ -56,6 +56,14 @@ class CtpAdapter(TradingAdapter):
         if task.cancelled() or task.exception() is not None:
             self._journal_failed = True
 
+    async def _wait_for_journal_writes(self):
+        # Let callbacks already scheduled on the event loop queue their writes.
+        await asyncio.sleep(0)
+        pending = tuple(self._journal_tasks)
+        if pending:
+            # Cancelling a reader must never cancel the independent journal writers.
+            await asyncio.wait(pending)
+
     @property
     def client(self) -> CtpClient:
         """暴露底层 CtpClient（旧代码兼容需要）"""
@@ -84,9 +92,12 @@ class CtpAdapter(TradingAdapter):
         try:
             await self._client.stop()
         finally:
-            await asyncio.sleep(0)
-            if self._journal_tasks:
-                await asyncio.gather(*self._journal_tasks, return_exceptions=True)
+            flush = asyncio.create_task(self._wait_for_journal_writes())
+            try:
+                await asyncio.shield(flush)
+            except asyncio.CancelledError:
+                await asyncio.shield(flush)
+                raise
 
     def send_order(self, symbol: str, direction: SignalDirection,
                    price: float, volume: int, *, local_order: dict) -> int:
@@ -135,9 +146,7 @@ class CtpAdapter(TradingAdapter):
     async def query_reconciliation(self, trading_day: str) -> dict:
         if self._journal is None:
             raise CtpQueryError("柜台回报记录尚未启动")
-        if self._journal_tasks:
-            await asyncio.gather(*self._journal_tasks, return_exceptions=True)
-            await asyncio.sleep(0)
+        await self._wait_for_journal_writes()
         if self._journal_failed:
             raise CtpQueryError("柜台回报记录失败，无法确认对账完整性")
         return await asyncio.to_thread(self._journal.reconciliation, trading_day)

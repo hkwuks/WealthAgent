@@ -251,6 +251,75 @@ def test_stop_waits_for_pending_broker_events(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('operation', ['query', 'stop'])
+def test_cancelled_waiter_does_not_discard_broker_events(tmp_path, operation):
+    async def run():
+        db_path = str(tmp_path / 'events.db')
+        journal = ExecutionEventJournal(db_path, 'simnow', 'account-a')
+        adapter = CtpAdapter.__new__(CtpAdapter)
+        adapter._journal = journal
+        adapter._journal_tasks = set()
+        adapter._journal_lock = asyncio.Lock()
+        adapter._journal_failed = False
+        adapter._notify = lambda msg: None
+
+        async def stop_client():
+            pass
+
+        adapter._client = SimpleNamespace(stop=stop_client)
+        append = journal.append
+        first_write_started = threading.Event()
+        release_first_write = threading.Event()
+
+        def append_after_gate(event):
+            if event['trade_id'] == 'T1':
+                first_write_started.set()
+                assert release_first_write.wait(5), 'test did not release the first write'
+            return append(event)
+
+        journal.append = append_after_gate
+        for trade_id in ('T1', 'T2'):
+            adapter._on_client_event({
+                'type': 'trade', 'trading_day': '20261211', 'trade_id': trade_id,
+                'exchange_id': 'SHFE', 'order_sys_id': '123', 'direction': 'long',
+                'symbol': 'au0000', 'volume': 1, 'price': 500.0,
+            })
+        writers = tuple(adapter._journal_tasks)
+        waiter = None
+        writers_finished_at_stop = False
+        try:
+            assert await asyncio.to_thread(first_write_started.wait, 2)
+            operation_coro = adapter.stop() if operation == 'stop' else adapter.query_reconciliation('20261211')
+            waiter = asyncio.create_task(operation_coro)
+            for _ in range(4):
+                await asyncio.sleep(0)
+            assert not waiter.done()
+            waiter.cancel()
+            if operation == 'query':
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(waiter, timeout=2)
+            else:
+                await asyncio.sleep(0)
+                assert not waiter.done()
+            assert all(not writer.cancelling() for writer in writers)
+        finally:
+            release_first_write.set()
+            if waiter is not None:
+                await asyncio.gather(waiter, return_exceptions=True)
+                writers_finished_at_stop = all(writer.done() for writer in writers)
+            await asyncio.gather(*writers, return_exceptions=True)
+
+        if operation == 'stop':
+            assert writers_finished_at_stop
+        reopened = ExecutionEventJournal(db_path, 'simnow', 'account-a')
+        assert [event['trade_id'] for event in reopened.events()] == ['T1', 'T2']
+        assert not adapter._journal_failed
+        result = await adapter.query_reconciliation('20261211')
+        assert [trade['event']['trade_id'] for trade in result['trades']] == ['T1', 'T2']
+
+    asyncio.run(run())
+
+
 def test_local_order_is_persisted_before_broker_submission(tmp_path):
     journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
     adapter = CtpAdapter.__new__(CtpAdapter)
