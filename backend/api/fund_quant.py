@@ -2075,9 +2075,7 @@ def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
             "message": "持仓基金不符合当前策略，请调整持仓或更换策略",
             "issues": issues,
         })
-    from backend.core import BacktestEngine, BacktestConfig
-    from backend.core import T1ExecutionEngine, FundNavPoint
-    from backend.core.strategy import StrategyRegistry
+    from backend.core import FundNavPoint
     from ..fund_quant.adapter import FundCostModelAdapter
 
     # 1. 加载多基金净值
@@ -2102,28 +2100,18 @@ def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
             ))
     all_points.sort(key=lambda p: (p.date, p.fund_code))
 
-    # 3. 构建引擎（adapter 导入触发注册）
-    import backend.fund_quant.adapter as _adapter  # noqa: F401
-    strategy_cls = StrategyRegistry.get(req.strategy_name)
-    if not strategy_cls:
-        raise HTTPException(status_code=404, detail=f"策略 {req.strategy_name} 未注册")
-
-    strategy = strategy_cls()
-    strategy.params.update(req.params)
     confirmation_delays = _fund_execution_delays(funds)
-    execution = T1ExecutionEngine(confirmation_delay=1, confirmation_delays=confirmation_delays)
-    execution.set_capital(req.initial_capital)
-
-    engine = BacktestEngine(BacktestConfig(initial_capital=req.initial_capital))
-    engine.set_strategy(strategy)
-    engine.set_executor(execution)
-    cost_model = FundCostModelAdapter()
-    engine.set_cost_model(cost_model)
-    engine.set_data(all_points)
-
+    try:
+        engine = _build_fund_backtest_engine(
+            {"strategy_name": req.strategy_name, "initial_capital": req.initial_capital,
+             "params": req.params, "confirmation_delays": confirmation_delays},
+            all_points,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     report = engine.run()
     benchmark = run_equal_weight_buy_and_hold(
-        req.fund_codes, all_points, req.initial_capital, confirmation_delays, cost_model,
+        req.fund_codes, all_points, req.initial_capital, confirmation_delays, FundCostModelAdapter(),
     )
     n_date = len({p.date for p in all_points})
     return {
@@ -2189,10 +2177,26 @@ from ..fund_quant.paper.paper_engine import fund_paper_engine
 @router.post("/paper-trade/start")
 async def paper_trade_start(req: PaperTradeStartRequest):
     """启动一个新的模拟交易会话（统一引擎）"""
-    session = await asyncio.to_thread(
-        fund_paper_engine.start, strategy_name=req.strategy_name,
-        symbols=req.fund_codes, initial_capital=req.initial_capital,
-    )
+    from backend.core.strategy import StrategyRegistry
+
+    funds = await _load_nav_backtest_funds(req.fund_codes, require_managed=True)
+    issues = validate_strategy_funds(req.strategy_name, funds)
+    if issues:
+        raise HTTPException(status_code=400, detail={
+            "message": "持仓基金不符合当前模拟策略", "issues": issues,
+        })
+    try:
+        StrategyRegistry.get(req.strategy_name)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"策略 {req.strategy_name} 未注册") from exc
+    try:
+        session = await asyncio.to_thread(
+            fund_paper_engine.start, strategy_name=req.strategy_name,
+            symbols=req.fund_codes, initial_capital=req.initial_capital,
+            confirmation_delays=_fund_execution_delays(funds),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "success": True,
         "data": {
@@ -2209,11 +2213,14 @@ async def paper_trade_run(req: PaperTradeRunRequest):
     """执行一天的模拟交易（统一引擎）"""
     from ..fund_quant.data.storage import get_nav_history
 
-    session = fund_paper_engine.get_status(req.paper_trade_id)
+    session = await asyncio.to_thread(fund_paper_engine.get_status, req.paper_trade_id)
     if session is None:
         raise HTTPException(status_code=404, detail="模拟交易会话未找到")
     if session.status != "running":
         return {"success": True, "data": {"status": session.status, "message": "已停止"}}
+    confirmation_delays = session.confirmation_delays
+    if confirmation_delays is None:
+        confirmation_delays = _fund_execution_delays(await _load_nav_backtest_funds(session.symbols))
 
     # 获取所有基金净值数据
     histories = await asyncio.gather(*(asyncio.to_thread(get_nav_history, code) for code in session.symbols))
@@ -2225,15 +2232,27 @@ async def paper_trade_run(req: PaperTradeRunRequest):
     start = session.last_run_date or session.created_at[:10]
     candidates = sorted(day for day in common if day <= date.today().isoformat() and
                         (day > start if session.last_run_date else day >= start))
-    updated = (await asyncio.to_thread(fund_paper_engine.daily_run, req.paper_trade_id, nav_data,
-                                       date.fromisoformat(candidates[0]))) if candidates else session
+    run_day = candidates[0] if candidates else session.last_run_date
+    updated = session
+    if run_day:
+        try:
+            updated = await asyncio.to_thread(fund_paper_engine.daily_run, req.paper_trade_id, nav_data,
+                                              date.fromisoformat(run_day), confirmation_delays=confirmation_delays,
+                                              expected_progress=(session.last_run_date, len(session.nav_corrections)))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    message = "未产生新记录，请确认当天净值、交易日及策略"
+    if updated and len(updated.nav_corrections) > len(session.nav_corrections):
+        message = "净值已更正并重算，原账本已保留"
+    elif updated and updated.last_run_date != session.last_run_date:
+        message = "已运行"
     return {
         "success": True,
         "data": {
             "paper_trade_id": req.paper_trade_id,
             "status": updated.status if updated else "unknown",
             "equity_count": len(updated.equity_curve) if updated else 0,
-            "message": "已运行" if updated and updated.last_run_date != session.last_run_date else "未产生新记录，请确认当天净值、交易日及策略",
+            "message": message,
         },
     }
 
@@ -2254,7 +2273,7 @@ async def paper_trade_list():
 @router.get("/paper-trade/status/{paper_trade_id}")
 async def paper_trade_status(paper_trade_id: str):
     """获取模拟交易会话状态"""
-    session = fund_paper_engine.get_status(paper_trade_id)
+    session = await asyncio.to_thread(fund_paper_engine.get_status, paper_trade_id)
     if session is None:
         raise HTTPException(status_code=404, detail="模拟交易会话未找到")
     return {"success": True, "data": {
@@ -2262,7 +2281,8 @@ async def paper_trade_status(paper_trade_id: str):
         "strategy_name": session.strategy_name,
         "fund_codes": session.symbols,
         "initial_capital": session.initial_capital,
-        "cash": session.cash,
+        "cash": session.cash if session.cash_available is None else session.cash_available,
+        "pending_redemptions": sum(session.execution_state.get("redemption_receivables", {}).values()),
         "positions": {k: v.get("shares", 0) for k, v in session.positions.items()},
         "pending_orders": session.pending_orders,
         "last_decisions": session.last_decisions,
@@ -2271,4 +2291,7 @@ async def paper_trade_status(paper_trade_id: str):
         "status": session.status,
         "last_run_date": session.last_run_date,
         "created_at": session.created_at,
+        "nav_audit_from": min(session.nav_observations, default=None),
+        "nav_corrections": [{key: entry[key] for key in ("recorded_at", "affected_from", "changes")}
+                            for entry in session.nav_corrections],
     }}

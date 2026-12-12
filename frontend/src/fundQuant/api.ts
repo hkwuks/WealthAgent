@@ -309,14 +309,21 @@ export interface PaperTradeSession {
   fund_codes: string[]
   initial_capital: number
   cash: number
+  pending_redemptions: number
   positions: Record<string, number>
   pending_orders: Record<string, any>[]
   equity_curve: { date: string; equity: number; cash: number }[]
   last_decisions: { symbol: string; direction: string; status: string; reason: string | null }[]
-  trade_log: { date: string; symbol: string; action: string; price: number; volume: number; fee?: number }[]
+  trade_log: { date: string; symbol: string; action: string; price: number; volume: number; fee?: number; pricing_date?: string }[]
   status: string
   last_run_date: string | null
   created_at: string
+  nav_audit_from: string | null
+  nav_corrections: {
+    recorded_at: string
+    affected_from: string
+    changes: { date: string; symbol: string; previous: number; revised: number }[]
+  }[]
 }
 
 export interface PaperTradeSummary {

@@ -234,10 +234,12 @@ class RiskPipeline:
             results.append(verdict)
         return results
 
-    def run_signal(self, signal: Signal, ctx: RiskContext) -> list[RiskVerdict]:
+    def run_signal(self, signal: Signal, ctx: RiskContext, *, skip_checks: set[str] | None = None) -> list[RiskVerdict]:
         """信号级风控 — 每个 signal 执行一次，任一 REJECT 立即返回"""
         results: list[RiskVerdict] = []
         for check in self._checks:
+            if skip_checks and check.name in skip_checks:
+                continue
             verdict = check.check(ctx, signal)
             results.append(verdict)
             if verdict.level == RiskLevel.REJECT:
