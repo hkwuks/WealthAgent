@@ -1,5 +1,7 @@
 """分红处理 — 红利再投 + 现金分红 + 非复权净值路径"""
 
+from backend.core.data import FundCashDistribution
+
 from typing import Optional
 
 
@@ -79,3 +81,15 @@ class DividendHandler:
 
 
 dividend_handler = DividendHandler()
+
+
+def fund_distribution_events(histories: dict[str, dict]) -> list[FundCashDistribution]:
+    return [FundCashDistribution(
+        symbol=code, record_date=event["record_date"] or event["date"], ex_date=event["date"],
+        payment_date=event["payment_date"], per_share=event["dividend_per_share"],
+    ) for code, history in histories.items() for event in history["events"]]
+
+
+def missing_dividend_coverage(histories: dict[str, dict], codes: list[str], start: str, end: str) -> list[str]:
+    return [code for code in codes if code not in histories or histories[code]["start_date"] > start
+            or histories[code]["end_date"] < end]

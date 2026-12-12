@@ -11,12 +11,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Optional
 
-from backend.core import PaperTradeEngine, PaperTradeSession, RiskPipeline
-from ..risk.risk_checks import (
-    ConfidenceCheck, CooldownCheck, MinHoldingCheck,
-    FundPositionLimitCheck, ConcentrationCheck,
-    LiquidityCheck, CashReserveCheck,
-)
+from backend.core import PaperTradeEngine, PaperTradeSession
+from ..risk.risk_checks import CooldownCheck, MinHoldingCheck, fund_risk_pipeline
 from ..adapter import FundCostModelAdapter
 
 
@@ -25,15 +21,7 @@ class FundPaperEngine(PaperTradeEngine):
 
     def __init__(self, state_dir: str = "paper_trade_states"):
         super().__init__(state_dir)
-        pipeline = RiskPipeline()
-        pipeline.add(ConfidenceCheck(min_confidence=0.6))
-        pipeline.add(CooldownCheck(cooldown_days=5))
-        pipeline.add(MinHoldingCheck(min_days=7))
-        pipeline.add(FundPositionLimitCheck(max_position_pct=0.3))
-        pipeline.add(ConcentrationCheck(max_pct=0.4))
-        pipeline.add(LiquidityCheck(max_redemption_pct=0.2))
-        pipeline.add(CashReserveCheck(min_cash_pct=0.05))
-        self.set_risk_pipeline(pipeline)
+        self._risk_pipeline = None
         self.set_cost_model(FundCostModelAdapter())
 
     def _capture_fee_inputs(self, symbols: list[str]) -> dict | None:
@@ -45,7 +33,8 @@ class FundPaperEngine(PaperTradeEngine):
         return FundCostModelAdapter.from_snapshot(inputs) if inputs is not None else self._cost_model
 
     def _risk_for_session(self, session, execution):
-        pipeline = deepcopy(self._risk_pipeline)
+        pipeline = (fund_risk_pipeline(session.strategy_name) if self._risk_pipeline is None
+                    else deepcopy(self._risk_pipeline))
         for check in pipeline.checks:
             if isinstance(check, CooldownCheck):
                 check._signal_history = {code: [datetime.fromisoformat(stamp) for stamp in stamps]

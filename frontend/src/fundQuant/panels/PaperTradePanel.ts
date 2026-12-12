@@ -151,7 +151,8 @@ export class PaperTradePanel extends PanelBase {
       detailEl.innerHTML = `
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;margin-bottom:8px;">
           <div><span style="font-size:11px;color:var(--text-secondary);">可用现金</span><span style="font-size:14px;font-weight:600;margin-left:8px;">¥${(s.cash || 0).toLocaleString()}</span></div>
-          <div><span style="font-size:11px;color:var(--text-secondary);">已确认待到账</span><span style="font-size:14px;font-weight:600;margin-left:8px;">¥${(s.pending_redemptions || 0).toLocaleString()}</span></div>
+          <div><span style="font-size:11px;color:var(--text-secondary);">赎回待到账</span><span style="font-size:14px;font-weight:600;margin-left:8px;">¥${(s.pending_redemptions || 0).toLocaleString()}</span></div>
+          <div><span style="font-size:11px;color:var(--text-secondary);">应收现金红利</span><span style="font-size:14px;font-weight:600;margin-left:8px;">¥${s.pending_dividends.toLocaleString()}</span></div>
           <div><span style="font-size:11px;color:var(--text-secondary);">持仓</span><span style="font-size:14px;font-weight:600;margin-left:8px;">${Object.keys(s.positions || {}).length} 只</span></div>
           <div><span style="font-size:11px;color:var(--text-secondary);">待确认</span><span style="font-size:14px;font-weight:600;margin-left:8px;color:${(s.pending_orders?.length || 0) > 0 ? 'var(--warning-color)' : 'inherit'}">${s.pending_orders?.length || 0}</span></div>
           <div><span style="font-size:11px;color:var(--text-secondary);">最后运行</span><span style="font-size:12px;font-weight:600;margin-left:8px;">${s.last_run_date || '-'}</span></div>
@@ -168,6 +169,7 @@ export class PaperTradePanel extends PanelBase {
         <div style="display:flex;gap:4px;margin-bottom:6px;">
           <button class="btn btn-sm btn-primary pt-step-btn">▶ 单步运行</button>
           <button class="btn btn-sm btn-outline pt-stop-btn">⏹ 停止</button>
+          ${s.status === 'running' ? '<button type="button" class="btn btn-sm btn-outline pt-dividends">更新分红</button>' : ''}
         </div>
         <div class="pt-mini-chart" style="height:60px;"></div>`
 
@@ -181,6 +183,17 @@ export class PaperTradePanel extends PanelBase {
             `${d.symbol} ${d.status === 'pending' ? '待确认' : '未提交：' + d.reason}`).join('；') : '本交易日没有新信号')
           : '等待第一个可用交易日'
       detailEl.prepend(decisionEl)
+      const dividend = s.dividend_log.at(-1)
+      if (s.missing_dividend_coverage.length || dividend) {
+        const summary = document.createElement('div')
+        summary.style.cssText = decisionEl.style.cssText
+        const paid = dividend?.payment_date ? `，发放日 ${dividend.payment_date}` : '，发放日待确认'
+        summary.textContent = [
+          s.missing_dividend_coverage.length ? `现金分红历史覆盖不足：${s.missing_dividend_coverage.join('、')}` : '',
+          dividend ? `最近分红：${dividend.date} ${dividend.symbol} ¥${dividend.amount.toFixed(2)}${paid}` : '',
+        ].filter(Boolean).join('。')
+        decisionEl.after(summary)
+      }
       if (s.nav_audit_from || s.last_run_date) {
         const audit = document.createElement('div')
         audit.style.cssText = decisionEl.style.cssText
@@ -212,6 +225,23 @@ export class PaperTradePanel extends PanelBase {
       }
       detailEl.querySelector('.pt-step-btn')?.addEventListener('click', () => this.stepRun())
       detailEl.querySelector('.pt-stop-btn')?.addEventListener('click', () => this.stopSession())
+      const dividendButton = detailEl.querySelector<HTMLButtonElement>('.pt-dividends')
+      dividendButton?.addEventListener('click', async () => {
+        dividendButton.disabled = true
+        try {
+          const years = Math.min(30, Math.max(1, new Date().getFullYear() - Number(s.created_at.slice(0, 4)) + 1))
+          const result = await fundQuantApi.collectNavData(s.fund_codes, years, true)
+          const failed = result.data.filter(row => row.dividend_status !== 'ok')
+          if (failed.length) toast.error(`分红数据更新失败：${failed.map(row => row.fund_code).join('、')}`)
+          if (failed.length < result.data.length) await fundQuantApi.paperTradeRun(id, true)
+          if (this.activeId === id) await this.loadDetail(id)
+          await this.refreshList()
+        } catch (error) {
+          toast.error(error instanceof Error ? error.message : '分红数据更新失败')
+        } finally {
+          dividendButton.disabled = false
+        }
+      })
 
       const miniEl = detailEl.querySelector<HTMLElement>('.pt-mini-chart')
       if (miniEl && s.equity_curve?.length >= 2) {

@@ -49,8 +49,8 @@ class FundCostModel:
         rate = self._resolve_rate(self.config.subscription_fee_tiers, fund_type, as_of or today)
         if product_rate is not None:
             rate = product_rate
-        elif as_of is None or as_of >= today:
-            rate = self._type_or_meta(fund_type, fund_code, "subscription_fee", rate)
+        elif fund_code:
+            rate = self._type_or_meta(fund_type, fund_code, "subscription_fee", rate, as_of=as_of)
         if self.config.max_subscription_amount and amount > self.config.max_subscription_amount:
             rate = min(rate, 0.001)  # 大额申购折扣
         return rate * amount * self._discount
@@ -212,8 +212,16 @@ class FundCostModel:
             return None
         return rate if isfinite(rate) and rate >= 0 else None
 
+    @staticmethod
+    def subscription_rate_observed_on(meta: dict, fallback: date) -> date:
+        try:
+            observed = date.fromisoformat(str(meta.get("updated_at"))[:10])
+        except ValueError:
+            return fallback
+        return min(observed, fallback)
+
     def _type_or_meta(self, fund_type: str, fund_code: Optional[str],
-                      fee_field: str, default: float) -> float:
+                      fee_field: str, default: float, *, as_of: date | None = None) -> float:
         """尝试从基金meta获取具体费率，否则用类型默认"""
         if fund_code:
             try:
@@ -221,6 +229,8 @@ class FundCostModel:
                 meta = get_fund_meta(fund_code)
                 if meta:
                     if fee_field == "subscription_fee":
+                        if as_of is not None and as_of < self.subscription_rate_observed_on(meta, date.today()):
+                            return default
                         val = self.subscription_rate_from_meta(meta)
                     elif fee_field == "management_fee":
                         val = meta.get("management_fee")

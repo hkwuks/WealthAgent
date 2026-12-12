@@ -33,6 +33,19 @@ class FundNavPoint:
     valuation_deviation: float | None = None
 
 
+@dataclass(frozen=True)
+class FundCashDistribution:
+    symbol: str
+    record_date: str
+    ex_date: str
+    payment_date: str | None
+    per_share: float
+
+    @property
+    def key(self) -> str:
+        return f"{self.symbol}:{self.record_date}:{self.ex_date}:{self.payment_date or ''}:{self.per_share}"
+
+
 class DataFeed(ABC):
     """数据源接口 — 无论 Bar 还是 NavPoint，都通过此接口获取"""
 
