@@ -20,11 +20,9 @@ async function post<T>(path: string, body?: any): Promise<T> {
     body: body ? JSON.stringify(body) : undefined,
   })
   if (!res.ok) {
-    if (path === '/backtest/aurora-run' || path === '/backtest/walk-forward') {
-      const data = await res.json().catch(() => null)
-      if (typeof data?.detail === 'string') throw new Error(data.detail)
-      if (typeof data?.detail?.message === 'string') throw new Error(data.detail.message)
-    }
+    const data = await res.json().catch(() => null)
+    if (typeof data?.detail === 'string') throw new Error(data.detail)
+    if (typeof data?.detail?.message === 'string') throw new Error(data.detail.message)
     throw new Error(`HTTP ${res.status}: ${path}`)
   }
   return res.json()
@@ -70,6 +68,7 @@ export interface AuroraBacktestResult {
   funds: string[]
   strategy: string
   mode?: string
+  benchmark: Pick<AuroraBacktestResult, 'total_return' | 'sharpe_ratio' | 'max_drawdown'> | null
 }
 
 export interface StrategyAllocationSignal {
@@ -371,10 +370,6 @@ export const fundQuantApi = {
     fund_codes: string[]; start_date: string; end_date: string;
     initial_capital?: number; strategy_name?: string; params?: Record<string, any>;
   }) => post<{ success: boolean; data: AuroraBacktestResult }>('/backtest/aurora-run', req),
-  // — 等权买入持有基准 —
-  runEqualWeightBacktest: (req: {
-    fund_codes: string[]; start_date: string; end_date: string; initial_capital?: number;
-  }) => post<{ success: boolean; data: AuroraBacktestResult }>('/backtest/run-vectorized', req),
   runWalkForward: (req: {
     strategy_name: string; fund_codes: string[]; start_date: string; end_date: string;
     initial_capital?: number; params?: Record<string, any>; validation?: Record<string, any>;

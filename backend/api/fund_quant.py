@@ -806,11 +806,10 @@ def _fund_risk_pipeline(strategy_name: str = ""):
 
 def _run_aurora_metrics(strategy_name: str, fund_codes: list[str],
                         start_date: str, end_date: str,
-                        initial_capital: float, params: dict) -> dict:
+                        initial_capital: float, params: dict, confirmation_delays=None) -> dict:
     """轻量级 aurora 回测 — 只返回指标字典，不保存结果（供 param-scan 使用）"""
     from datetime import date
-    from backend.core import BacktestEngine, BacktestConfig, T1ExecutionEngine, FundNavPoint
-    from backend.core.strategy import StrategyRegistry
+    from backend.core import FundNavPoint
 
     nav_dict = {}
     for code in fund_codes:
@@ -818,8 +817,9 @@ def _run_aurora_metrics(strategy_name: str, fund_codes: list[str],
         if navs:
             nav_dict[code] = [{"date": r["date"], "nav": r.get("nav", 0)}
                               for r in navs if r.get("nav")]
-    if not nav_dict:
-        return {"sharpe": 0, "total_return": 0}
+    missing = [code for code in fund_codes if not nav_dict.get(code)]
+    if not fund_codes or missing:
+        raise ValueError("缺少所选基金的历史净值，无法扫描：" + "、".join(missing))
 
     all_points: list[FundNavPoint] = []
     for code, records in nav_dict.items():
@@ -831,19 +831,10 @@ def _run_aurora_metrics(strategy_name: str, fund_codes: list[str],
             ))
     all_points.sort(key=lambda p: (p.date, p.fund_code))
 
-    import backend.fund_quant.adapter as _adapter  # noqa: F401
-    strategy = StrategyRegistry.get(strategy_name)()
-    strategy.params.update(params)
-    execution = T1ExecutionEngine(confirmation_delay=1)
-    execution.set_capital(initial_capital)
-
-    engine = BacktestEngine(BacktestConfig(initial_capital=initial_capital))
-    engine.set_strategy(strategy)
-    engine.set_executor(execution)
-    from ..fund_quant.adapter import FundCostModelAdapter
-    engine.set_cost_model(FundCostModelAdapter())
-    engine.set_risk(_fund_risk_pipeline(strategy_name))
-    engine.set_data(all_points)
+    engine = _build_fund_backtest_engine({
+        "strategy_name": strategy_name, "initial_capital": initial_capital, "params": params,
+        "confirmation_delays": confirmation_delays,
+    }, all_points)
     report = engine.run()
 
     eq = report.equity_curve
@@ -929,7 +920,7 @@ def _build_fund_backtest_engine(config_dict: dict, all_points):
     custom_params = config_dict.get("params", {})
     strategy = strategy_cls()
     strategy.params.update(custom_params)
-    execution = T1ExecutionEngine(confirmation_delay=1)
+    execution = T1ExecutionEngine(confirmation_delays=config_dict.get("confirmation_delays"))
     execution.set_capital(initial_capital)
 
     engine = BacktestEngine(BacktestConfig(initial_capital=initial_capital))
@@ -1067,8 +1058,7 @@ async def _run_backtest_async(config_dict: dict) -> str:
 @router.post("/backtest/run")
 async def run_backtest(req: BacktestRequest):
     """运行回测 (在线程池同步执行)"""
-    import json
-
+    funds = await _load_nav_backtest_funds(req.fund_codes)
     backtest_id = f"bt_{uuid.uuid4().hex[:12]}"
     config = BacktestConfig(
         strategy_name=req.strategy_name,
@@ -1083,6 +1073,7 @@ async def run_backtest(req: BacktestRequest):
     # 同步执行（在线程池中避免阻塞事件循环）
     config_dict = config.model_dump()
     config_dict["backtest_id"] = backtest_id
+    config_dict["confirmation_delays"] = _fund_execution_delays(funds)
     try:
         await asyncio.to_thread(_run_backtest_sync, config_dict)
     except ValueError as error:
@@ -1107,7 +1098,7 @@ async def run_backtest(req: BacktestRequest):
     }
 
 
-def _run_fund_walk_forward(req: WalkForwardRequest):
+def _run_fund_walk_forward(req: WalkForwardRequest, confirmation_delays=None):
     from datetime import date
     from backend.core import FundNavPoint
     from backend.core.validation import WalkForwardValidator
@@ -1154,7 +1145,8 @@ def _run_fund_walk_forward(req: WalkForwardRequest):
     if len(sessions) < options["train_window_days"] + options["test_window_days"]:
         raise ValueError("交易日数量不足以划分训练期和测试期")
     config = {"strategy_name": req.strategy_name, "fund_codes": req.fund_codes,
-              "initial_capital": req.initial_capital, "params": req.params}
+              "initial_capital": req.initial_capital, "params": req.params,
+              "confirmation_delays": confirmation_delays}
     validator = WalkForwardValidator(train_window=options["train_window_days"],
         test_window=options["test_window_days"], step_size=options["step_size_days"],
         expanding=options["expanding_window"], purge_days=0, complete_only=True)
@@ -1199,12 +1191,9 @@ def _run_fund_walk_forward(req: WalkForwardRequest):
 async def walk_forward_backtest(req: WalkForwardRequest):
     if not req.fund_codes or len(set(req.fund_codes)) != len(req.fund_codes) or req.start_date >= req.end_date:
         raise HTTPException(status_code=400, detail="请选择基金并提供有效日期区间")
-    from .funds import load_funds_from_file
-
-    selected = set(req.fund_codes)
-    _require_off_exchange_backtest([f for f in await load_funds_from_file() if f.get("fund_code") in selected])
+    funds = await _load_nav_backtest_funds(req.fund_codes)
     try:
-        return {"success": True, "data": await asyncio.to_thread(_run_fund_walk_forward, req)}
+        return {"success": True, "data": await asyncio.to_thread(_run_fund_walk_forward, req, _fund_execution_delays(funds))}
     except (ValueError, NotImplementedError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -1241,8 +1230,8 @@ async def list_backtests(strategy_name: Optional[str] = None, limit: int = 20):
 @router.post("/backtest/compare")
 async def compare_backtests(req: BacktestRequest):
     """多策略对比回测 — 一次提交，并行执行"""
-    import json
-
+    funds = await _load_nav_backtest_funds(req.fund_codes)
+    confirmation_delays = _fund_execution_delays(funds)
     # 需要策略名称列表（逗号分隔）
     strategy_names = [s.strip() for s in req.strategy_name.split(",")]
     backtest_ids = []
@@ -1262,6 +1251,7 @@ async def compare_backtests(req: BacktestRequest):
         await asyncio.to_thread(save_backtest_result, result)
         config_dict = config.model_dump()
         config_dict["backtest_id"] = bid
+        config_dict["confirmation_delays"] = confirmation_delays
         asyncio.create_task(_run_backtest_async(config_dict))
         backtest_ids.append({"strategy": sn, "backtest_id": bid})
 
@@ -1287,14 +1277,19 @@ async def export_backtest(backtest_id: str, fmt: str = "json"):
             pass
 
     if fmt == "csv":
-        # 简单CSV导出（权益曲线）
+        from csv import writer
+        from io import StringIO
+
         equity = (payload.get("result") or payload).get("equity_curve", [])
-        lines = ["date,total_value"]
+        buffer = StringIO()
+        rows = writer(buffer, lineterminator="\n")
+        rows.writerow(("date", "total_value"))
         for e in equity:
-            lines.append(f"{e.get('date','')},{e.get('total_value','')}")
-        csv_content = "\n".join(lines)
+            total_value = e.get("equity", e.get("total_value"))
+            if e.get("date") and total_value is not None:
+                rows.writerow((e["date"], total_value))
         return PlainTextResponse(
-            content=csv_content,
+            content=buffer.getvalue(),
             media_type="text/csv",
             headers={"Content-Disposition": f"attachment; filename=backtest_{backtest_id}.csv"},
         )
@@ -1933,6 +1928,8 @@ class ParamScanRequest(BaseModel):
 @router.post("/backtest/param-scan")
 async def backtest_param_scan(req: ParamScanRequest):
     """参数敏感性扫描 — 单参数/网格搜索/随机搜索（AuroraCore 统一引擎）"""
+    funds = await _load_nav_backtest_funds(req.fund_codes)
+    confirmation_delays = _fund_execution_delays(funds)
     from backend.core.strategy import StrategyRegistry
     import backend.fund_quant.adapter as _adapter  # noqa: F401
 
@@ -1942,11 +1939,13 @@ async def backtest_param_scan(req: ParamScanRequest):
         raise HTTPException(status_code=404, detail=f"策略 {req.strategy_name} 未注册")
 
     def _run_with_params(params: dict) -> dict:
-        return _run_aurora_metrics(
-            req.strategy_name, req.fund_codes,
-            req.start_date, req.end_date,
-            req.initial_capital, params,
-        )
+        try:
+            return _run_aurora_metrics(
+                req.strategy_name, req.fund_codes, req.start_date, req.end_date,
+                req.initial_capital, params, confirmation_delays,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
     from ..fund_quant.backtest.param_scanner import ParameterScanner
     scanner = ParameterScanner(_run_with_params)
@@ -2007,16 +2006,53 @@ async def run_vectorized_backtest(req: VectorizedBacktestRequest):
 @router.post("/backtest/aurora-run")
 async def run_aurora_backtest(req: VectorizedBacktestRequest):
     """AuroraCore 统一引擎回测（配置策略用）"""
+    funds = await _load_nav_backtest_funds(req.fund_codes, require_managed=True)
+    return await asyncio.to_thread(_run_aurora_backtest, req, funds)
+
+
+async def _load_nav_backtest_funds(codes: list[str], *, require_managed: bool = False) -> list[dict]:
+    from ..market_data import determine_market_type
     from .funds import load_funds_from_file
+
+    if not codes or len(set(codes)) != len(codes):
+        raise HTTPException(status_code=400, detail="请提供不重复的基金代码")
     managed_funds = {f.get("fund_code"): f for f in await load_funds_from_file()}
-    missing = [code for code in req.fund_codes if code not in managed_funds]
-    if missing:
+    missing = [code for code in codes if code not in managed_funds]
+    if require_managed and missing:
         raise HTTPException(status_code=400, detail={
             "message": "策略仅允许使用基金管理中的持仓基金",
             "fund_codes": missing,
         })
-    funds = [managed_funds[code] for code in req.fund_codes]
-    return await asyncio.to_thread(_run_aurora_backtest, req, funds)
+    funds = []
+    for code in codes:
+        fund = {"fund_code": code, **managed_funds.get(code, {})}
+        if fund.get("market_type") not in {"on_exchange", "off_exchange"}:
+            fund["market_type"] = determine_market_type(
+                code, fund.get("fund_name") or "", fund.get("fund_type") or "",
+            ).value
+        funds.append(fund)
+    _require_off_exchange_backtest(funds)
+    unknown = [f["fund_code"] for f in funds if f["market_type"] != "off_exchange"]
+    if unknown:
+        raise HTTPException(status_code=400, detail={
+            "message": "请先在基金管理中确认场外基金的交易属性",
+            "fund_codes": unknown,
+        })
+    return funds
+
+
+def _fund_execution_delays(funds: list[dict]) -> dict[str, dict[str, int]]:
+    from ..fund_quant.core.trading import off_exchange_delays
+
+    result = {}
+    for fund in funds:
+        description = f"{fund.get('fund_name') or ''} {fund.get('fund_type') or ''}".upper()
+        mode = fund.get("trade_mode") or ("t2" if "QDII" in description else "t1")
+        defaults = off_exchange_delays(mode)
+        result[fund["fund_code"]] = {
+            key: default if fund.get(key) is None else int(fund[key]) for key, default in defaults.items()
+        }
+    return result
 
 
 def _require_off_exchange_backtest(funds: list[dict]) -> None:
@@ -2030,6 +2066,7 @@ def _require_off_exchange_backtest(funds: list[dict]) -> None:
 
 def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
     from ..fund_quant.data.storage import get_nav_histories
+    from ..fund_quant.backtest.buy_and_hold import run_equal_weight_buy_and_hold
 
     _require_off_exchange_backtest(funds)
     issues = validate_strategy_funds(req.strategy_name, funds)
@@ -2042,7 +2079,6 @@ def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
     from backend.core import T1ExecutionEngine, FundNavPoint
     from backend.core.strategy import StrategyRegistry
     from ..fund_quant.adapter import FundCostModelAdapter
-    import numpy as np
 
     # 1. 加载多基金净值
     nav_dict = get_nav_histories(req.fund_codes, req.start_date, req.end_date)
@@ -2074,29 +2110,46 @@ def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
 
     strategy = strategy_cls()
     strategy.params.update(req.params)
-    funds_by_code = {f["fund_code"]: f for f in funds}
-    confirmation_delays = {
-        code: {key: int(funds_by_code[code][key]) for key in ("subscription_confirm_days", "redemption_confirm_days")
-               if funds_by_code[code].get(key) is not None}
-        for code in req.fund_codes
-    }
+    confirmation_delays = _fund_execution_delays(funds)
     execution = T1ExecutionEngine(confirmation_delay=1, confirmation_delays=confirmation_delays)
     execution.set_capital(req.initial_capital)
 
     engine = BacktestEngine(BacktestConfig(initial_capital=req.initial_capital))
     engine.set_strategy(strategy)
     engine.set_executor(execution)
-    engine.set_cost_model(FundCostModelAdapter())
+    cost_model = FundCostModelAdapter()
+    engine.set_cost_model(cost_model)
     engine.set_data(all_points)
 
-    # 4. 运行
     report = engine.run()
+    benchmark = run_equal_weight_buy_and_hold(
+        req.fund_codes, all_points, req.initial_capital, confirmation_delays, cost_model,
+    )
+    n_date = len({p.date for p in all_points})
+    return {
+        "success": True,
+        "data": {
+            **_fund_backtest_metrics(report, n_date),
+            "benchmark": _fund_backtest_metrics(benchmark, n_date) if benchmark else None,
+            "n_trading_days": n_date,
+            "n_trades": report.total_trades,
+            "funds": req.fund_codes,
+            "strategy": req.strategy_name,
+            "warnings": ["基金分红、转换、清盘等事件尚未纳入此回测；费用按当前可用资料估算。"] +
+                        (["缺少历史时点基金规模、费率和评级资料，相关选基维度使用默认值。"]
+                         if req.strategy_name in ("multi_factor_aurora", "index_selection_aurora", "rating_enhanced_aurora") else []) +
+                        (["跟踪误差、流动性和溢价稳定性的历史时点数据未提供，评分使用中性值。"]
+                         if req.strategy_name == "index_selection_aurora" else []),
+        },
+    }
+
+
+def _fund_backtest_metrics(report, n_date: int) -> dict:
     eq = report.equity_curve
     equities = [e.get("equity", 0) for e in eq]
 
     # 5. 计算指标
     total_return = (equities[-1] / equities[0] - 1) if equities and equities[0] > 0 else 0
-    n_date = len(set(p.date for p in all_points))  # 实际交易日数（去重基金）
     total_days = max(n_date, 1)
     ann_return = (1 + total_return) ** (252 / total_days) - 1 if total_days > 0 else 0
     daily_ret = [(equities[i] - equities[i - 1]) / equities[i - 1]
@@ -2113,23 +2166,11 @@ def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
         mdd = max(mdd, dd)
 
     return {
-        "success": True,
-        "data": {
-            "total_return": round(total_return, 4),
-            "annual_return": round(ann_return, 4),
-            "sharpe_ratio": round(sharpe, 4),
-            "max_drawdown": round(mdd, 4),
-            "volatility": round(vol, 4),
-            "n_trading_days": n_date,
-            "n_trades": report.total_trades,
-            "funds": req.fund_codes,
-            "strategy": req.strategy_name,
-            "warnings": ["基金分红、转换、清盘等事件尚未纳入此回测；费用按当前可用资料估算。"] +
-                        (["缺少历史时点基金规模、费率和评级资料，相关选基维度使用默认值。"]
-                         if req.strategy_name in ("multi_factor_aurora", "index_selection_aurora", "rating_enhanced_aurora") else []) +
-                        (["跟踪误差、流动性和溢价稳定性的历史时点数据未提供，评分使用中性值。"]
-                         if req.strategy_name == "index_selection_aurora" else []),
-        },
+        "total_return": round(total_return, 4),
+        "annual_return": round(ann_return, 4),
+        "sharpe_ratio": round(sharpe, 4),
+        "max_drawdown": round(mdd, 4),
+        "volatility": round(vol, 4),
     }
 
 

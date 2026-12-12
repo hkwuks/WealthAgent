@@ -29,6 +29,44 @@ def test_t1_sell_cannot_exceed_actual_position_or_fill_without_holding():
     assert engine._capital == 10
 
 
+def test_redemption_net_cash_counts_as_equity_until_configured_trading_day():
+    class RedemptionFee:
+        def calc(self, signal, fill):
+            return 1 if signal.direction == Direction.CLOSE_LONG else 0
+
+    engine = T1ExecutionEngine(confirmation_delays={
+        "A": {"redemption_confirm_days": 1, "cash_arrival_days": 3},
+    }, cost_model=RedemptionFee())
+    engine._positions["A"] = Position(symbol="A", direction=Direction.LONG, volume=1, avg_price=10)
+    engine.on_bar(FundNavPoint(fund_code="A", date=date(2025, 1, 2), nav=10))
+    sale = sig(direction=Direction.CLOSE_LONG)
+    sale.id = "sell"
+    early_purchase = sig(symbol="B")
+    early_purchase.id = "early-buy"
+    engine.submit(sale)
+    engine.submit(early_purchase)
+
+    friday = date(2025, 1, 3)
+    assert len(engine.on_bar(FundNavPoint(fund_code="A", date=friday, nav=10))) == 1
+    assert engine.on_bar(FundNavPoint(fund_code="B", date=friday, nav=10)) == []
+    assert engine._capital == 0
+    assert engine.portfolio_value == 9
+
+    monday = date(2025, 1, 6)
+    engine.on_bar(FundNavPoint(fund_code="B", date=monday, nav=10))
+    assert engine._capital == 0
+    assert engine.portfolio_value == 9
+
+    purchase = sig(symbol="B", price=9)
+    purchase.id = "buy-after-arrival"
+    purchase.extra["submit_date"] = monday.isoformat()
+    engine.submit(purchase)
+    tuesday = date(2025, 1, 7)
+    assert len(engine.on_bar(FundNavPoint(fund_code="B", date=tuesday, nav=9))) == 1
+    assert engine._capital == 0
+    assert engine.portfolio_value == 9
+
+
 def test_rotation_waits_for_full_cross_section_independent_of_input_order():
     def run(order):
         strategy = AuroraEtfRotation()

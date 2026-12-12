@@ -9,7 +9,6 @@ from fastapi import FastAPI
 from backend.api import fund_quant, funds
 from backend.core import BacktestEngine
 from backend.core.strategy import StrategyRegistry
-from backend.fund_quant.backtest.vectorized_engine import VectorizedBacktestEngine
 from backend.fund_quant.data import storage
 
 
@@ -24,11 +23,11 @@ def test_backtest_keeps_other_requests_responsive(route, monkeypatch):
 
     ran, finish = Event(), Event()
     calls = []
-    codes = ["510300", "511010"]
+    codes = ["000001", "000002"]
     records = [{"date": "2025-01-03", "nav": 1.0}]
 
     async def read_funds():
-        return [{"fund_code": code} for code in codes]
+        return [{"fund_code": code, "market_type": "off_exchange", "trade_mode": "t1"} for code in codes]
 
     def read_nav(codes, first, last):
         calls.append((codes, first, last))
@@ -47,7 +46,6 @@ def test_backtest_keeps_other_requests_responsive(route, monkeypatch):
     monkeypatch.setattr(fund_quant, "validate_strategy_funds", lambda *args: [])
     monkeypatch.setattr(StrategyRegistry, "get", lambda *args: lambda: SimpleNamespace(params={}))
     monkeypatch.setattr(BacktestEngine, "run", run_engine)
-    monkeypatch.setattr(VectorizedBacktestEngine, "run", run_engine)
 
     async def exercise():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
