@@ -7,13 +7,13 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from typing import Optional
 from threading import RLock
-from math import isfinite
+from math import isclose, isfinite
 import os
 import uuid
 
 from .signal import Signal, Direction, Fill
 from .strategy import Strategy, StrategyContext, StrategyRegistry
-from .backtest import T1ExecutionEngine, CostModel, NoCost, PricedFundOrder
+from .backtest import T1ExecutionEngine, CostModel, NoCost, FundLot, PricedFundOrder, slice_fund_lots
 from .risk import RiskPipeline, RiskContext, RiskLevel
 from .data import FundNavPoint, Bar
 
@@ -43,6 +43,11 @@ class PaperTradeSession:
     nav_checkpoint: dict | None = None
     nav_observations: dict = field(default_factory=dict)
     nav_corrections: list = field(default_factory=list)
+    nav_fee_inputs: dict = field(default_factory=dict)
+
+    def nav_audit_from(self) -> str | None:
+        cutoff = (self.nav_checkpoint or {}).get("last_run_date") or ""
+        return min((day for day in self.nav_fee_inputs if day > cutoff), default=None)
 
 
 class PaperTradeEngine(ABC):
@@ -90,7 +95,7 @@ class PaperTradeEngine(ABC):
             cash=initial_capital,
             created_at=datetime.now().isoformat(),
             status="running",
-            params=params or {},
+            params=deepcopy(params or {}),
             confirmation_delays=deepcopy(confirmation_delays),
         )
         self._save_session(session)
@@ -121,40 +126,56 @@ class PaperTradeEngine(ABC):
         today_str = today.isoformat()
         if not session.last_run_date or session.last_run_date < today_str:
             today_prices = nav_by_day.get(today_str, {})
-            if len(today_prices) == len(session.symbols):
+            if today_prices:
                 if session.confirmation_delays is None:
                     session.confirmation_delays = deepcopy(confirmation_delays)
-                if session.nav_checkpoint is None:
+                if session.nav_checkpoint is None or not session.nav_fee_inputs:
+                    # A legacy ledger has no record of the fee inputs used before this checkpoint.
                     snapshot = asdict(session)
-                    for key in ("nav_checkpoint", "nav_observations", "nav_corrections"):
+                    for key in ("nav_checkpoint", "nav_observations", "nav_corrections", "nav_fee_inputs"):
                         snapshot.pop(key)
                     session.nav_checkpoint = snapshot
-                if self._execute_session(session, today, today_prices):
+                fee_inputs = self._capture_fee_inputs(session.symbols)
+                if self._execute_session(session, today, today_prices, fee_inputs):
                     session.nav_observations[today_str] = today_prices
+                    session.nav_fee_inputs[today_str] = fee_inputs
                     changed = True
         if changed:
             self._save_session(session)
         return session
 
     def _replay_corrections(self, session: PaperTradeSession, nav_by_day: dict) -> PaperTradeSession:
-        if not session.nav_checkpoint:
+        audit_from = session.nav_audit_from()
+        if audit_from is None:
             return session
         observations = deepcopy(session.nav_observations)
+        snapshots = dict(session.nav_fee_inputs)
         changes = []
-        for day, prices in observations.items():
+        fee_inputs = None
+        for day in sorted(set(observations) | nav_by_day.keys()):
+            if day < audit_from or day > session.last_run_date:
+                continue
+            # A newly backfilled day inherits the last observed fee schedule as of that day.
+            fee_inputs = snapshots.get(day, fee_inputs)
             for symbol, amended in nav_by_day.get(day, {}).items():
+                prices = observations.setdefault(day, {})
                 previous = prices.get(symbol)
-                if previous is not None and previous != amended:
+                if previous != amended:
                     changes.append({"date": day, "symbol": symbol, "previous": previous, "revised": amended})
                     prices[symbol] = amended
+            if day in observations:
+                snapshots[day] = fee_inputs
         if not changes:
             return session
         updated = PaperTradeSession(**deepcopy(session.nav_checkpoint))
         for day, prices in sorted(observations.items()):
-            if not self._execute_session(updated, date.fromisoformat(day), prices):
+            if day < audit_from:
+                continue
+            if not self._execute_session(updated, date.fromisoformat(day), prices, snapshots[day]):
                 raise ValueError("策略当前不可用，无法按修正净值重算模拟账本")
         updated.nav_checkpoint = session.nav_checkpoint
         updated.nav_observations = observations
+        updated.nav_fee_inputs = snapshots
         updated.nav_corrections = [*session.nav_corrections, {
             "recorded_at": datetime.now().isoformat(),
             "affected_from": min(item["date"] for item in changes),
@@ -168,10 +189,17 @@ class PaperTradeEngine(ABC):
         }]
         return updated
 
-    def _execute_session(self, session: PaperTradeSession, today: date, today_prices: dict[str, float]) -> bool:
+    def _capture_fee_inputs(self, symbols: list[str]) -> dict | None:
+        return None
+
+    def _cost_for_inputs(self, inputs: dict | None) -> CostModel:
+        return self._cost_model
+
+    def _execute_session(self, session: PaperTradeSession, today: date, today_prices: dict[str, float],
+                         fee_inputs: dict | None = None) -> bool:
         today_str = today.isoformat()
-        # Rebuild execution engine
-        execution = T1ExecutionEngine(confirmation_delays=session.confirmation_delays, cost_model=self._cost_model)
+        execution = T1ExecutionEngine(confirmation_delays=session.confirmation_delays,
+                                      cost_model=self._cost_for_inputs(fee_inputs))
         execution.set_capital(session.cash)
         state = session.execution_state
         execution._session_numbers = dict(state.get("session_numbers", {}))
@@ -187,6 +215,11 @@ class PaperTradeEngine(ABC):
                     symbol=sym, direction=Direction.LONG,
                     volume=shares, avg_price=pd.get("avg_price", 0) if isinstance(pd, dict) else 0,
                 )
+        if "fund_lots" in state:
+            execution._fund_lots = {symbol: [FundLot(**lot) for lot in lots]
+                                    for symbol, lots in state["fund_lots"].items()}
+        else:
+            self._restore_fund_lots(execution, session.trade_log)
 
         for item in session.pending_orders:
             fields = dict(item["signal"])
@@ -216,22 +249,20 @@ class PaperTradeEngine(ABC):
         for key, value in session.strategy_state.items():
             setattr(strategy, key, value)
 
-        fills = []
-        for symbol, price in today_prices.items():
-            bar = FundNavPoint(fund_code=symbol, date=today, nav=price)
-            fills.extend(execution.on_bar(bar))
+        for symbol in session.symbols:
+            if symbol in today_prices:
+                execution.on_bar(FundNavPoint(fund_code=symbol, date=today, nav=today_prices[symbol]))
         ctx.portfolio_value = execution.portfolio_value
         signals_published = []
         def _capture(event):
             signals_published.append(event.payload)
         bus._subscribers.setdefault("signal.generated", []).append(_capture)
 
-        for sym in session.symbols:
-            price = today_prices.get(sym)
-            if price is None or price <= 0:
-                continue
-            strategy.on_data(FundNavPoint(fund_code=sym, date=today, nav=price))
-        strategy.on_session_end(today)
+        missing_nav = [sym for sym in session.symbols if sym not in today_prices]
+        if not missing_nav:
+            for sym in session.symbols:
+                strategy.on_data(FundNavPoint(fund_code=sym, date=today, nav=today_prices[sym]))
+            strategy.on_session_end(today)
 
         # Risk + submit
         risk_pipeline = self._risk_for_session(session, execution)
@@ -278,18 +309,35 @@ class PaperTradeEngine(ABC):
             "priced": {oid: asdict(priced) for oid, priced in execution._priced.items()},
             "current_prices": execution._current_prices,
             "bar_index": execution._bar_index,
+            "fund_lots": {symbol: [asdict(lot) for lot in lots]
+                          for symbol, lots in execution._fund_lots.items()},
         }
         session.positions = {p.symbol: {"shares": p.volume, "avg_price": p.avg_price,
                                          "entry_date": execution._entry_dates[p.symbol].isoformat()
                                          if execution._entry_dates.get(p.symbol) else None}
                              for p in execution.positions()}
         session.equity_curve.append({"date": today_str, "equity": round(execution.portfolio_value, 2),
-                                     "cash": round(execution.available_cash, 2)})
-        if hasattr(execution, '_trade_log'):
-            for t in execution._trade_log:
-                session.trade_log.append({**t, "date": today_str})
+                                     "cash": round(execution.available_cash, 2), "missing_nav": missing_nav})
+        session.trade_log.extend(execution.get_trade_log())
         session.last_run_date = today_str
         return True
+
+    @staticmethod
+    def _restore_fund_lots(execution: T1ExecutionEngine, trade_log: list[dict]) -> None:
+        for position in execution.positions():
+            lots = []
+            for trade in trade_log:
+                if trade.get("symbol") != position.symbol or not trade.get("volume"):
+                    continue
+                volume = trade["volume"]
+                if trade.get("action") in ("buy", "add"):
+                    lots.append(FundLot(trade.get("date"), volume, trade["price"]))
+                elif trade.get("action") == "sell":
+                    lots = slice_fund_lots(lots, volume, sum(lot.volume for lot in lots))
+            if isclose(sum(lot.volume for lot in lots), position.volume, abs_tol=1e-8):
+                execution._fund_lots[position.symbol] = lots
+            else:
+                execution._fund_lots[position.symbol] = [FundLot(None, position.volume, position.avg_price)]
 
     def stop(self, session_id: str) -> Optional[PaperTradeSession]:
         with self._session_lock:

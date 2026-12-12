@@ -269,6 +269,28 @@ class SimExecutionEngine(ExecutionEngine):
 
 
 @dataclass(frozen=True)
+class FundLot:
+    confirmed_date: str | None
+    volume: float
+    price: float
+
+
+def slice_fund_lots(lots: list[FundLot], offset: float, volume: float) -> list[FundLot]:
+    """Take a share range in confirmation order, skipping already reserved shares."""
+    selected = []
+    for lot in lots:
+        skipped = min(offset, lot.volume)
+        offset -= skipped
+        quantity = min(volume, lot.volume - skipped)
+        if quantity > 1e-9:
+            selected.append(FundLot(lot.confirmed_date, quantity, lot.price))
+        volume -= quantity
+        if volume <= 1e-9:
+            break
+    return selected
+
+
+@dataclass(frozen=True)
 class PricedFundOrder:
     pricing_date: str
     confirm_session: int
@@ -307,6 +329,7 @@ class T1ExecutionEngine(ExecutionEngine):
         self._session_numbers: dict[str, int] = {}
         self._redemption_receivables: dict[int, float] = {}
         self._priced: dict[str, PricedFundOrder] = {}
+        self._fund_lots: dict[str, list[FundLot]] = {}
 
     def set_capital(self, capital: float):
         self._capital = capital
@@ -422,6 +445,7 @@ class T1ExecutionEngine(ExecutionEngine):
         due = session + timing.get(confirm_key, max(self._delay - 1, 0))
         arrival = max(due, session + timing.get("cash_arrival_days", 0)) if closing else due
         fee = 0.0
+        signal.extra["pricing_date"] = stamp
         if closing:
             position = self._positions.get(signal.symbol)
             direction = Direction.LONG if signal.direction == Direction.CLOSE_LONG else Direction.SHORT
@@ -431,7 +455,17 @@ class T1ExecutionEngine(ExecutionEngine):
                            if self._pending[key][0].symbol == signal.symbol
                            and self._pending[key][0].direction == signal.direction)
             volume = min(signal.volume, position.volume - reserved)
-            signal.extra["holding_days"] = self.get_holding_days(signal.symbol)
+            if volume > 0:
+                pricing_date = date.fromisoformat(stamp[:10])
+                lots = slice_fund_lots(self._lots_for(position), reserved, volume)
+                redemption_lots = [{
+                    "volume": lot.volume,
+                    "confirmed_date": lot.confirmed_date,
+                    "holding_days": max(0, (pricing_date - date.fromisoformat(lot.confirmed_date)).days)
+                    if lot.confirmed_date else 0,
+                } for lot in lots]
+                signal.extra["redemption_lots"] = redemption_lots
+                signal.extra["holding_days"] = min((lot["holding_days"] for lot in redemption_lots), default=0)
             if self._cost_model and volume > 0:
                 fee = self._cost_model.calc(signal, Fill(order_id=oid, price=price, volume=volume))
             partial = volume + 1e-9 < signal.volume
@@ -464,7 +498,12 @@ class T1ExecutionEngine(ExecutionEngine):
             order.status = OrderStatus.REJECTED
             return None
         if len(self._trade_log) > previous_trades:
-            self._trade_log[-1].update(fee=priced.fee, pricing_date=priced.pricing_date)
+            self._trade_log[-1].update(
+                fee=priced.fee, pricing_date=priced.pricing_date,
+                date=self._current_date.isoformat() if self._current_date else priced.pricing_date,
+            )
+            if "redemption_lots" in signal.extra:
+                self._trade_log[-1]["redemption_lots"] = signal.extra["redemption_lots"]
         order.filled_volume = priced.volume
         order.status = OrderStatus.PARTIAL if priced.partial else OrderStatus.FILLED
         self._all_fills.append(fill)
@@ -500,6 +539,9 @@ class T1ExecutionEngine(ExecutionEngine):
         self._bar_index += 1
         return fills
 
+    def _lots_for(self, position: Position) -> list[FundLot]:
+        return self._fund_lots.get(position.symbol) or [FundLot(None, position.volume, position.avg_price)]
+
     def _apply_fill(self, signal: Signal, fill: Fill, priced: PricedFundOrder) -> bool:
         fill_price = fill.price
         pos = self._positions.get(signal.symbol)
@@ -515,18 +557,27 @@ class T1ExecutionEngine(ExecutionEngine):
                 else:
                     pending = self._redemption_receivables.get(priced.arrival_session, 0.0)
                     self._redemption_receivables[priced.arrival_session] = pending + net_proceeds
-                realized = proceeds - pos.avg_price * fill.volume
+                lots = self._lots_for(pos)
+                redeemed = slice_fund_lots(lots, 0, fill.volume)
+                remaining = slice_fund_lots(lots, fill.volume, pos.volume - fill.volume)
+                realized = proceeds - sum(lot.price * lot.volume for lot in redeemed)
                 pos.realized_pnl += realized if signal.direction == Direction.CLOSE_LONG else -realized
-                pos.volume -= fill.volume
+                pos.volume = sum(lot.volume for lot in remaining)
+                if remaining:
+                    self._fund_lots[signal.symbol] = remaining
+                    pos.avg_price = sum(lot.volume * lot.price for lot in remaining) / pos.volume
+                    if remaining[0].confirmed_date:
+                        self._entry_dates[signal.symbol] = date.fromisoformat(remaining[0].confirmed_date)
                 self._trade_log.append({
                     "action": "sell", "symbol": signal.symbol,
                     "bar": self._bar_index, "price": fill_price,
                     "volume": fill.volume, "holding_bars": signal.extra.get("holding_days", 0),
                 })
-                if pos.volume <= 0:
+                if not remaining:
                     self._positions.pop(signal.symbol, None)
                     self._entry_bars.pop(signal.symbol, None)
                     self._entry_dates.pop(signal.symbol, None)
+                    self._fund_lots.pop(signal.symbol, None)
                 return True
             return False
 
@@ -537,13 +588,16 @@ class T1ExecutionEngine(ExecutionEngine):
             if investment > self._capital + 1e-9:
                 return False
             self._capital -= investment
+            confirmed_date = self._current_date.isoformat() if self._current_date else priced.pricing_date[:10]
+            lots = self._lots_for(pos) if pos else []
+            self._fund_lots[signal.symbol] = [*lots, FundLot(confirmed_date, fill.volume, fill_price)]
             if pos is None:
                 self._positions[signal.symbol] = Position(
                     symbol=signal.symbol, direction=signal.direction,
                     volume=fill.volume, avg_price=fill_price,
                 )
                 self._entry_bars[signal.symbol] = self._bar_index
-                self._entry_dates[signal.symbol] = date.fromisoformat(priced.pricing_date[:10])
+                self._entry_dates[signal.symbol] = date.fromisoformat(confirmed_date)
                 self._trade_log.append({
                     "action": "buy", "symbol": signal.symbol,
                     "bar": self._bar_index, "price": fill_price,

@@ -36,6 +36,14 @@ class FundPaperEngine(PaperTradeEngine):
         self.set_risk_pipeline(pipeline)
         self.set_cost_model(FundCostModelAdapter())
 
+    def _capture_fee_inputs(self, symbols: list[str]) -> dict | None:
+        if isinstance(self._cost_model, FundCostModelAdapter):
+            return self._cost_model.snapshot(symbols)
+        return None
+
+    def _cost_for_inputs(self, inputs: dict | None):
+        return FundCostModelAdapter.from_snapshot(inputs) if inputs is not None else self._cost_model
+
     def _risk_for_session(self, session, execution):
         pipeline = deepcopy(self._risk_pipeline)
         for check in pipeline.checks:

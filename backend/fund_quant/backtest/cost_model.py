@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from math import isfinite
 from typing import Dict, Optional, Union, List, Tuple
 from ..core.models import CostModelConfig
 
@@ -41,10 +42,15 @@ class FundCostModel:
 
     def get_subscription_fee(self, fund_type: str, amount: float = 100000.0,
                              fund_code: Optional[str] = None,
-                             as_of: Optional[date] = None) -> float:
-        """获取申购费率（支持基金级覆盖和历史时间段）"""
-        rate = self._type_or_meta(fund_type, fund_code, "subscription_fee",
-                                  self._resolve_rate(self.config.subscription_fee_tiers, fund_type, as_of or date.today()))
+                             as_of: Optional[date] = None, *,
+                             product_rate: float | None = None) -> float:
+        """按申请日费率计费；当前产品费率不能覆盖历史费率。"""
+        today = date.today()
+        rate = self._resolve_rate(self.config.subscription_fee_tiers, fund_type, as_of or today)
+        if product_rate is not None:
+            rate = product_rate
+        elif as_of is None or as_of >= today:
+            rate = self._type_or_meta(fund_type, fund_code, "subscription_fee", rate)
         if self.config.max_subscription_amount and amount > self.config.max_subscription_amount:
             rate = min(rate, 0.001)  # 大额申购折扣
         return rate * amount * self._discount
@@ -198,6 +204,14 @@ class FundCostModel:
 
     # ── 费率优先级: 具体基金 > 类型默认 ──
 
+    @staticmethod
+    def subscription_rate_from_meta(meta: dict) -> float | None:
+        try:
+            rate = float(meta.get("subscription_fee_tiers_json"))
+        except (TypeError, ValueError):
+            return None
+        return rate if isfinite(rate) and rate >= 0 else None
+
     def _type_or_meta(self, fund_type: str, fund_code: Optional[str],
                       fee_field: str, default: float) -> float:
         """尝试从基金meta获取具体费率，否则用类型默认"""
@@ -207,7 +221,7 @@ class FundCostModel:
                 meta = get_fund_meta(fund_code)
                 if meta:
                     if fee_field == "subscription_fee":
-                        val = meta.get("subscription_fee_tiers")
+                        val = self.subscription_rate_from_meta(meta)
                     elif fee_field == "management_fee":
                         val = meta.get("management_fee")
                     else:

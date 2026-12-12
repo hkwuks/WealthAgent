@@ -2,6 +2,7 @@ import * as echarts from 'echarts'
 import { PanelBase } from '../layout'
 import { fundQuantApi } from '../api'
 import { state } from '../state'
+import { strategyParams } from '../strategyParams'
 import { toast } from '../../toast'
 
 export class PaperTradePanel extends PanelBase {
@@ -99,6 +100,7 @@ export class PaperTradePanel extends PanelBase {
     try {
       const res = await fundQuantApi.paperTradeStart({
         strategy_name: strategyName, fund_codes: fundCodes, initial_capital: capital,
+        params: strategyParams(strategyName),
       })
       this.activeId = res.data.paper_trade_id
       await this.refreshList()
@@ -171,28 +173,41 @@ export class PaperTradePanel extends PanelBase {
 
       const decisionEl = document.createElement('div')
       decisionEl.style.cssText = 'font-size:11px;color:var(--text-secondary);margin-bottom:6px'
-      decisionEl.textContent = s.last_run_date
-        ? (s.last_decisions.length ? s.last_decisions.map(d =>
-          `${d.symbol} ${d.status === 'pending' ? '待确认' : '未提交：' + d.reason}`).join('；') : '本交易日没有新信号')
-        : '等待第一个可用交易日'
+      const missing = s.equity_curve.at(-1)?.missing_nav ?? []
+      decisionEl.textContent = missing.length
+        ? `等待净值：${missing.join('、')}。已有委托继续处理，组合暂缓生成信号。`
+        : s.last_run_date
+          ? (s.last_decisions.length ? s.last_decisions.map(d =>
+            `${d.symbol} ${d.status === 'pending' ? '待确认' : '未提交：' + d.reason}`).join('；') : '本交易日没有新信号')
+          : '等待第一个可用交易日'
       detailEl.prepend(decisionEl)
       if (s.nav_audit_from || s.last_run_date) {
         const audit = document.createElement('div')
         audit.style.cssText = decisionEl.style.cssText
         const corrections = s.nav_corrections || []
         const lastCorrection = corrections[corrections.length - 1]
-        const coverage = s.nav_audit_from ? `净值核对起始日 ${s.nav_audit_from}` : '历史净值尚无可核对快照'
+        const coverage = s.nav_audit_from ? `净值核对起始日 ${s.nav_audit_from}` : '旧记录缺少费率快照，暂无法重算'
         audit.textContent = lastCorrection
           ? `${coverage} · 已重算 ${corrections.length} 次 · 最近影响自 ${lastCorrection.affected_from} · 保留原账本`
           : coverage
         decisionEl.after(audit)
+      }
+      if (Object.keys(s.params).length) {
+        const frozen = document.createElement('details')
+        const summary = document.createElement('summary')
+        summary.textContent = '本账户冻结的策略参数'
+        const values = document.createElement('pre')
+        values.textContent = JSON.stringify(s.params, null, 2)
+        frozen.append(summary, values)
+        decisionEl.after(frozen)
       }
       if (s.trade_log.length) {
         const trades = document.createElement('div')
         trades.style.cssText = 'font-size:11px;color:var(--text-secondary);margin-bottom:6px'
         const last = s.trade_log[s.trade_log.length - 1]
         const pricing = last.pricing_date ? `，计价日 ${last.pricing_date}` : ''
-        trades.textContent = `最近确认：${last.date} ${last.symbol} ${last.action === 'sell' ? '卖出' : '买入'} ${last.volume.toFixed(2)} 份，净值 ${last.price.toFixed(4)}${pricing}，费用 ${(last.fee ?? 0).toFixed(2)} 元`
+        const unknownAge = last.redemption_lots?.some(lot => lot.confirmed_date === null)
+        trades.textContent = `最近确认：${last.date} ${last.symbol} ${last.action === 'sell' ? '卖出' : '买入'} ${last.volume.toFixed(2)} 份，净值 ${last.price.toFixed(4)}${pricing}，费用 ${(last.fee ?? 0).toFixed(2)} 元${unknownAge ? '（部分持有期未知，按 0 天估算）' : ''}`
         decisionEl.after(trades)
       }
       detailEl.querySelector('.pt-step-btn')?.addEventListener('click', () => this.stepRun())

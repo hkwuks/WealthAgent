@@ -312,9 +312,10 @@ export interface PaperTradeSession {
   pending_redemptions: number
   positions: Record<string, number>
   pending_orders: Record<string, any>[]
-  equity_curve: { date: string; equity: number; cash: number }[]
+  equity_curve: { date: string; equity: number; cash: number; missing_nav?: string[] }[]
+  params: Record<string, unknown>
   last_decisions: { symbol: string; direction: string; status: string; reason: string | null }[]
-  trade_log: { date: string; symbol: string; action: string; price: number; volume: number; fee?: number; pricing_date?: string }[]
+  trade_log: { date: string; symbol: string; action: string; price: number; volume: number; fee?: number; pricing_date?: string; redemption_lots?: { confirmed_date: string | null }[] }[]
   status: string
   last_run_date: string | null
   created_at: string
@@ -322,7 +323,7 @@ export interface PaperTradeSession {
   nav_corrections: {
     recorded_at: string
     affected_from: string
-    changes: { date: string; symbol: string; previous: number; revised: number }[]
+    changes: { date: string; symbol: string; previous: number | null; revised: number }[]
   }[]
 }
 
@@ -451,7 +452,9 @@ export const fundQuantApi = {
   }) => post<{ success: boolean; data: ParamScanResult }>('/backtest/param-scan', req),
 
   // — 新增：模拟交易 —
-  paperTradeStart: (req: { strategy_name: string; fund_codes: string[]; initial_capital?: number }) =>
+  paperTradeStart: (req: {
+    strategy_name: string; fund_codes: string[]; initial_capital?: number; params?: Record<string, unknown>;
+  }) =>
     post<{ success: boolean; data: { paper_trade_id: string } }>('/paper-trade/start', req),
   paperTradeRun: (paperTradeId: string) =>
     post<{ success: boolean; data: any }>('/paper-trade/run', { paper_trade_id: paperTradeId }),
