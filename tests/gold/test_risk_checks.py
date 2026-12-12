@@ -12,6 +12,24 @@ from gold.risk.checks import RiskChecker
 from gold.core.config import GoldSettings
 
 
+@pytest.mark.parametrize("direction,held,quantity,margin,passed", [
+    (SignalDirection.LONG, 1, 1, 800, False),
+    (SignalDirection.LONG, 9, 2, 100, False),
+    (SignalDirection.LONG, 8, 2, 100, True),
+    (SignalDirection.CLOSE_LONG, 10, 1, 100, True),
+])
+def test_legacy_gold_risk_applies_engine_opening_limits(direction, held, quantity, margin, passed):
+    checker = RiskChecker.__new__(RiskChecker)
+    checker.config = GoldSettings(max_position_lots=10, max_margin_ratio=0.3, au_multiplier=1)
+    signal = GoldSignal(
+        signal_id="test", strategy_id="test", strategy_name="test", symbol="AU0",
+        direction=direction, price=500, volume=quantity, created_at=datetime.now(),
+    )
+    positions = [dict(symbol="au2612", direction="long", volume=held)]
+    result = checker._check_position_limit(signal, positions, dict(margin=margin, balance=1000))
+    assert result["passed"] is passed
+
+
 class TestRiskChecker:
     def test_passes_clean_signal(self):
         signal = GoldSignal(

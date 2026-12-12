@@ -16,6 +16,13 @@ from typing import Callable, Optional
 from backend.gold.core.models import GoldTickData, SignalDirection
 
 
+BrokerSession = tuple[tuple[int, int, int], str]
+
+
+class BrokerSessionChanged(RuntimeError):
+    """The session checked by risk controls is no longer available."""
+
+
 class TradingAdapter(abc.ABC):
     """交易适配器抽象基类 — 所有模拟交易后端的统一接口"""
 
@@ -50,7 +57,7 @@ class TradingAdapter(abc.ABC):
 
     @abc.abstractmethod
     def send_order(self, symbol: str, direction: SignalDirection,
-                   price: float, volume: int, *, local_order: dict) -> int:
+                   price: float, volume: int, *, local_order: dict, broker_session: BrokerSession) -> int:
         """
         下单
 
@@ -80,6 +87,11 @@ class TradingAdapter(abc.ABC):
     @abc.abstractmethod
     async def query_orders(self, symbol: str = "") -> list[dict]:
         """查询当日委托"""
+        ...
+
+    @abc.abstractmethod
+    async def query_risk_state(self) -> tuple[BrokerSession, list[dict], dict]:
+        """查询同一柜台会话的持仓和资金，并返回会话标识。"""
         ...
 
     @abc.abstractmethod

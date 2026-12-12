@@ -286,9 +286,9 @@ def test_auto_trade_does_not_turn_query_failure_into_empty_positions():
         raise CtpQueryError("查询持仓超时")
 
     engine = AutoTradeEngine.__new__(AutoTradeEngine)
-    engine.adapter = SimpleNamespace(query_positions=fail)
+    engine.adapter = SimpleNamespace(query_risk_state=fail)
     with pytest.raises(CtpQueryError, match="超时"):
-        asyncio.run(engine._query_positions())
+        asyncio.run(engine._query_risk_state())
 
 
 @pytest.mark.parametrize("raw, expected", [("2", "long"), ("3", "short")])
@@ -328,9 +328,70 @@ def test_risk_rejects_if_broker_is_not_available(monkeypatch):
         return None
 
     monkeypatch.setattr(gold_trading, "_get_adapter", no_adapter)
-    result = asyncio.run(gold_trading._check_risk_with_ctp(SimpleNamespace()))
+    result, binding = asyncio.run(gold_trading._check_risk_with_ctp(SimpleNamespace()))
     assert not result.passed
+    assert binding is None
     assert "未连接" in result.reason
+
+
+def test_gold_risk_does_not_consume_positions_and_funds_from_different_sessions(monkeypatch):
+    from fastapi import HTTPException
+    from backend.api import gold_trading
+
+    adapter = SimpleNamespace(
+        query_positions=AsyncMock(return_value=[{"session": 7}]),
+        query_account=AsyncMock(return_value={"session": 8, "balance": 1000}),
+        query_risk_state=AsyncMock(side_effect=CtpQueryError("柜台会话已变化")),
+    )
+    checker = Mock(return_value=SimpleNamespace(check=Mock(return_value=SimpleNamespace(passed=True))))
+    monkeypatch.setattr(gold_trading, "_get_adapter", AsyncMock(return_value=adapter))
+    monkeypatch.setattr(gold_trading, "RiskChecker", checker)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(gold_trading._check_risk_with_ctp(SimpleNamespace()))
+    assert error.value.status_code == 503
+    checker.assert_not_called()
+
+
+@pytest.mark.parametrize('switch,passed', [(True, True), (False, True), (False, False)])
+def test_signal_dispatch_uses_the_checked_adapter_and_session(monkeypatch, switch, passed):
+    from backend.api import gold_trading
+    from backend.gold.trading.execution import executor, sim_account
+    from backend.gold.risk import order_manager
+
+    signal = SimpleNamespace(signal_id="synthetic", price=500)
+    positions, account = [], {"balance": 1000}
+    session = ((1, 4, 8), "20261211")
+    old = SimpleNamespace(
+        name="simnow", query_positions=AsyncMock(return_value=positions), query_account=AsyncMock(return_value=account),
+        query_risk_state=AsyncMock(return_value=(session, positions, account)),
+    )
+    new = SimpleNamespace(name="openctp")
+
+    def verify_risk(*_args, **_kwargs):
+        if switch:
+            gold_trading._adapter = new
+        return SimpleNamespace(passed=passed, reason="已拒绝")
+
+    dispatch = Mock(return_value=SimpleNamespace(execute=Mock(return_value={"executed": True})))
+    monkeypatch.setattr(gold_trading, "_adapter", old)
+    monkeypatch.setattr(gold_trading, "_adapter_lock", asyncio.Lock())
+    monkeypatch.setattr(gold_trading, "_get_adapter", AsyncMock(side_effect=[old, new]))
+    monkeypatch.setattr(gold_trading, "GoldDataStore", Mock(return_value=SimpleNamespace(get_signals=lambda **_: [signal])))
+    monkeypatch.setattr(gold_trading, "RiskChecker", Mock(return_value=SimpleNamespace(check=verify_risk)))
+    monkeypatch.setattr(executor, "LiveExecutor", dispatch)
+    monkeypatch.setattr(sim_account, "InternalSimAccount", Mock())
+    monkeypatch.setattr(order_manager, "OrderManager", Mock())
+
+    result = asyncio.run(gold_trading.execute_signal(signal.signal_id))["data"]
+    assert result["executed"] is (passed and not switch)
+    if switch:
+        assert "会话" in result["reason"]
+        dispatch.assert_not_called()
+    elif passed:
+        assert dispatch.call_args.args[0] is old
+        dispatch.return_value.execute.assert_called_once_with(signal, market_price=500, broker_session=session)
+    else:
+        dispatch.assert_not_called()
 
 
 def test_buy_to_close_is_reported_as_buy():

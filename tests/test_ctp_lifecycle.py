@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from backend.gold.core.models import SignalDirection
+from backend.gold.trading.connectors.base import BrokerSessionChanged
 from backend.gold.trading.connectors.ctp_client import CtpClient, CtpQueryError
 
 
@@ -46,9 +47,11 @@ def test_stop_waits_for_submission_without_blocking_event_loop():
             assert finish.wait(3)
             return 0
 
-        client._td_api = SimpleNamespace(ReqOrderInsert=submit, Release=released.set)
+        client._td_api = SimpleNamespace(GetTradingDay=lambda: '20261211',
+                                         ReqOrderInsert=submit, Release=released.set)
         submit_task = asyncio.create_task(asyncio.to_thread(
-            client.send_order, 'au0000', SignalDirection.LONG, 500, 1, 5, ('20261211', 4, 8)))
+            client.send_order, 'au0000', SignalDirection.LONG, 500, 1, 5,
+            broker_session=((1, 4, 8), '20261211')))
         assert await asyncio.to_thread(entered.wait, 1)
         stop_task = asyncio.create_task(client.stop())
         await asyncio.sleep(0.05)
@@ -127,9 +130,9 @@ def test_native_request_does_not_hold_lock_needed_by_disconnect_callback():
         observed.append(callback_done.wait(0.3))
         return 0
 
-    client._td_api = SimpleNamespace(ReqOrderInsert=submit)
+    client._td_api = SimpleNamespace(GetTradingDay=lambda: '20261211', ReqOrderInsert=submit)
     try:
-        client.send_order('au0000', SignalDirection.LONG, 500, 1, 5, ('20261211', 4, 8))
+        client.send_order('au0000', SignalDirection.LONG, 500, 1, 5, broker_session=((1, 4, 8), '20261211'))
     except RuntimeError:
         pass
     assert callback_done.wait(1)
@@ -326,8 +329,9 @@ def test_new_order_cancel_and_query_are_refused_during_stop():
         stop_task = asyncio.create_task(client.stop())
         assert await asyncio.to_thread(entered.wait, 1)
         try:
-            assert client.send_order('au0000', SignalDirection.LONG, 500, 1, 5,
-                                     ('20261211', 4, 8)) == -1
+            with pytest.raises(BrokerSessionChanged):
+                client.send_order('au0000', SignalDirection.LONG, 500, 1, 5,
+                                  broker_session=((1, 4, 8), '20261211'))
             assert client.cancel_order('au0000', 5, 4, 8) == -1
             with pytest.raises(CtpQueryError):
                 await client.query_orders()

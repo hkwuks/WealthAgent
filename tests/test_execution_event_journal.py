@@ -5,8 +5,18 @@ import pytest
 
 from backend.core.execution_event_journal import ExecutionEventJournal
 from backend.gold.core.models import SignalDirection
+from backend.gold.trading.connectors.base import BrokerSessionChanged
 from backend.gold.trading.connectors.ctp_adapter import CtpAdapter
 from backend.gold.trading.connectors.ctp_client import CtpClient
+
+
+BROKER_SESSION = ((1, 4, 8), '20261211')
+
+
+def active_client(send_order, ref=5):
+    return SimpleNamespace(require_broker_session=lambda _: None,
+                           reserve_order=lambda: ('20261211', 4, 8, ref),
+                           send_order=send_order)
 
 
 def test_events_survive_restart_and_are_isolated_by_account(tmp_path):
@@ -182,18 +192,19 @@ def test_adapter_persists_callbacks_and_surfaces_storage_failure(tmp_path):
         adapter._journal_tasks = set()
         adapter._journal_lock = asyncio.Lock()
         adapter._journal_failed = False
-        adapter._client = SimpleNamespace(reserve_order=lambda: ('20261211', 4, 8, 42),
-                                          send_order=lambda *args: 42)
+        adapter._client = active_client(lambda *args, **kwargs: 42, ref=42)
         adapter._notify = lambda msg: None
         event = {'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE',
                  'order_sys_id': ' 123', 'trade_id': 'T1', 'direction': 'long',
                  'ref': '5', 'symbol': 'au0000', 'volume': 1, 'price': 500.0}
         adapter._on_client_event(event)
-        assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={'order_id': 'a'}) == -1
+        assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
+                                  local_order={'order_id': 'a'}, broker_session=BROKER_SESSION) == -1
         await asyncio.gather(*adapter._journal_tasks)
         await asyncio.sleep(0)
         assert adapter._journal.events() == [event]
-        assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={'order_id': 'a'}) == 42
+        assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
+                                  local_order={'order_id': 'a'}, broker_session=BROKER_SESSION) == 42
 
         def fail(_):
             raise OSError('storage unavailable')
@@ -202,7 +213,8 @@ def test_adapter_persists_callbacks_and_surfaces_storage_failure(tmp_path):
         await asyncio.gather(*adapter._journal_tasks, return_exceptions=True)
         await asyncio.sleep(0)
         assert adapter._journal_failed
-        assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={'order_id': 'b'}) == -1
+        assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
+                                  local_order={'order_id': 'b'}, broker_session=BROKER_SESSION) == -1
     asyncio.run(run())
 
 
@@ -229,7 +241,8 @@ def test_overloaded_journal_blocks_submissions():
     adapter._notify = lambda msg: None
     adapter._on_client_event({'type': 'trade'})
     assert adapter._journal_failed
-    assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={}) == -1
+    assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
+                              local_order={}, broker_session=BROKER_SESSION) == -1
 
 
 def test_stop_waits_for_pending_broker_events(tmp_path):
@@ -329,13 +342,15 @@ def test_local_order_is_persisted_before_broker_submission(tmp_path):
     order = {'order_id': 'local-1', 'symbol': 'au0000'}
     persisted = {**order, 'execution_direction': 'long'}
 
-    def send(*args):
+    def send(*args, broker_session):
+        assert broker_session == BROKER_SESSION
         assert journal.local_order('20261211', 4, 8, '5') == persisted
         assert journal.local_orders('20261211')[0]['submission_state'] == 'prepared'
         return 5
 
-    adapter._client = SimpleNamespace(reserve_order=lambda: ('20261211', 4, 8, 5), send_order=send)
-    assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order=order) == 5
+    adapter._client = active_client(send)
+    assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
+                              local_order=order, broker_session=BROKER_SESSION) == 5
     assert journal.local_orders('20261211')[0]['submission_state'] == 'request_sent'
 
 
@@ -348,9 +363,9 @@ def test_open_and_close_orders_record_execution_side(tmp_path, direction, side):
     adapter._journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
     adapter._journal_tasks = set()
     adapter._journal_failed = False
-    adapter._client = SimpleNamespace(reserve_order=lambda: ('20261211', 4, 8, 5),
-                                      send_order=lambda *args: 5)
-    assert adapter.send_order('au0000', direction, 500, 1, local_order={'order_id': 'local-1'}) == 5
+    adapter._client = active_client(lambda *args, **kwargs: 5)
+    assert adapter.send_order('au0000', direction, 500, 1,
+                              local_order={'order_id': 'local-1'}, broker_session=BROKER_SESSION) == 5
     assert adapter._journal.local_order('20261211', 4, 8, '5')['execution_direction'] == side
 
 
@@ -361,9 +376,9 @@ def test_registration_failure_blocks_broker_submission(tmp_path):
     adapter._journal_tasks = set()
     adapter._journal_failed = False
     sent = []
-    adapter._client = SimpleNamespace(reserve_order=lambda: ('20261211', 4, 8, 5),
-                                      send_order=lambda *args: sent.append(args))
-    assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={}) == -1
+    adapter._client = active_client(lambda *args, **kwargs: sent.append(args))
+    assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
+                              local_order={}, broker_session=BROKER_SESSION) == -1
     assert sent == []
 
 
@@ -371,6 +386,7 @@ def test_session_change_after_reservation_blocks_submission():
     client = CtpClient.__new__(CtpClient)
     client._td_logged_in = True
     client._closing = False
+    client._generation = 1
     client._td_module = SimpleNamespace(CThostFtdcInputOrderField=SimpleNamespace)
     client._cfg = SimpleNamespace(broker_id='test', user_id='test')
     client._trading_day, client._front_id, client._session_id = '20261211', 4, 9
@@ -379,7 +395,8 @@ def test_session_change_after_reservation_blocks_submission():
     client._native_inflight = 0
     sent = []
     client._td_api = SimpleNamespace(ReqOrderInsert=lambda *args: sent.append(args))
-    assert client.send_order('au0000', SignalDirection.LONG, 500, 1, 5, ('20261211', 4, 8)) == -1
+    with pytest.raises(BrokerSessionChanged):
+        client.send_order('au0000', SignalDirection.LONG, 500, 1, 5, broker_session=BROKER_SESSION)
     assert sent == []
 
 
@@ -394,26 +411,30 @@ def test_submission_exception_is_reported_as_unknown():
 
     signal = GoldSignal(signal_id='s', strategy_id='a', strategy_name='test',
                         symbol='au0000', direction=SignalDirection.LONG, price=500, volume=1)
-    result = LiveExecutor(SimpleNamespace(send_order=fail), OrderManager(data_store=Mock())).execute(signal)
+    result = LiveExecutor(SimpleNamespace(send_order=fail), OrderManager(data_store=Mock())).execute(
+        signal, broker_session=BROKER_SESSION,
+    )
     assert not result['executed']
     assert result['ctp_status'] == 'unknown'
     assert '核对' in result['reason']
 
 
-def test_interrupted_broker_submission_remains_unknown_after_restart(tmp_path):
+@pytest.mark.parametrize('error_type, state', [(OSError, 'unknown'), (BrokerSessionChanged, 'failed')])
+def test_interrupted_broker_submission_state_survives_restart(tmp_path, error_type, state):
     path = str(tmp_path / 'events.db')
     adapter = CtpAdapter.__new__(CtpAdapter)
     adapter._journal = ExecutionEventJournal(path, 'simnow', 'account-a')
     adapter._journal_tasks = set()
     adapter._journal_failed = False
 
-    def fail(*args):
-        raise OSError('connection interrupted')
+    def fail(*args, **kwargs):
+        raise error_type('connection interrupted')
 
-    adapter._client = SimpleNamespace(reserve_order=lambda: ('20261211', 4, 8, 5), send_order=fail)
-    with pytest.raises(OSError):
-        adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={'order_id': 'local-1'})
-    assert ExecutionEventJournal(path, 'simnow', 'account-a').local_orders('20261211')[0]['submission_state'] == 'unknown'
+    adapter._client = active_client(fail)
+    with pytest.raises(error_type):
+        adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
+                           local_order={'order_id': 'local-1'}, broker_session=BROKER_SESSION)
+    assert ExecutionEventJournal(path, 'simnow', 'account-a').local_orders('20261211')[0]['submission_state'] == state
 
 
 def test_reconciliation_api_uses_actual_callbacks_and_reports_limits(tmp_path, monkeypatch):

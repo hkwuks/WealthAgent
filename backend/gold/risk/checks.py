@@ -12,9 +12,11 @@
 
 from datetime import date
 import numpy as np
+from backend.core import Direction, RiskContext, Signal
 from backend.gold.core.models import GoldSignal, RiskCheckResult, RiskLevel, SignalDirection
 from backend.gold.data.storage import GoldDataStore
 from backend.gold.core.config import GoldSettings
+from backend.gold.risk.gold_risk_checks import GoldPositionLimitCheck
 from loguru import logger
 
 
@@ -186,38 +188,20 @@ class RiskChecker:
 
     def _check_position_limit(self, signal, positions, account):
         """6. 持仓限制检查（持仓手数 + 保证金占比）"""
+        if positions is None and account is None:
+            return {"passed": True, "level": RiskLevel.PASS, "reason": ""}
+
         cfg = self.config
-
-        if positions:
-            # 同品种总手数（去掉数字后缀对比，如 "au2608" → "au"）
-            sym_prefix = signal.symbol.rstrip("0123456789")
-            same_symbol = [p for p in positions
-                           if p.get("symbol", "").rstrip("0123456789") == sym_prefix]
-            total_lots = sum(p.get("volume", 0) for p in same_symbol)
-            if total_lots >= cfg.max_position_lots:
-                return {"passed": False, "level": RiskLevel.REJECT,
-                        "reason": f"{sym_prefix}总持仓{total_lots}手已达上限{cfg.max_position_lots}手"}
-
-            # 方向冲突警告（已有同向仓）
-            for p in positions:
-                if p.get("direction") == signal.direction.value and p.get("volume", 0) > 0:
-                    return {"passed": True, "level": RiskLevel.WARNING,
-                            "reason": f"已有{p['direction']}仓{p['volume']}手，加仓注意风险"}
-
-        if account:
-            margin = account.get("margin", 0) or 0
-            balance = account.get("balance", 1) or 1
-            if balance <= 0:
-                balance = 1
-            margin_ratio = margin / balance
-            if margin_ratio > cfg.max_margin_ratio:
-                return {"passed": False, "level": RiskLevel.REJECT,
-                        "reason": f"保证金占比{margin_ratio*100:.0f}%超限{cfg.max_margin_ratio*100:.0f}%"}
-            elif margin_ratio > cfg.max_margin_ratio * 0.8:
-                return {"passed": True, "level": RiskLevel.WARNING,
-                        "reason": f"保证金占比{margin_ratio*100:.0f}%接近限值{cfg.max_margin_ratio*100:.0f}%"}
-
-        return {"passed": True, "level": RiskLevel.PASS, "reason": ""}
+        engine_signal = Signal(
+            id=signal.signal_id, strategy=signal.strategy_id, symbol=signal.symbol,
+            direction=Direction(signal.direction.value), price=signal.price, volume=signal.volume,
+        )
+        context = RiskContext(extra={
+            "positions": positions or [], "account": account or {},
+            "multiplier": cfg.au_multiplier, "margin_rate": cfg.au_margin_rate,
+        })
+        verdict = GoldPositionLimitCheck(cfg.max_position_lots, cfg.max_margin_ratio).check(context, engine_signal)
+        return {"passed": verdict.passed, "level": RiskLevel(verdict.level.value), "reason": verdict.reason}
 
     def _check_consecutive_loss(self, signal, daily):
         """7. 连续亏损熔断"""

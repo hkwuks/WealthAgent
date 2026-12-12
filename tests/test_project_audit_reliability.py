@@ -107,7 +107,7 @@ def test_executor_does_not_repeat_references_or_claim_estimate_as_fill():
     adapter = Adapter()
     signal = SimpleNamespace(symbol='au0000', direction=SignalDirection.LONG, price=500, volume=1)
     for _ in range(2):
-        result = LiveExecutor(adapter, Manager()).execute(signal, 500)
+        result = LiveExecutor(adapter, Manager()).execute(signal, 500, broker_session=((1, 4, 8), '20261211'))
         assert result['sim_trade'] is None
     assert len(set(adapter.refs)) == 2
 
@@ -116,9 +116,10 @@ def test_client_allocates_unique_refs_for_separate_submissions():
     client = CtpClient.__new__(CtpClient)
     client._td_logged_in = True
     client._closing = False
+    client._generation = 1
     client._td_module = SimpleNamespace(CThostFtdcInputOrderField=SimpleNamespace)
     client._cfg = SimpleNamespace(broker_id='test', user_id='test')
-    client._td_api = SimpleNamespace(ReqOrderInsert=lambda field, ref: 0)
+    client._td_api = SimpleNamespace(GetTradingDay=lambda: '20261211', ReqOrderInsert=lambda field, ref: 0)
     client._order_ref_lock = threading.Lock()
     client._native_condition = threading.Condition(client._order_ref_lock)
     client._native_inflight = 0
@@ -128,7 +129,8 @@ def test_client_allocates_unique_refs_for_separate_submissions():
     for expected in (41, 42):
         identity = client.reserve_order()
         assert identity[-1] == expected
-        assert client.send_order('au0000', SignalDirection.LONG, 500, 1, identity[-1], identity[:3]) == expected
+        assert client.send_order('au0000', SignalDirection.LONG, 500, 1, identity[-1],
+                                 broker_session=((1, 4, 8), '20261211')) == expected
 
 
 def test_login_seeds_order_reference_from_broker():
