@@ -92,6 +92,11 @@ class TradingAdapter(abc.ABC):
         """Obtain and persist the broker's current trading day snapshot."""
         ...
 
+    @abc.abstractmethod
+    async def check_settlement_statement(self, trading_day: str) -> dict:
+        """Check for a past daily broker statement and record its receipt."""
+        ...
+
     # ── 状态 ──────────────────────────────────────────────
 
     @abc.abstractmethod
