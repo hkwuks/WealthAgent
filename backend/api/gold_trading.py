@@ -2154,13 +2154,11 @@ async def get_ctp_data():
             },
         }
 
-    status = client.get_status()
     try:
-        positions = await client.query_positions()
-        account = await client.query_account()
-        orders = await client.query_orders()
+        state = await client.query_trading_state()
     except CtpQueryError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    status = state["status"]
 
     return {
         "success": True,
@@ -2168,9 +2166,6 @@ async def get_ctp_data():
             "enabled": True,
             "mode": client.name,
             "connected": status.get("connected", status.get("md_logged_in", False)),
-            "status": status,
-            "account": account,
-            "positions": positions,
-            "orders": orders,
+            **state,
         },
     }
