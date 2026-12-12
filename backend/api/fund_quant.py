@@ -1199,6 +1199,10 @@ def _run_fund_walk_forward(req: WalkForwardRequest):
 async def walk_forward_backtest(req: WalkForwardRequest):
     if not req.fund_codes or len(set(req.fund_codes)) != len(req.fund_codes) or req.start_date >= req.end_date:
         raise HTTPException(status_code=400, detail="请选择基金并提供有效日期区间")
+    from .funds import load_funds_from_file
+
+    selected = set(req.fund_codes)
+    _require_off_exchange_backtest([f for f in await load_funds_from_file() if f.get("fund_code") in selected])
     try:
         return {"success": True, "data": await asyncio.to_thread(_run_fund_walk_forward, req)}
     except (ValueError, NotImplementedError) as error:
@@ -2015,9 +2019,19 @@ async def run_aurora_backtest(req: VectorizedBacktestRequest):
     return await asyncio.to_thread(_run_aurora_backtest, req, funds)
 
 
+def _require_off_exchange_backtest(funds: list[dict]) -> None:
+    listed = [f["fund_code"] for f in funds if f.get("market_type") == "on_exchange"]
+    if listed:
+        raise HTTPException(status_code=400, detail={
+            "message": "净值回测只支持场外基金。场内 ETF 请使用「研究策略模拟与回测」",
+            "fund_codes": listed,
+        })
+
+
 def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
     from ..fund_quant.data.storage import get_nav_histories
 
+    _require_off_exchange_backtest(funds)
     issues = validate_strategy_funds(req.strategy_name, funds)
     if issues:
         raise HTTPException(status_code=400, detail={
@@ -2113,8 +2127,6 @@ def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
             "warnings": ["基金分红、转换、清盘等事件尚未纳入此回测；费用按当前可用资料估算。"] +
                         (["缺少历史时点基金规模、费率和评级资料，相关选基维度使用默认值。"]
                          if req.strategy_name in ("multi_factor_aurora", "index_selection_aurora", "rating_enhanced_aurora") else []) +
-                        (["场内品种当前按净值和基金申赎模型计算，不代表 ETF 市价及交易费用。"]
-                         if any(f.get("market_type") == "on_exchange" for f in funds) else []) +
                         (["跟踪误差、流动性和溢价稳定性的历史时点数据未提供，评分使用中性值。"]
                          if req.strategy_name == "index_selection_aurora" else []),
         },

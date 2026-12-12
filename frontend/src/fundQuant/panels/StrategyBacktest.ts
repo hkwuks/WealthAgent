@@ -5,7 +5,7 @@ import { state } from '../state'
 const PARAMS_KEY_PREFIX = 'fundQuant.strategyParams.'
 
 /**
- * 策略回测面板 — 用 AuroraCore 统一引擎跑 etf_rotation / all_weather
+ * 场外基金回测面板 — 用 AuroraCore 统一引擎处理净值与申赎
  *
  * 选策略 + 模式 → 拉基金池 → 回测 → 展示指标。
  */
@@ -21,10 +21,9 @@ export class StrategyBacktest extends PanelBase {
     el.className = 'panel-strategy-backtest'
     el.innerHTML = `
       <div class="panel-header">
-        <h3>📈 策略回测</h3>
+        <h3>📈 场外基金回测</h3>
         <div class="panel-toolbar">
           <select class="sb-strategy">
-            <option value="etf_rotation_aurora">ETF动量轮动</option>
             <option value="all_weather_aurora">桥水全天候</option>
             <option value="bl_quadrant_aurora">BL四象限观点</option>
             <option value="black_litterman_aurora">Black-Litterman</option>
@@ -51,7 +50,7 @@ export class StrategyBacktest extends PanelBase {
       <div class="sb-params-body" hidden></div>
       <div class="sb-body">
         <div class="sb-metrics"></div>
-        <div class="sb-msg" style="font-size:12px;color:var(--text-tertiary);padding:8px;">选择策略后点击「回测」</div>
+        <div class="sb-msg" style="font-size:12px;color:var(--text-tertiary);padding:8px;">场内 ETF 请使用「研究策略模拟与回测」</div>
       </div>`
     return el
   }
@@ -85,14 +84,15 @@ export class StrategyBacktest extends PanelBase {
       const strategySel = this.el?.querySelector('.sb-strategy') as HTMLSelectElement
       const modeSel = this.el?.querySelector('.sb-mode') as HTMLSelectElement
       const startInput = this.el?.querySelector('.sb-start') as HTMLInputElement
-      const strategy = strategySel?.value || 'etf_rotation_aurora'
+      const strategy = strategySel?.value || 'all_weather_aurora'
       const end = new Date().toISOString().slice(0, 10)
-      const codes = state.get('fundPool').map(f => f.fund_code)
+      const funds = state.get('fundPool').filter(f => f.market_type !== 'on_exchange')
+      const codes = funds.map(f => f.fund_code)
       if (!codes.length) {
-        this.showError('持仓基金池为空，请先在基金管理中添加持仓基金')
+        this.showError('持仓基金池没有场外基金。场内 ETF 请使用「研究策略模拟与回测」')
         return
       }
-      const unknown = state.get('fundPool').filter(f => !f.market_type || !f.trade_mode)
+      const unknown = funds.filter(f => f.market_type !== 'off_exchange' || !f.trade_mode)
       if (unknown.length) {
         this.showError(`请先在基金管理中补充交易属性：${unknown.map(f => f.fund_name || f.fund_code).join('、')}`)
         return
@@ -126,13 +126,14 @@ export class StrategyBacktest extends PanelBase {
   private async runWalkForward(): Promise<void> {
     const strategy = (this.el?.querySelector('.sb-strategy') as HTMLSelectElement)?.value
     const start = (this.el?.querySelector('.sb-start') as HTMLInputElement)?.value || '2021-01-01'
-    const codes = state.get('fundPool').map(f => f.fund_code)
+    const funds = state.get('fundPool').filter(f => f.market_type !== 'on_exchange')
+    const codes = funds.map(f => f.fund_code)
     const msg = this.el?.querySelector('.sb-msg') as HTMLElement | null
     if (!strategy || !codes.length) {
-      this.showError('持仓基金池为空，请先在基金管理中添加持仓基金')
+      this.showError('持仓基金池没有场外基金。场内 ETF 请使用「研究策略模拟与回测」')
       return
     }
-    const unknown = state.get('fundPool').filter(f => !f.market_type || !f.trade_mode)
+    const unknown = funds.filter(f => f.market_type !== 'off_exchange' || !f.trade_mode)
     if (unknown.length) {
       this.showError(`请先在基金管理中补充交易属性：${unknown.map(f => f.fund_name || f.fund_code).join('、')}`)
       return

@@ -1,4 +1,8 @@
+import asyncio
+from unittest.mock import AsyncMock
+
 import pytest
+from fastapi import HTTPException
 
 from backend.api import fund_quant
 
@@ -15,7 +19,6 @@ def test_backtest_rejects_missing_fund_nav_instead_of_generating_data(monkeypatc
 
 
 def test_aurora_rejects_partial_fund_data(monkeypatch):
-    from fastapi import HTTPException
     from backend.fund_quant.data import storage
     monkeypatch.setattr(fund_quant, "validate_strategy_funds", lambda *args: [])
     monkeypatch.setattr(storage, "get_nav_histories", lambda *args: {"A": [{"date": "2024-01-01", "nav": 1}]})
@@ -25,6 +28,29 @@ def test_aurora_rejects_partial_fund_data(monkeypatch):
         fund_quant._run_aurora_backtest(req, [])
     assert error.value.status_code == 400
     assert "B" in error.value.detail
+
+
+@pytest.mark.parametrize("walk_forward", [False, True])
+def test_nav_based_workbench_rejects_listed_fund_before_running(monkeypatch, walk_forward):
+    from backend.api import funds
+    from backend.fund_quant.data import storage
+
+    monkeypatch.setattr(funds, "load_funds_from_file", AsyncMock(return_value=[
+        {"fund_code": "518880", "market_type": "on_exchange", "trade_mode": "t0"},
+        {"fund_code": "000001", "market_type": "off_exchange", "trade_mode": "t1"},
+    ]))
+    monkeypatch.setattr(storage, "get_nav_histories", lambda *args: pytest.fail("ETF loaded as NAV"))
+    monkeypatch.setattr(fund_quant, "_run_fund_walk_forward", lambda *args: pytest.fail("ETF evaluated as NAV"))
+    args = dict(fund_codes=["518880", "000001"], start_date="2024-01-01", end_date="2024-02-01",
+                strategy_name="all_weather_aurora")
+    with pytest.raises(HTTPException) as error:
+        if walk_forward:
+            asyncio.run(fund_quant.walk_forward_backtest(fund_quant.WalkForwardRequest(**args)))
+        else:
+            asyncio.run(fund_quant.run_aurora_backtest(fund_quant.VectorizedBacktestRequest(**args)))
+    assert error.value.status_code == 400
+    assert error.value.detail["fund_codes"] == ["518880"]
+    assert "研究策略模拟与回测" in error.value.detail["message"]
 
 
 def test_index_backtest_does_not_preload_future_tracking_error(monkeypatch):
