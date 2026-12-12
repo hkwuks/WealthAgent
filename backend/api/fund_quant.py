@@ -1801,34 +1801,34 @@ async def monthly_returns(fund_code: str):
     if len(navs) < 2:
         return {"success": True, "data": {"matrix": [], "stats": {}}}
 
-    # 按年月分组计算月度收益
-    monthly: dict[tuple[int, int], list[float]] = {}
+    # 日收益复利等于末值除以期初参考净值，直接取两端避免累积舍入误差。
+    monthly_navs: dict[tuple[int, int], tuple[float, float]] = {}
     for i in range(1, len(navs)):
-        prev_date, prev_nav = navs[i - 1]
+        _, prev_nav = navs[i - 1]
         curr_date, curr_nav = navs[i]
         if prev_nav <= 0: continue
-        ret = (curr_nav - prev_nav) / prev_nav
         try:
-            y, m = int(curr_date[:4]), int(curr_date[5:7])
-            monthly.setdefault((y, m), []).append(ret)
+            month = (int(curr_date[:4]), int(curr_date[5:7]))
         except (ValueError, IndexError):
             continue
+        opening_nav, _ = monthly_navs.get(month, (prev_nav, curr_nav))
+        monthly_navs[month] = opening_nav, curr_nav
 
     matrix = []
     positive = negative = 0
     pos_sum = neg_sum = 0.0
     max_pos = max_neg = 0.0
-    for (y, m), rets in sorted(monthly.items()):
-        avg_ret = sum(rets) / len(rets)
-        matrix.append({"year": y, "month": m, "return": round(avg_ret * 100, 2)})
-        if avg_ret >= 0:
+    for (y, m), (opening_nav, closing_nav) in sorted(monthly_navs.items()):
+        month_return = closing_nav / opening_nav - 1
+        matrix.append({"year": y, "month": m, "return": round(month_return * 100, 2)})
+        if month_return >= 0:
             positive += 1
-            pos_sum += avg_ret
-            max_pos = max(max_pos, avg_ret)
+            pos_sum += month_return
+            max_pos = max(max_pos, month_return)
         else:
             negative += 1
-            neg_sum += avg_ret
-            max_neg = min(max_neg, avg_ret)
+            neg_sum += month_return
+            max_neg = min(max_neg, month_return)
 
     stats = {
         "positive_months": positive,
