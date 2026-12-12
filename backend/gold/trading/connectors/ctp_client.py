@@ -59,7 +59,14 @@ _ORDER_STATUS_MAP = {
 }
 
 
+def _execution_offset(exchange: str, flag: str) -> str:
+    offset = flag.rstrip("\0")
+    # 上期所和上期能源通用平仓指令等同平昨。
+    return CloseOffset.YESTERDAY.value if exchange in {"SHFE", "INE"} and offset == "1" else offset
+
+
 def _order_event(order) -> dict:
+    offset = _execution_offset(order.ExchangeID, getattr(order, "CombOffsetFlag", ""))
     return {
         "type": "order_status", "ref": order.OrderRef,
         "status": _ORDER_STATUS_MAP.get(order.OrderStatus, "unknown"),
@@ -67,16 +74,19 @@ def _order_event(order) -> dict:
         "front_id": order.FrontID, "session_id": order.SessionID,
         "trading_day": order.TradingDay, "exchange_id": order.ExchangeID,
         "order_sys_id": order.OrderSysID, "symbol": order.InstrumentID,
+        **({"offset": offset} if offset else {}),
     }
 
 
 def _trade_event(trade) -> dict:
+    offset = _execution_offset(trade.ExchangeID, getattr(trade, "OffsetFlag", ""))
     return {
         "type": "trade", "ref": trade.OrderRef, "symbol": trade.InstrumentID,
         "direction": {"0": "long", "1": "short"}.get(trade.Direction, "unknown"),
         "volume": trade.Volume, "price": trade.Price, "trade_id": trade.TradeID,
         "trading_day": trade.TradingDay, "exchange_id": trade.ExchangeID,
         "order_sys_id": trade.OrderSysID,
+        **({"offset": offset} if offset else {}),
     }
 
 

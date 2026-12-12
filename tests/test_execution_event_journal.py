@@ -143,6 +143,31 @@ def test_trade_direction_must_match_the_local_execution_side(tmp_path):
     assert journal.reconcile_trades('20261211')[0]['status'] == 'conflict'
 
 
+@pytest.mark.parametrize(("expected", "offset", "status"), [
+    ("3", "3", "matched"), ("3", "4", "conflict"), ("3", None, "incomplete"), ("4", "1", "matched"),
+])
+def test_close_fill_checks_offset_without_double_counting_legacy_replay(tmp_path, expected, offset, status):
+    from backend.gold.trading.connectors.ctp_client import _order_event, _trade_event
+
+    journal = ExecutionEventJournal(str(tmp_path / "events.db"), "simnow", "account-a")
+    day = "20261211"
+    journal.register_order({"order_id": "local", "symbol": "au2702", "volume": 1,
+                            "execution_direction": "short", "direction": "close_long", "close_offset": expected},
+                           day, 4, 8, "5")
+    ids = dict(OrderRef="5", InstrumentID="au2702", ExchangeID="SHFE", OrderSysID=" 123", TradingDay=day)
+    report = _order_event(SimpleNamespace(**ids, OrderStatus="0", VolumeTraded=1, LimitPrice=640.0,
+                                          FrontID=4, SessionID=8, CombOffsetFlag=expected))
+    trade = SimpleNamespace(**ids, Direction="1", Volume=1, Price=640.0, TradeID="T1")
+    journal.append_many([report, _trade_event(trade)])
+    assert journal.reconcile_trades(day)[0]["status"] == "incomplete"
+    if offset is not None:
+        trade.OffsetFlag = offset
+        assert journal.append(_trade_event(trade))
+        assert not journal.append(_trade_event(trade))
+    rows = journal.reconcile_trades(day)
+    assert [row["status"] for row in rows] == [status]
+
+
 def test_ctp_trade_callback_exposes_exchange_identity():
     client = CtpClient.__new__(CtpClient)
     client._generation = 1

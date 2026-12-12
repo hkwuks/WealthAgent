@@ -262,7 +262,7 @@ class ExecutionEventJournal:
                  for front, session, ref, payload, _ in link_rows}
         orders = {}
         order_events = {}
-        trades = []
+        trade_variants = {}
         for (payload,) in event_rows:
             event = json.loads(payload)
             if event['type'] == 'order_status':
@@ -274,7 +274,14 @@ class ExecutionEventJournal:
                 identity = (event.get('front_id'), event.get('session_id'), str(event.get('ref', '')))
                 order_events.setdefault(identity, []).append(event)
             elif event['type'] == 'trade':
-                trades.append(event)
+                # 补查可为历史上未采集开平标志的同一笔回报补齐字段。
+                fields = json.dumps({key: value for key, value in event.items() if key != 'offset'}, sort_keys=True)
+                trade_variants.setdefault(fields, {})[event.get('offset') or None] = event
+        trades = []
+        for variants in trade_variants.values():
+            if len(variants) > 1:
+                variants.pop(None, None)
+            trades.extend(variants.values())
         counts = {}
         for trade in trades:
             key = (trade.get('exchange_id'), trade.get('trade_id'), trade.get('direction'))
@@ -288,7 +295,13 @@ class ExecutionEventJournal:
                      direction in {'long', 'short'} and type(volume) is int and volume > 0 and
                      type(price) in (int, float) and math.isfinite(price) and price > 0)
             identities = orders.get((exchange, system_id), set())
-            local = links.get(next(iter(identities))) if len(identities) == 1 else None
+            identity = next(iter(identities)) if len(identities) == 1 else None
+            local = links.get(identity)
+            expected_offset = (local or {}).get('close_offset')
+            actual_offset = trade.get('offset')
+            broker_offsets = {event['offset'] for event in order_events.get(identity, ())
+                              if event.get('offset') and event.get('order_sys_id') == system_id
+                              and event.get('exchange_id') == exchange}
             if not valid:
                 status = 'incomplete'
             elif counts[(exchange, trade_id, direction)] > 1:
@@ -300,6 +313,13 @@ class ExecutionEventJournal:
             elif local.get('execution_direction') not in {'long', 'short'}:
                 status = 'incomplete'
             elif local['execution_direction'] != direction:
+                status = 'conflict'
+            elif expected_offset and (broker_offsets - {expected_offset}
+                                      or actual_offset and actual_offset != expected_offset):
+                status = 'conflict'
+            elif expected_offset and not actual_offset:
+                status = 'incomplete'
+            elif local.get('direction') in {'long', 'short'} and actual_offset not in {None, '0'}:
                 status = 'conflict'
             elif type(local.get('volume')) is not int or local['volume'] <= 0:
                 status = 'incomplete'
