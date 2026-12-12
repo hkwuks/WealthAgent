@@ -1,6 +1,7 @@
 import asyncio
 import threading
 from types import SimpleNamespace
+import pytest
 
 from backend.core.execution_event_journal import ExecutionEventJournal
 from backend.gold.core.models import SignalDirection
@@ -34,7 +35,7 @@ def test_conflicting_trade_revisions_are_preserved(tmp_path):
 
 def test_trade_links_only_through_exact_exchange_order_identity(tmp_path):
     journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
-    order = {'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1}
+    order = {'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1, 'execution_direction': 'long'}
     journal.register_order(order, '20261211', 4, 8, '5')
     trade = {'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE',
              'order_sys_id': ' 123', 'trade_id': 'T1', 'direction': 'long',
@@ -67,7 +68,7 @@ def test_ambiguous_exchange_identity_is_not_matched(tmp_path):
 
 def test_reconciliation_keeps_conflicting_fills_unconfirmed(tmp_path):
     journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
-    order = {'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1}
+    order = {'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1, 'execution_direction': 'long'}
     journal.register_order(order, '20261211', 4, 8, '5')
     journal.append({'type': 'order_status', 'trading_day': '20261211', 'exchange_id': 'SHFE',
                     'order_sys_id': ' 123', 'front_id': 4, 'session_id': 8, 'ref': '5'})
@@ -84,7 +85,8 @@ def test_reconciliation_keeps_conflicting_fills_unconfirmed(tmp_path):
 
 def test_multiple_fills_cannot_exceed_local_order_volume(tmp_path):
     journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
-    journal.register_order({'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1}, '20261211', 4, 8, '5')
+    journal.register_order({'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1,
+                            'execution_direction': 'long'}, '20261211', 4, 8, '5')
     journal.append({'type': 'order_status', 'trading_day': '20261211', 'exchange_id': 'SHFE',
                     'order_sys_id': ' 123', 'front_id': 4, 'session_id': 8, 'ref': '5'})
     trade = {'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE',
@@ -93,6 +95,18 @@ def test_multiple_fills_cannot_exceed_local_order_volume(tmp_path):
     journal.append(trade)
     journal.append({**trade, 'trade_id': 'T2'})
     assert all(row['status'] == 'conflict' for row in journal.reconcile_trades('20261211'))
+
+
+def test_trade_direction_must_match_the_local_execution_side(tmp_path):
+    journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+    journal.register_order({'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1,
+                            'execution_direction': 'long'}, '20261211', 4, 8, '5')
+    journal.append({'type': 'order_status', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+                    'order_sys_id': ' 123', 'front_id': 4, 'session_id': 8, 'ref': '5'})
+    journal.append({'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+                    'order_sys_id': ' 123', 'trade_id': 'T1', 'direction': 'short',
+                    'ref': '5', 'symbol': 'au0000', 'volume': 1, 'price': 500.0})
+    assert journal.reconcile_trades('20261211')[0]['status'] == 'conflict'
 
 
 def test_ctp_trade_callback_exposes_exchange_identity():
@@ -238,15 +252,31 @@ def test_local_order_is_persisted_before_broker_submission(tmp_path):
     adapter._journal_tasks = set()
     adapter._journal_failed = False
     order = {'order_id': 'local-1', 'symbol': 'au0000'}
+    persisted = {**order, 'execution_direction': 'long'}
 
     def send(*args):
-        assert journal.local_order('20261211', 4, 8, '5') == order
+        assert journal.local_order('20261211', 4, 8, '5') == persisted
         assert journal.local_orders('20261211')[0]['submission_state'] == 'prepared'
         return 5
 
     adapter._client = SimpleNamespace(reserve_order=lambda: ('20261211', 4, 8, 5), send_order=send)
     assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order=order) == 5
     assert journal.local_orders('20261211')[0]['submission_state'] == 'request_sent'
+
+
+@pytest.mark.parametrize(('direction', 'side'), [
+    (SignalDirection.LONG, 'long'), (SignalDirection.CLOSE_SHORT, 'long'),
+    (SignalDirection.SHORT, 'short'), (SignalDirection.CLOSE_LONG, 'short'),
+])
+def test_open_and_close_orders_record_execution_side(tmp_path, direction, side):
+    adapter = CtpAdapter.__new__(CtpAdapter)
+    adapter._journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+    adapter._journal_tasks = set()
+    adapter._journal_failed = False
+    adapter._client = SimpleNamespace(reserve_order=lambda: ('20261211', 4, 8, 5),
+                                      send_order=lambda *args: 5)
+    assert adapter.send_order('au0000', direction, 500, 1, local_order={'order_id': 'local-1'}) == 5
+    assert adapter._journal.local_order('20261211', 4, 8, '5')['execution_direction'] == side
 
 
 def test_registration_failure_blocks_broker_submission(tmp_path):
@@ -303,7 +333,6 @@ def test_interrupted_broker_submission_remains_unknown_after_restart(tmp_path):
         raise OSError('connection interrupted')
 
     adapter._client = SimpleNamespace(reserve_order=lambda: ('20261211', 4, 8, 5), send_order=fail)
-    import pytest
     with pytest.raises(OSError):
         adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={'order_id': 'local-1'})
     assert ExecutionEventJournal(path, 'simnow', 'account-a').local_orders('20261211')[0]['submission_state'] == 'unknown'
@@ -319,7 +348,7 @@ def test_reconciliation_api_uses_actual_callbacks_and_reports_limits(tmp_path, m
         adapter._journal_lock = asyncio.Lock()
         adapter._journal_failed = False
         adapter._notify = lambda msg: None
-        order = {'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1}
+        order = {'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1, 'execution_direction': 'long'}
         adapter._journal.register_order(order, '20261211', 4, 8, '5')
         adapter._on_client_event({'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE',
                                   'order_sys_id': ' 123', 'trade_id': 'T1', 'direction': 'long',

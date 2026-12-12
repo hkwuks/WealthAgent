@@ -168,6 +168,10 @@ class ExecutionEventJournal:
                 status = 'unmatched'
             elif local.get('symbol') != trade['symbol']:
                 status = 'conflict'
+            elif local.get('execution_direction') not in {'long', 'short'}:
+                status = 'incomplete'
+            elif local['execution_direction'] != direction:
+                status = 'conflict'
             elif type(local.get('volume')) is not int or local['volume'] <= 0:
                 status = 'incomplete'
             else:

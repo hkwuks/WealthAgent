@@ -94,6 +94,9 @@ class CtpAdapter(TradingAdapter):
         if identity is None:
             return -1
         day, front, session, ref = identity
+        local_order = {**local_order, 'execution_direction': (
+            'long' if direction in (SignalDirection.LONG, SignalDirection.CLOSE_SHORT) else 'short'
+        )}
         try:
             self._journal.register_order(local_order, day, front, session, str(ref))
         except Exception:
