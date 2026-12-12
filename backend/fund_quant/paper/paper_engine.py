@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import datetime
 import os
 import time
@@ -66,25 +67,7 @@ class FundPaperEngine(PaperTradeEngine):
 
     def _save_session(self, session: PaperTradeSession):
         path = self._session_path(session.session_id)
-        data = {
-            "session_id": session.session_id,
-            "strategy_name": session.strategy_name,
-            "symbols": session.symbols,
-            "initial_capital": session.initial_capital,
-            "cash": session.cash,
-            "positions": session.positions,
-            "equity_curve": session.equity_curve,
-            "trade_log": session.trade_log,
-            "last_run_date": session.last_run_date,
-            "created_at": session.created_at,
-            "status": session.status,
-            "params": session.params,
-            "pending_orders": session.pending_orders,
-            "strategy_state": session.strategy_state,
-            "risk_state": session.risk_state,
-            "last_decisions": session.last_decisions,
-        }
-        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        payload = json.dumps(asdict(session), ensure_ascii=False, indent=2)
         temporary = None
         try:
             with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:

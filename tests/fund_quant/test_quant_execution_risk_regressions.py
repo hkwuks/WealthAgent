@@ -47,24 +47,77 @@ def test_redemption_net_cash_counts_as_equity_until_configured_trading_day():
     engine.submit(early_purchase)
 
     friday = date(2025, 1, 3)
-    assert len(engine.on_bar(FundNavPoint(fund_code="A", date=friday, nav=10))) == 1
+    assert engine.on_bar(FundNavPoint(fund_code="A", date=friday, nav=10)) == []
     assert engine.on_bar(FundNavPoint(fund_code="B", date=friday, nav=10)) == []
     assert engine._capital == 0
     assert engine.portfolio_value == 9
 
     monday = date(2025, 1, 6)
-    engine.on_bar(FundNavPoint(fund_code="B", date=monday, nav=10))
+    fills = engine.on_bar(FundNavPoint(fund_code="A", date=monday, nav=14))
+    assert len(fills) == 1 and fills[0].price == 10
     assert engine._capital == 0
     assert engine.portfolio_value == 9
 
+    tuesday = date(2025, 1, 7)
+    engine.on_bar(FundNavPoint(fund_code="B", date=tuesday, nav=10))
+    assert engine.available_cash == 0
     purchase = sig(symbol="B", price=9)
     purchase.id = "buy-after-arrival"
-    purchase.extra["submit_date"] = monday.isoformat()
+    purchase.extra["submit_date"] = tuesday.isoformat()
     engine.submit(purchase)
-    tuesday = date(2025, 1, 7)
-    assert len(engine.on_bar(FundNavPoint(fund_code="B", date=tuesday, nav=9))) == 1
+    wednesday = date(2025, 1, 8)
+    assert len(engine.on_bar(FundNavPoint(fund_code="B", date=wednesday, nav=9))) == 1
     assert engine._capital == 0
     assert engine.portfolio_value == 9
+
+
+def test_subscription_locks_the_same_nav_at_different_confirmation_speeds():
+    for delay in (1, 2):
+        engine = T1ExecutionEngine(confirmation_delays={"A": {"subscription_confirm_days": delay}})
+        engine.set_capital(100)
+        engine.submit(sig(volume=8))
+        assert engine.on_bar(FundNavPoint(fund_code="A", date=date(2025, 1, 3), nav=10)) == []
+        assert engine.available_cash == 20
+        assert engine.portfolio_value == 100
+        other = sig(symbol="B", volume=3)
+        other.id = "other"
+        engine.submit(other)
+        fills = engine.on_bar(FundNavPoint(fund_code="B", date=date(2025, 1, 6), nav=10))
+        assert any(fill.volume == 2 for fill in fills)
+        fills += engine.on_bar(FundNavPoint(fund_code="A", date=date(2025, 1, 6), nav=14))
+        fills += engine.on_bar(FundNavPoint(fund_code="A", date=date(2025, 1, 7), nav=15))
+        fill = next(fill for fill in fills if fill.order_id == "o_x")
+        assert fill.price == 10
+        assert engine.get_trade_log()[-1 if delay == 2 else 0]["pricing_date"] == "2025-01-03"
+
+
+def test_fund_drawdown_blocks_increasing_risk_and_allows_liquidation():
+    from backend.core import BacktestConfig, BacktestEngine
+    from backend.core.risk import DailyLossCheck, MaxDrawdownCheck, RiskPipeline
+    from backend.core.strategy import Strategy
+
+    class ExerciseRisk(Strategy):
+        def on_data(self, bar):
+            if bar.date.day == 2:
+                self.ctx.emit(sig(volume=80))
+            elif bar.date.day == 6:
+                self.ctx.emit(sig(volume=10, price=bar.nav))
+                self.ctx.emit(sig(direction=Direction.CLOSE_LONG, volume=20, price=bar.nav))
+
+    engine = BacktestEngine(BacktestConfig(initial_capital=1000))
+    execution = T1ExecutionEngine()
+    engine.set_executor(execution)
+    engine.set_strategy(ExerciseRisk())
+    pipeline = RiskPipeline()
+    pipeline.add(MaxDrawdownCheck(drawdown_limit=.20))
+    pipeline.add(DailyLossCheck(limit=.05))
+    engine.set_risk(pipeline)
+    engine.set_data([FundNavPoint(fund_code="A", date=date(2025, 1, day), nav=nav) for day, nav in
+                     [(2, 10), (3, 10), (6, 5), (7, 5)]])
+    report = engine.run()
+    assert report.total_trades == 2
+    assert [entry["action"] for entry in execution.get_trade_log()] == ["buy", "sell"]
+    assert execution.get_position("A").volume == 60
 
 
 def test_rotation_waits_for_full_cross_section_independent_of_input_order():

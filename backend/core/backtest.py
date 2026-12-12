@@ -268,6 +268,21 @@ class SimExecutionEngine(ExecutionEngine):
                 pos.avg_price = total / pos.volume
 
 
+@dataclass(frozen=True)
+class PricedFundOrder:
+    pricing_date: str
+    confirm_session: int
+    arrival_session: int
+    price: float
+    volume: float
+    fee: float
+    partial: bool
+
+    @property
+    def amount(self) -> float:
+        return self.price * self.volume
+
+
 class T1ExecutionEngine(ExecutionEngine):
     """T+1 确认执行引擎（基金）— 持仓成本平均 + 持有天数跟踪 + 交易日志 + 权益追踪"""
     handles_cost = True
@@ -291,6 +306,7 @@ class T1ExecutionEngine(ExecutionEngine):
         self._current_prices: dict[str, float] = {}
         self._session_numbers: dict[str, int] = {}
         self._redemption_receivables: dict[int, float] = {}
+        self._priced: dict[str, PricedFundOrder] = {}
 
     def set_capital(self, capital: float):
         self._capital = capital
@@ -303,12 +319,41 @@ class T1ExecutionEngine(ExecutionEngine):
         self._capital -= cost
 
     @property
+    def available_cash(self) -> float:
+        reserved = sum(priced.amount + priced.fee for oid, priced in self._priced.items()
+                       if self._pending[oid][0].direction in (Direction.LONG, Direction.SHORT))
+        return max(0.0, self._capital - reserved)
+
+    def projected_portfolio(self) -> dict:
+        prices = self._current_prices
+        cash = self.available_cash
+        positions = {p.symbol: p.volume * prices.get(p.symbol, p.avg_price) for p in self._positions.values()}
+        for oid, (signal, _, _) in self._pending.items():
+            priced = self._priced.get(oid)
+            mark = prices.get(signal.symbol, signal.price)
+            if signal.direction == Direction.LONG:
+                value = priced.volume * mark if priced else signal.extra.get("cash_budget", mark * signal.volume)
+                positions[signal.symbol] = positions.get(signal.symbol, 0.0) + value
+                if priced is None:
+                    cash -= value
+            elif priced and signal.direction == Direction.CLOSE_LONG:
+                positions[signal.symbol] = positions.get(signal.symbol, 0.0) - priced.volume * mark
+        return {"total_value": self.portfolio_value, "cash": cash, "prices": prices, "positions": positions}
+
+    @property
     def portfolio_value(self) -> float:
         """总权益包括待到账赎回资金，只有可用现金可以买入。"""
         total = self._capital + sum(self._redemption_receivables.values())
         for sym, pos in self._positions.items():
             price = self._current_prices.get(sym, pos.avg_price)
             total += pos.volume * price
+        for oid, priced in self._priced.items():
+            signal = self._pending[oid][0]
+            mark = self._current_prices.get(signal.symbol, priced.price)
+            if signal.direction in (Direction.CLOSE_LONG, Direction.CLOSE_SHORT):
+                total += (priced.price - mark) * priced.volume - priced.fee
+            else:
+                total += (mark - priced.price) * priced.volume - priced.fee
         return total
 
     def submit(self, signal: Signal) -> Order:
@@ -321,7 +366,7 @@ class T1ExecutionEngine(ExecutionEngine):
         return order
 
     def cancel(self, order_id: str) -> bool:
-        if order_id in self._pending:
+        if order_id in self._pending and order_id not in self._priced:
             self._orders[order_id].status = OrderStatus.CANCELLED
             del self._pending[order_id]
             return True
@@ -354,7 +399,7 @@ class T1ExecutionEngine(ExecutionEngine):
             self._capital += self._redemption_receivables.pop(session_number, 0.0)
         return self._session_numbers[bar_date]
 
-    def on_bar(self, bar: Bar) -> list[Fill]:
+    def mark_bar(self, bar: Bar) -> tuple[str, float, str, int]:
         sym = getattr(bar, "symbol", getattr(bar, "fund_code", ""))
         price = getattr(bar, "close", getattr(bar, "nav", 0))
         bar_date = str(getattr(bar, "date", getattr(bar, "datetime", "")))
@@ -362,87 +407,101 @@ class T1ExecutionEngine(ExecutionEngine):
         current_date = getattr(bar, "date", None)
         if current_date is not None:
             self._current_date = current_date
-        self._current_prices[sym] = price
+        if isfinite(price) and price > 0:
+            self._current_prices[sym] = price
+        return sym, price, bar_date, session_number
 
-        fills: list[Fill] = []
-        remaining: dict[str, tuple[Signal, int, str | None]] = {}
-        for oid, (signal, matched_bars, submit_date) in self._pending.items():
-            if sym != signal.symbol:
-                remaining[oid] = (signal, matched_bars, submit_date)
-                continue
-            if submit_date is None:
-                remaining[oid] = (signal, matched_bars, bar_date)
-                continue
-            if bar_date == submit_date:
-                remaining[oid] = (signal, matched_bars, submit_date)
-                continue
-            timing = self._confirmation_delays.get(signal.symbol, {})
-            delay = timing.get(
-                "redemption_confirm_days" if signal.direction in (Direction.CLOSE_LONG, Direction.CLOSE_SHORT)
-                else "subscription_confirm_days",
-                self._delay,
-            )
-            if matched_bars + 1 < delay:
-                remaining[oid] = (signal, matched_bars + 1, submit_date)
-                continue
-
-            order = self._orders[oid]
-            closing = signal.direction in (Direction.CLOSE_LONG, Direction.CLOSE_SHORT)
-            if closing:
-                signal.extra["holding_days"] = self.get_holding_days(signal.symbol)
-            fill_volume = signal.volume
-            cash_limit = self._capital
+    def _price_order(self, oid: str, signal: Signal, price: float, stamp: str, session: int) -> PricedFundOrder | None:
+        closing = signal.direction in (Direction.CLOSE_LONG, Direction.CLOSE_SHORT)
+        if not closing and signal.direction not in (Direction.LONG, Direction.SHORT):
+            return None
+        timing = self._confirmation_delays.get(signal.symbol, {})
+        confirm_key = "redemption_confirm_days" if closing else "subscription_confirm_days"
+        # Product delays count from the effective application day. The generic delay
+        # counts from signal submission, one observed session before pricing.
+        due = session + timing.get(confirm_key, max(self._delay - 1, 0))
+        arrival = max(due, session + timing.get("cash_arrival_days", 0)) if closing else due
+        fee = 0.0
+        if closing:
+            position = self._positions.get(signal.symbol)
+            direction = Direction.LONG if signal.direction == Direction.CLOSE_LONG else Direction.SHORT
+            if position is None or position.direction != direction:
+                return None
+            reserved = sum(priced.volume for key, priced in self._priced.items()
+                           if self._pending[key][0].symbol == signal.symbol
+                           and self._pending[key][0].direction == signal.direction)
+            volume = min(signal.volume, position.volume - reserved)
+            signal.extra["holding_days"] = self.get_holding_days(signal.symbol)
+            if self._cost_model and volume > 0:
+                fee = self._cost_model.calc(signal, Fill(order_id=oid, price=price, volume=volume))
+            partial = volume + 1e-9 < signal.volume
+        else:
             budget = signal.extra.get("cash_budget")
-            if closing:
-                position = self._positions.get(signal.symbol)
-                direction = Direction.LONG if signal.direction == Direction.CLOSE_LONG else Direction.SHORT
-                fill_volume = min(fill_volume, position.volume) if position and position.direction == direction else 0
-            elif signal.direction in (Direction.LONG, Direction.SHORT) and price > 0:
-                if budget is not None:
-                    cash_limit = min(cash_limit, budget)
-                    fill_volume = cash_limit / price
-                else:
-                    fill_volume = min(fill_volume, cash_limit / price)
-            fee = 0.0
-            if self._cost_model and signal.direction in (Direction.LONG, Direction.SHORT) and price > 0:
+            available = self.available_cash
+            limit = min(available, budget) if budget is not None else available
+            volume = limit / price if budget is not None else min(signal.volume, limit / price)
+            if self._cost_model and volume > 0:
                 for _ in range(8):
-                    fee = self._cost_model.calc(signal, Fill(order_id=oid, price=price, volume=fill_volume))
-                    total = fill_volume * price + fee
-                    if total <= cash_limit + 1e-9:
+                    fee = self._cost_model.calc(signal, Fill(order_id=oid, price=price, volume=volume))
+                    total = volume * price + fee
+                    if total <= limit + 1e-9:
                         break
-                    fill_volume *= cash_limit / total
-                if fill_volume * price + fee > cash_limit + 1e-9:
-                    fill_volume = 0
-            elif self._cost_model:
-                fee = self._cost_model.calc(signal, Fill(order_id=oid, price=price, volume=fill_volume))
-            if fill_volume <= 1e-9:
-                order.status = OrderStatus.REJECTED
-                continue
-            fill = Fill(order_id=oid, price=price, volume=fill_volume, commission=fee)
-            trade_count = len(self._trade_log)
-            arrival_session = session_number
-            if closing and "cash_arrival_days" in timing:
-                submitted_session = self._session_numbers.get(submit_date, session_number - matched_bars - 1)
-                arrival_session = max(session_number, submitted_session + timing["cash_arrival_days"])
-            if not self._apply_fill(signal, fill, price, arrival_session=arrival_session):
-                order.status = OrderStatus.REJECTED
-                continue
-            if not closing:
-                self._capital -= fee
-            if self._cost_model and len(self._trade_log) > trade_count:
-                self._trade_log[-1]["fee"] = fee
-            order.filled_volume = fill_volume
-            partial = cash_limit + 1e-9 < budget if budget is not None else fill_volume + 1e-9 < signal.volume
-            order.status = OrderStatus.PARTIAL if partial else OrderStatus.FILLED
-            fills.append(fill)
-            self._all_fills.append(fill)
+                    volume *= limit / total
+                if volume * price + fee > limit + 1e-9:
+                    return None
+            partial = limit + 1e-9 < budget if budget is not None else volume + 1e-9 < signal.volume
+        if not isfinite(volume) or volume <= 1e-9:
+            return None
+        return PricedFundOrder(stamp, due, arrival, price, volume, fee, partial)
 
-        self._pending = remaining
+    def _confirm(self, oid: str, priced: PricedFundOrder) -> Fill | None:
+        signal, _, _ = self._pending.pop(oid)
+        del self._priced[oid]
+        order = self._orders[oid]
+        fill = Fill(order_id=oid, price=priced.price, volume=priced.volume, commission=priced.fee)
+        previous_trades = len(self._trade_log)
+        if not self._apply_fill(signal, fill, priced):
+            order.status = OrderStatus.REJECTED
+            return None
+        if len(self._trade_log) > previous_trades:
+            self._trade_log[-1].update(fee=priced.fee, pricing_date=priced.pricing_date)
+        order.filled_volume = priced.volume
+        order.status = OrderStatus.PARTIAL if priced.partial else OrderStatus.FILLED
+        self._all_fills.append(fill)
+        return fill
+
+    def on_bar(self, bar: Bar) -> list[Fill]:
+        sym, price, stamp, session = self.mark_bar(bar)
+        fills = []
+        for oid, priced in list(self._priced.items()):
+            if priced.confirm_session <= session:
+                fill = self._confirm(oid, priced)
+                if fill:
+                    fills.append(fill)
+        if isfinite(price) and price > 0:
+            for oid, (signal, waited, submit_date) in list(self._pending.items()):
+                if oid in self._priced or sym != signal.symbol:
+                    continue
+                if submit_date is None:
+                    self._pending[oid] = (signal, waited, stamp)
+                    continue
+                if stamp <= submit_date:
+                    continue
+                priced = self._price_order(oid, signal, price, stamp, session)
+                if priced is None:
+                    self._orders[oid].status = OrderStatus.REJECTED
+                    del self._pending[oid]
+                    continue
+                self._priced[oid] = priced
+                if priced.confirm_session <= session:
+                    fill = self._confirm(oid, priced)
+                    if fill:
+                        fills.append(fill)
         self._bar_index += 1
         return fills
 
-    def _apply_fill(self, signal: Signal, fill: Fill, price: float | None = None, *, arrival_session: int) -> bool:
-        fill_price = price or fill.price
+    def _apply_fill(self, signal: Signal, fill: Fill, priced: PricedFundOrder) -> bool:
+        fill_price = fill.price
         pos = self._positions.get(signal.symbol)
 
         # 平仓方向
@@ -451,29 +510,30 @@ class T1ExecutionEngine(ExecutionEngine):
             if pos and pos.direction == close_dir and pos.volume > 0:
                 proceeds = fill_price * fill.volume
                 net_proceeds = proceeds - fill.commission
-                if arrival_session < len(self._session_numbers):
+                if priced.arrival_session < len(self._session_numbers):
                     self._capital += net_proceeds
                 else:
-                    pending = self._redemption_receivables.get(arrival_session, 0.0)
-                    self._redemption_receivables[arrival_session] = pending + net_proceeds
+                    pending = self._redemption_receivables.get(priced.arrival_session, 0.0)
+                    self._redemption_receivables[priced.arrival_session] = pending + net_proceeds
                 realized = proceeds - pos.avg_price * fill.volume
                 pos.realized_pnl += realized if signal.direction == Direction.CLOSE_LONG else -realized
                 pos.volume -= fill.volume
                 self._trade_log.append({
                     "action": "sell", "symbol": signal.symbol,
                     "bar": self._bar_index, "price": fill_price,
-                    "volume": fill.volume, "holding_bars": self.get_holding_days(signal.symbol),
+                    "volume": fill.volume, "holding_bars": signal.extra.get("holding_days", 0),
                 })
                 if pos.volume <= 0:
                     self._positions.pop(signal.symbol, None)
                     self._entry_bars.pop(signal.symbol, None)
                     self._entry_dates.pop(signal.symbol, None)
-            return True
+                return True
+            return False
 
         # 开仓方向
         if signal.direction in (Direction.LONG, Direction.SHORT):
             # 买入 → 减少可用资金
-            investment = fill_price * fill.volume
+            investment = fill_price * fill.volume + fill.commission
             if investment > self._capital + 1e-9:
                 return False
             self._capital -= investment
@@ -483,7 +543,7 @@ class T1ExecutionEngine(ExecutionEngine):
                     volume=fill.volume, avg_price=fill_price,
                 )
                 self._entry_bars[signal.symbol] = self._bar_index
-                self._entry_dates[signal.symbol] = self._current_date
+                self._entry_dates[signal.symbol] = date.fromisoformat(priced.pricing_date[:10])
                 self._trade_log.append({
                     "action": "buy", "symbol": signal.symbol,
                     "bar": self._bar_index, "price": fill_price,
@@ -1007,6 +1067,8 @@ class BacktestEngine:
             return str(getattr(value, "date", getattr(value, "datetime", "")))
 
         def _risk_portfolio():
+            if isinstance(execution, T1ExecutionEngine):
+                return execution.projected_portfolio()
             prices = getattr(execution, "_current_prices", {})
             portfolio = {
                 "total_value": execution.portfolio_value,
@@ -1015,19 +1077,29 @@ class BacktestEngine:
                 "positions": {p.symbol: p.volume * prices.get(p.symbol, p.avg_price)
                               for p in execution.positions() if p.volume > 0},
             }
-            if isinstance(execution, T1ExecutionEngine):
-                for pending, _, _ in execution._pending.values():
-                    if pending.direction == Direction.LONG:
-                        value = (prices.get(pending.symbol) or pending.price) * pending.volume
-                        portfolio["cash"] -= value
-                        portfolio["positions"][pending.symbol] = portfolio["positions"].get(pending.symbol, 0) + value
             return portfolio
+
+        def _mark_fund_risk(*, final: bool = False):
+            value = execution.portfolio_value
+            if final:
+                risk_ctx.peak_value = max(risk_ctx.peak_value, value)
+            risk_ctx.portfolio_value = value
+            peak = risk_ctx.peak_value
+            start = risk_ctx.extra["day_start_equity"]
+            risk_ctx.max_drawdown = max(0.0, 1 - value / peak) if peak > 0 else 0.0
+            risk_ctx.daily_loss = max(0.0, 1 - value / start) if start > 0 else 0.0
 
         def _submit_signals(bar):
             for signal in _signals_published:
                 if risk_pipeline:
                     if isinstance(execution, FuturesExecutionEngine):
                         signal_results = futures_risk_verdicts(execution, risk_pipeline, risk_ctx, signal)
+                    elif isinstance(execution, T1ExecutionEngine) and signal.direction in (
+                         Direction.CLOSE_LONG, Direction.CLOSE_SHORT,
+                    ):
+                        signal_results = risk_pipeline.run_signal(signal, risk_ctx, skip_checks={
+                            "max_drawdown", "daily_loss", "consecutive_loss",
+                        })
                     else:
                         risk_ctx.daily_signal_count += 1
                         signal_results = risk_pipeline.run_signal(signal, risk_ctx)
@@ -1077,7 +1149,8 @@ class BacktestEngine:
                 risk_ctx.extra["day_start_equity"] = report.equity_curve[-1]["equity"]
             tradeable = True
             if isinstance(execution, T1ExecutionEngine):
-                execution.advance_session(_bar_date(bar))
+                execution.mark_bar(bar)
+                _mark_fund_risk()
             if isinstance(execution, FuturesExecutionEngine):
                 tradeable = execution.mark_bar(bar)
                 risk_ctx.peak_value = max(risk_ctx.peak_value, execution.portfolio_value)
@@ -1107,7 +1180,7 @@ class BacktestEngine:
                 risk_ctx.positions = [p.symbol for p in (execution.positions() if execution else [])]
                 portfolio_results = risk_pipeline.run_portfolio(risk_ctx)
                 reject = any(r.level == RiskLevel.REJECT for r in portfolio_results)
-                if reject:
+                if reject and not isinstance(execution, T1ExecutionEngine):
                     blocked_equity = execution.portfolio_value if hasattr(execution, "portfolio_value") else equity
                     if is_day_end:
                         report.equity_curve.append({
@@ -1129,7 +1202,7 @@ class BacktestEngine:
                     # 从跨 bar 映射中找对应的 signal
                     orig_signal = _pending_signal_map.get(fill.order_id)
                     if orig_signal:
-                        if hasattr(execution, 'get_holding_days'):
+                        if hasattr(execution, 'get_holding_days') and not isinstance(execution, T1ExecutionEngine):
                             orig_signal.extra["holding_days"] = execution.get_holding_days(orig_signal.symbol)
                         handles_cost = getattr(execution, "handles_cost", False)
                         cost = fill.commission if handles_cost else cost_model.calc(orig_signal, fill)
@@ -1144,6 +1217,8 @@ class BacktestEngine:
                         bus.publish(Event(EventType.ORDER_FILLED, fill, source="execution"))
 
             if is_day_end:
+                if isinstance(execution, T1ExecutionEngine):
+                    _mark_fund_risk(final=True)
                 if hasattr(execution, "portfolio_value"):
                     ctx.portfolio_value = execution.portfolio_value
                     risk_ctx.portfolio_value = execution.portfolio_value

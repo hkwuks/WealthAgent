@@ -25,7 +25,7 @@ export class PaperTradePanel extends PanelBase {
           <button class="btn btn-sm btn-outline pt-refresh" title="刷新列表">🔄</button>
         </div>
       </div>
-      <div style="font-size:11px;color:var(--text-secondary);padding:4px 8px;">费用按基金费率估算、统一 T+1 确认；场内 ETF 请使用场内纸面账户。</div>
+      <div style="font-size:11px;color:var(--text-secondary);padding:4px 8px;">场外按基金交易属性计价、确认与到账。场内 ETF 请使用场内纸面账户。</div>
       <div class="pt-body" style="display:flex;flex:1;overflow:hidden;">
         <div class="pt-left" style="width:200px;border-right:1px solid var(--border-light);display:flex;flex-direction:column;flex-shrink:0;">
           <div class="pt-start-area" style="padding:6px 8px;border-bottom:1px solid var(--border-light);">
@@ -79,7 +79,7 @@ export class PaperTradePanel extends PanelBase {
   private loadFundOptions(): void {
     const sel = this.el?.querySelector<HTMLSelectElement>('.pt-fund')
     if (!sel) return
-    const pool = state.get('fundPool')
+    const pool = state.get('fundPool').filter(f => f.market_type === 'off_exchange')
     sel.innerHTML = pool.map(f =>
       `<option value="${f.fund_code}">${f.fund_name || f.fund_code}</option>`
     ).join('')
@@ -103,7 +103,7 @@ export class PaperTradePanel extends PanelBase {
       this.activeId = res.data.paper_trade_id
       await this.refreshList()
       await this.loadDetail(this.activeId)
-    } catch { toast.error('启动失败，请检查策略、基金和服务状态') }
+    } catch (error) { toast.error(error instanceof Error ? error.message : '启动模拟账户失败') }
   }
 
   private async refreshList(): Promise<void> {
@@ -148,7 +148,8 @@ export class PaperTradePanel extends PanelBase {
       const s = res.data
       detailEl.innerHTML = `
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;margin-bottom:8px;">
-          <div><span style="font-size:11px;color:var(--text-secondary);">现金</span><span style="font-size:14px;font-weight:600;margin-left:8px;">¥${(s.cash || 0).toLocaleString()}</span></div>
+          <div><span style="font-size:11px;color:var(--text-secondary);">可用现金</span><span style="font-size:14px;font-weight:600;margin-left:8px;">¥${(s.cash || 0).toLocaleString()}</span></div>
+          <div><span style="font-size:11px;color:var(--text-secondary);">已确认待到账</span><span style="font-size:14px;font-weight:600;margin-left:8px;">¥${(s.pending_redemptions || 0).toLocaleString()}</span></div>
           <div><span style="font-size:11px;color:var(--text-secondary);">持仓</span><span style="font-size:14px;font-weight:600;margin-left:8px;">${Object.keys(s.positions || {}).length} 只</span></div>
           <div><span style="font-size:11px;color:var(--text-secondary);">待确认</span><span style="font-size:14px;font-weight:600;margin-left:8px;color:${(s.pending_orders?.length || 0) > 0 ? 'var(--warning-color)' : 'inherit'}">${s.pending_orders?.length || 0}</span></div>
           <div><span style="font-size:11px;color:var(--text-secondary);">最后运行</span><span style="font-size:12px;font-weight:600;margin-left:8px;">${s.last_run_date || '-'}</span></div>
@@ -175,11 +176,23 @@ export class PaperTradePanel extends PanelBase {
           `${d.symbol} ${d.status === 'pending' ? '待确认' : '未提交：' + d.reason}`).join('；') : '本交易日没有新信号')
         : '等待第一个可用交易日'
       detailEl.prepend(decisionEl)
+      if (s.nav_audit_from || s.last_run_date) {
+        const audit = document.createElement('div')
+        audit.style.cssText = decisionEl.style.cssText
+        const corrections = s.nav_corrections || []
+        const lastCorrection = corrections[corrections.length - 1]
+        const coverage = s.nav_audit_from ? `净值核对起始日 ${s.nav_audit_from}` : '历史净值尚无可核对快照'
+        audit.textContent = lastCorrection
+          ? `${coverage} · 已重算 ${corrections.length} 次 · 最近影响自 ${lastCorrection.affected_from} · 保留原账本`
+          : coverage
+        decisionEl.after(audit)
+      }
       if (s.trade_log.length) {
         const trades = document.createElement('div')
         trades.style.cssText = 'font-size:11px;color:var(--text-secondary);margin-bottom:6px'
         const last = s.trade_log[s.trade_log.length - 1]
-        trades.textContent = `最近模拟成交：${last.date} ${last.symbol} ${last.action === 'sell' ? '卖出' : '买入'} ${last.volume.toFixed(2)} 份，净值 ${last.price.toFixed(4)}，费用 ${(last.fee ?? 0).toFixed(2)} 元`
+        const pricing = last.pricing_date ? `，计价日 ${last.pricing_date}` : ''
+        trades.textContent = `最近确认：${last.date} ${last.symbol} ${last.action === 'sell' ? '卖出' : '买入'} ${last.volume.toFixed(2)} 份，净值 ${last.price.toFixed(4)}${pricing}，费用 ${(last.fee ?? 0).toFixed(2)} 元`
         decisionEl.after(trades)
       }
       detailEl.querySelector('.pt-step-btn')?.addEventListener('click', () => this.stepRun())
@@ -196,10 +209,10 @@ export class PaperTradePanel extends PanelBase {
     if (!this.activeId) return
     try {
       const result = await fundQuantApi.paperTradeRun(this.activeId)
-      if (result.data.message !== '已运行') toast.info('未产生新记录，请确认当天净值、交易日及策略')
+      if (result.data.message !== '已运行') toast.info(result.data.message)
       this.loadDetail(this.activeId)
       this.refreshList()
-    } catch { toast.error('模拟运行失败，请检查行情和服务状态') }
+    } catch (error) { toast.error(error instanceof Error ? error.message : '模拟运行失败') }
   }
 
   private async stopSession(): Promise<void> {

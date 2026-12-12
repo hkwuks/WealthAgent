@@ -72,7 +72,9 @@ def test_api_advances_next_complete_session_after_creation(tmp_path, monkeypatch
     monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: TwoDayStrategy))
     e = FundPaperEngine(str(tmp_path))
     e.set_risk_pipeline(RiskPipeline())
-    session = e.start("test", ["A", "B"], 1000)
+    session = e.start("test", ["A", "B"], 1000, confirmation_delays={
+        "A": {"subscription_confirm_days": 0}, "B": {"subscription_confirm_days": 0},
+    })
     session.created_at = "2025-01-03T09:00:00"
     e._save_session(session)
     nav = {"A": [{"date": "2025-01-02", "nav": 10}, {"date": "2025-01-03", "nav": 10},
@@ -90,6 +92,93 @@ def test_api_advances_next_complete_session_after_creation(tmp_path, monkeypatch
     assert len(status["pending_orders"]) == 1
     asyncio.run(fund_quant.paper_trade_run(req))
     assert e.get_status(session.session_id).positions["B"]["avg_price"] == 5
+
+
+def test_redemption_survives_restart_and_nav_correction_preserves_original_book(tmp_path, monkeypatch):
+    import asyncio
+    from backend.api import fund_quant
+    from backend.core.backtest import NoCost
+    from backend.fund_quant.data import storage
+
+    class SellOnce(Strategy):
+        def on_data(self, bar):
+            if bar.date == date(2025, 1, 2):
+                self.ctx.emit(Signal("", "test", bar.fund_code, Direction.CLOSE_LONG, bar.nav, 1))
+
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: SellOnce))
+    def make_engine():
+        engine = FundPaperEngine(str(tmp_path))
+        engine.set_risk_pipeline(RiskPipeline())
+        engine.set_cost_model(NoCost())
+        return engine
+
+    code = "000002"
+    engine = make_engine()
+    initial = engine.start("test", [code], 100, confirmation_delays={
+        code: {"redemption_confirm_days": 2, "cash_arrival_days": 3},
+    })
+    initial.cash = 0
+    initial.positions = {code: {"shares": 1, "avg_price": 10, "entry_date": "2024-12-10"}}
+    engine._save_session(initial)
+    days = [2, 3, 6, 7, 8]
+    history = [{"date": date(2025, 1, day).isoformat(), "nav": nav}
+               for day, nav in zip(days, [10, 10, 13, 14, 15])]
+    for day in days:
+        session = make_engine().daily_run(initial.session_id, {code: history}, date(2025, 1, day))
+        if day < 7:
+            assert session.positions[code]["shares"] == 1
+            assert not session.trade_log
+        if day < 8:
+            assert session.cash_available == 0
+    assert session.cash_available == 10
+    assert session.trade_log[0]["pricing_date"] == "2025-01-03"
+    assert session.trade_log[0]["date"] == "2025-01-07"
+
+    stale_history = [row.copy() for row in history]
+    history[1]["nav"] = 12
+    restarted = make_engine()
+    monkeypatch.setattr(fund_quant, "fund_paper_engine", restarted)
+    monkeypatch.setattr(storage, "get_nav_history", lambda _: history)
+    req = fund_quant.PaperTradeRunRequest(paper_trade_id=initial.session_id)
+    assert "更正" in asyncio.run(fund_quant.paper_trade_run(req))["data"]["message"]
+    corrected = restarted.get_status(initial.session_id)
+    assert corrected.cash_available == 12 and corrected.trade_log[0]["price"] == 12
+    assert len(corrected.nav_corrections) == 1
+    assert corrected.nav_corrections[0]["previous"]["trade_log"][0]["price"] == 10
+    assert corrected.nav_corrections[0]["previous"]["cash"] == 10
+    asyncio.run(fund_quant.paper_trade_run(req))
+    assert len(restarted.get_status(initial.session_id).nav_corrections) == 1
+    stale_attempt = restarted.daily_run(initial.session_id, {code: stale_history}, date(2025, 1, 8),
+                                        expected_progress=("2025-01-08", 0))
+    assert stale_attempt.cash_available == 12
+    assert len(stale_attempt.nav_corrections) == 1
+
+
+def test_nav_paper_route_rejects_listed_etfs_at_creation_and_run(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    import pytest
+    from fastapi import HTTPException
+    from backend.api import fund_quant, funds
+
+    code = "518880"
+    engine = FundPaperEngine(str(tmp_path))
+    old = engine.start("etf_rotation_aurora", [code], 1000)
+    monkeypatch.setattr(fund_quant, "fund_paper_engine", engine)
+    monkeypatch.setattr(funds, "load_funds_from_file", AsyncMock(return_value=[
+        {"fund_code": code, "market_type": "on_exchange", "trade_mode": "t0"}
+    ]))
+    cases = [
+        (fund_quant.paper_trade_start, fund_quant.PaperTradeStartRequest(
+            strategy_name="etf_rotation_aurora", fund_codes=[code],
+        )),
+        (fund_quant.paper_trade_run, fund_quant.PaperTradeRunRequest(paper_trade_id=old.session_id)),
+    ]
+    for handler, request in cases:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(handler(request))
+        assert error.value.status_code == 400
+    assert engine.get_status(old.session_id).equity_curve == []
 
 
 def test_cooldown_is_isolated_by_account_and_uses_trading_day(tmp_path, monkeypatch):
