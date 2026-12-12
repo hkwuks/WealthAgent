@@ -687,7 +687,7 @@ async def generate_signal(
 
 async def _check_risk_with_ctp(
     signal: GoldSignal, equity: float | None = None,
-) -> tuple[RiskCheckResult, tuple[TradingAdapter, BrokerSession] | None]:
+) -> tuple[RiskCheckResult, tuple[TradingAdapter, BrokerSession, int] | None]:
     """风控检查（含交易后端持仓/资金检查）"""
     from backend.gold.trading.connectors.ctp_client import CtpQueryError
     adapter = await _get_adapter()
@@ -706,11 +706,11 @@ async def _check_risk_with_ctp(
                                    current_equity=equity, initial_capital=equity)
 
     result = await asyncio.to_thread(evaluate)
-    return result, (adapter, session) if result.passed else None
+    return result, (adapter, session, account['order_revision']) if result.passed else None
 
 
 async def _execute_signal_to_ctp(store, signal: GoldSignal,
-                                 risk_binding: tuple[TradingAdapter, BrokerSession] | None) -> dict:
+                                 risk_binding: tuple[TradingAdapter, BrokerSession, int] | None) -> dict:
     """执行信号到当前交易后端"""
     try:
         from backend.gold.trading.execution.executor import LiveExecutor
@@ -719,7 +719,7 @@ async def _execute_signal_to_ctp(store, signal: GoldSignal,
 
         if risk_binding is None:
             return {"executed": False, "reason": "交易后端未通过风控核验"}
-        adapter, session = risk_binding
+        adapter, session, revision = risk_binding
         async with _adapter_lock:
             if adapter is not _adapter:
                 return {"executed": False, "reason": "柜台会话已变化，请重新核验风控"}
@@ -727,7 +727,8 @@ async def _execute_signal_to_ctp(store, signal: GoldSignal,
         om = OrderManager(store)
         sim = InternalSimAccount()
         executor = LiveExecutor(adapter, om, sim)
-        result = await asyncio.to_thread(executor.execute, signal, market_price=signal.price, broker_session=session)
+        result = await asyncio.to_thread(executor.execute, signal, market_price=signal.price,
+                                         broker_session=session, order_revision=revision)
         return {
             "executed": result["executed"],
             "reason": result.get("reason"),

@@ -57,7 +57,8 @@ class TradingAdapter(abc.ABC):
 
     @abc.abstractmethod
     def send_order(self, symbol: str, direction: SignalDirection,
-                   price: float, volume: int, *, local_order: dict, broker_session: BrokerSession) -> int:
+                   price: float, volume: int, *, local_order: dict, broker_session: BrokerSession,
+                   order_revision: int) -> int:
         """
         下单
 

@@ -36,7 +36,7 @@ def test_estimated_fill_does_not_mark_exchange_order_filled():
     estimate = SimpleNamespace(model_dump=lambda: {"price": 500, "volume": 1})
     executor = LiveExecutor(SimpleNamespace(send_order=lambda **kwargs: 42), manager,
                             SimpleNamespace(simulate_fill=lambda *args: estimate))
-    result = executor.execute(signal, 500, broker_session=((1, 4, 8), '20261211'))
+    result = executor.execute(signal, 500, broker_session=((1, 4, 8), '20261211'), order_revision=0)
     assert result["ctp_status"] == "sent"
     assert result["order"]["status"] == OrderStatus.PENDING
     assert result["sim_trade"] is None
@@ -48,7 +48,7 @@ def test_failed_request_is_not_reported_as_submitted():
     manager = OrderManager(data_store=Mock())
     sim = Mock()
     result = LiveExecutor(SimpleNamespace(send_order=lambda **kwargs: -1), manager, sim).execute(
-        signal, 500, broker_session=((1, 4, 8), '20261211'),
+        signal, 500, broker_session=((1, 4, 8), '20261211'), order_revision=0,
     )
     assert not result["executed"]
     assert result["order"]["status"] == OrderStatus.REJECTED

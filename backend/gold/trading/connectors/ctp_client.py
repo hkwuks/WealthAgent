@@ -456,6 +456,10 @@ class CtpClient:
                         "price": pOrder.LimitPrice,
                         "volume": pOrder.VolumeTotalOriginal,
                         "traded": pOrder.VolumeTraded,
+                        "offset": getattr(pOrder, 'CombOffsetFlag', ''),
+                        "front_id": getattr(pOrder, 'FrontID', None),
+                        "session_id": getattr(pOrder, 'SessionID', None),
+                        "trading_day": getattr(pOrder, 'TradingDay', None),
                         "status": _ORDER_STATUS_MAP.get(pOrder.OrderStatus, "unknown"),
                         "insert_time": f"{pOrder.InsertDate} {pOrder.InsertTime}",
                     })

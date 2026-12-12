@@ -13,6 +13,30 @@ from backend.gold.trading.connectors.ctp_client import CtpClient
 BROKER_SESSION = ((1, 4, 8), '20261211')
 
 
+def test_signal_retry_and_stale_order_snapshot_are_rejected_atomically(tmp_path):
+    from backend.core.execution_event_journal import ExecutionOrderConflict
+
+    path = str(tmp_path / 'events.db')
+    first = ExecutionEventJournal(path, 'simnow', 'account-a')
+    second = ExecutionEventJournal(path, 'simnow', 'account-a')
+    revision = first.order_revision()
+    first.register_order({'order_id': 'a', 'signal_id': 'signal-a'}, '20261211', 4, 8, '1',
+                         expected_revision=revision)
+    with pytest.raises(ExecutionOrderConflict, match='同一信号'):
+        second.register_order({'order_id': 'retry', 'signal_id': 'signal-a'}, '20261211', 4, 8, '2',
+                              expected_revision=second.order_revision())
+    with pytest.raises(ExecutionOrderConflict, match='重新核验'):
+        second.register_order({'order_id': 'b', 'signal_id': 'signal-b'}, '20261211', 4, 8, '3',
+                              expected_revision=revision)
+    first.mark_submission('a', 'failed')
+    second.register_order({'order_id': 'retry', 'signal_id': 'signal-a'}, '20261211', 4, 8, '4',
+                          expected_revision=second.order_revision())
+    second.mark_submission('retry', 'unknown')
+    with pytest.raises(ExecutionOrderConflict, match='同一信号'):
+        first.register_order({'order_id': 'again', 'signal_id': 'signal-a'}, '20261212', 4, 9, '1',
+                             expected_revision=first.order_revision())
+
+
 def active_client(send_order, ref=5):
     return SimpleNamespace(require_broker_session=lambda _: None,
                            reserve_order=lambda: ('20261211', 4, 8, ref),
@@ -199,12 +223,12 @@ def test_adapter_persists_callbacks_and_surfaces_storage_failure(tmp_path):
                  'ref': '5', 'symbol': 'au0000', 'volume': 1, 'price': 500.0}
         adapter._on_client_event(event)
         assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
-                                  local_order={'order_id': 'a'}, broker_session=BROKER_SESSION) == -1
+                                  local_order={'order_id': 'a'}, broker_session=BROKER_SESSION, order_revision=0) == -1
         await asyncio.gather(*adapter._journal_tasks)
         await asyncio.sleep(0)
         assert adapter._journal.events() == [event]
         assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
-                                  local_order={'order_id': 'a'}, broker_session=BROKER_SESSION) == 42
+                                  local_order={'order_id': 'a'}, broker_session=BROKER_SESSION, order_revision=0) == 42
 
         def fail(_):
             raise OSError('storage unavailable')
@@ -214,7 +238,7 @@ def test_adapter_persists_callbacks_and_surfaces_storage_failure(tmp_path):
         await asyncio.sleep(0)
         assert adapter._journal_failed
         assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
-                                  local_order={'order_id': 'b'}, broker_session=BROKER_SESSION) == -1
+                                  local_order={'order_id': 'b'}, broker_session=BROKER_SESSION, order_revision=1) == -1
     asyncio.run(run())
 
 
@@ -242,7 +266,7 @@ def test_overloaded_journal_blocks_submissions():
     adapter._on_client_event({'type': 'trade'})
     assert adapter._journal_failed
     assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
-                              local_order={}, broker_session=BROKER_SESSION) == -1
+                              local_order={}, broker_session=BROKER_SESSION, order_revision=0) == -1
 
 
 def test_stop_waits_for_pending_broker_events(tmp_path):
@@ -350,7 +374,7 @@ def test_local_order_is_persisted_before_broker_submission(tmp_path):
 
     adapter._client = active_client(send)
     assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
-                              local_order=order, broker_session=BROKER_SESSION) == 5
+                              local_order=order, broker_session=BROKER_SESSION, order_revision=0) == 5
     assert journal.local_orders('20261211')[0]['submission_state'] == 'request_sent'
 
 
@@ -365,7 +389,7 @@ def test_open_and_close_orders_record_execution_side(tmp_path, direction, side):
     adapter._journal_failed = False
     adapter._client = active_client(lambda *args, **kwargs: 5)
     assert adapter.send_order('au0000', direction, 500, 1,
-                              local_order={'order_id': 'local-1'}, broker_session=BROKER_SESSION) == 5
+                              local_order={'order_id': 'local-1'}, broker_session=BROKER_SESSION, order_revision=0) == 5
     assert adapter._journal.local_order('20261211', 4, 8, '5')['execution_direction'] == side
 
 
@@ -378,7 +402,7 @@ def test_registration_failure_blocks_broker_submission(tmp_path):
     sent = []
     adapter._client = active_client(lambda *args, **kwargs: sent.append(args))
     assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
-                              local_order={}, broker_session=BROKER_SESSION) == -1
+                              local_order={}, broker_session=BROKER_SESSION, order_revision=0) == -1
     assert sent == []
 
 
@@ -412,7 +436,7 @@ def test_submission_exception_is_reported_as_unknown():
     signal = GoldSignal(signal_id='s', strategy_id='a', strategy_name='test',
                         symbol='au0000', direction=SignalDirection.LONG, price=500, volume=1)
     result = LiveExecutor(SimpleNamespace(send_order=fail), OrderManager(data_store=Mock())).execute(
-        signal, broker_session=BROKER_SESSION,
+        signal, broker_session=BROKER_SESSION, order_revision=0,
     )
     assert not result['executed']
     assert result['ctp_status'] == 'unknown'
@@ -433,7 +457,7 @@ def test_interrupted_broker_submission_state_survives_restart(tmp_path, error_ty
     adapter._client = active_client(fail)
     with pytest.raises(error_type):
         adapter.send_order('au0000', SignalDirection.LONG, 500, 1,
-                           local_order={'order_id': 'local-1'}, broker_session=BROKER_SESSION)
+                           local_order={'order_id': 'local-1'}, broker_session=BROKER_SESSION, order_revision=0)
     assert ExecutionEventJournal(path, 'simnow', 'account-a').local_orders('20261211')[0]['submission_state'] == state
 
 

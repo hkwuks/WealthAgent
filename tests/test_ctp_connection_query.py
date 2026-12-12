@@ -352,6 +352,40 @@ def test_gold_risk_does_not_consume_positions_and_funds_from_different_sessions(
     checker.assert_not_called()
 
 
+def test_risk_snapshot_counts_partial_and_local_open_orders_once(tmp_path):
+    from backend.core.execution_event_journal import ExecutionEventJournal
+    from backend.gold.trading.connectors.ctp_adapter import CtpAdapter
+
+    day = '20261211'
+    session = ((1, 4, 8), day)
+    adapter = CtpAdapter.__new__(CtpAdapter)
+    adapter._journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'synthetic')
+    adapter._journal_failed = False
+    adapter._journal_tasks = set()
+    for ref in ('1', '4'):
+        adapter._journal.register_order(
+            {'order_id': ref, 'signal_id': ref, 'symbol': 'au2612', 'direction': 'long', 'price': 500, 'volume': 3},
+            day, 4, 8, ref,
+        )
+    orders = [
+        {'ref': ref, 'trading_day': day, 'front_id': 4, 'session_id': 8, 'symbol': 'au2612',
+         'price': 500, 'volume': 3, 'traded': 1, 'offset': offset, 'status': status}
+        for ref, offset, status in [
+            ('1', '0', 'part_traded'), ('2', '1', 'not_traded'), ('3', '0', 'canceled'),
+        ]
+    ]
+    adapter._client = SimpleNamespace(get_broker_query_session=lambda: session,
+                                      query_positions=AsyncMock(return_value=[]),
+                                      query_account=AsyncMock(return_value={'balance': 1000}),
+                                      query_orders=AsyncMock(return_value=orders))
+
+    _, _, account = asyncio.run(adapter.query_risk_state())
+    assert account['order_revision'] == adapter._journal.order_revision()
+    assert [(order['volume'], order['broker_reported']) for order in account['pending_open_orders']] == [
+        (2, True), (3, False),
+    ]
+
+
 @pytest.mark.parametrize('switch,passed', [(True, True), (False, True), (False, False)])
 def test_signal_dispatch_uses_the_checked_adapter_and_session(monkeypatch, switch, passed):
     from backend.api import gold_trading
@@ -359,7 +393,7 @@ def test_signal_dispatch_uses_the_checked_adapter_and_session(monkeypatch, switc
     from backend.gold.risk import order_manager
 
     signal = SimpleNamespace(signal_id="synthetic", price=500)
-    positions, account = [], {"balance": 1000}
+    positions, account = [], {"balance": 1000, "order_revision": 7}
     session = ((1, 4, 8), "20261211")
     old = SimpleNamespace(
         name="simnow", query_positions=AsyncMock(return_value=positions), query_account=AsyncMock(return_value=account),
@@ -389,7 +423,9 @@ def test_signal_dispatch_uses_the_checked_adapter_and_session(monkeypatch, switc
         dispatch.assert_not_called()
     elif passed:
         assert dispatch.call_args.args[0] is old
-        dispatch.return_value.execute.assert_called_once_with(signal, market_price=500, broker_session=session)
+        dispatch.return_value.execute.assert_called_once_with(
+            signal, market_price=500, broker_session=session, order_revision=7,
+        )
     else:
         dispatch.assert_not_called()
 

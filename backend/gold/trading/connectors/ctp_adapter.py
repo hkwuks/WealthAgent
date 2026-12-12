@@ -6,8 +6,9 @@ q 与直接使用 CtpClient 的代码完全兼容，
 """
 import asyncio
 from datetime import datetime, timezone
+from math import isfinite
 
-from backend.core.execution_event_journal import ExecutionEventJournal
+from backend.core.execution_event_journal import ExecutionEventJournal, ExecutionOrderConflict, is_final_order_status
 from backend.gold.core.config import gold_settings
 from backend.gold.trading.connectors.base import BrokerSession, BrokerSessionChanged, TradingAdapter
 from backend.gold.trading.connectors.ctp_client import CtpClient, CtpQueryError
@@ -19,6 +20,41 @@ def open_ctp_execution_journal(config: CtpConfig) -> ExecutionEventJournal:
     return ExecutionEventJournal(
         gold_settings.gold_db_path, config.mode, f"{config.broker_id}:{config.user_id}",
     )
+
+
+def _pending_open_orders(broker_orders: list[dict], local_orders: list[dict]) -> list[dict]:
+    def identity(row: dict) -> tuple:
+        return (row.get('trading_day'), row.get('front_id'), row.get('session_id'), str(row.get('ref', '')).strip())
+
+    def opening(row: dict, volume: int, *, reported: bool) -> dict:
+        price = row.get('price')
+        if not row.get('symbol') or type(price) not in (int, float) or not isfinite(price) or price <= 0:
+            raise CtpQueryError("未成交开仓委托的合约或价格无效，无法核验风控")
+        return {'symbol': row['symbol'], 'volume': volume, 'price': price, 'broker_reported': reported}
+
+    pending = []
+    seen = set()
+    for row in broker_orders:
+        seen.add(identity(row))
+        if is_final_order_status(row.get('status')) or str(row.get('offset', '')).rstrip('\0') in {'1','2','3','4','5','6'}:
+            continue
+        total, traded = row.get('volume'), row.get('traded')
+        if type(total) is not int or type(traded) is not int or not 0 <= traded <= total:
+            raise CtpQueryError("未成交开仓委托的数量无效，无法核验风控")
+        if total > traded:
+            pending.append(opening(row, total - traded, reported=True))
+
+    for row in local_orders:
+        if identity(row) in seen:
+            continue
+        order = row['local_order']
+        if order.get('direction') in {'close_long', 'close_short'}:
+            continue
+        volume = order.get('volume')
+        if type(volume) is not int or volume <= 0:
+            raise CtpQueryError("本地待确认委托的数量无效，无法核验风控")
+        pending.append(opening(order, volume, reported=False))
+    return pending
 
 
 class CtpAdapter(TradingAdapter):
@@ -106,7 +142,8 @@ class CtpAdapter(TradingAdapter):
                 raise
 
     def send_order(self, symbol: str, direction: SignalDirection,
-                   price: float, volume: int, *, local_order: dict, broker_session: BrokerSession) -> int:
+                   price: float, volume: int, *, local_order: dict, broker_session: BrokerSession,
+                   order_revision: int) -> int:
         if self._journal is None or self._journal_failed or self._journal_tasks:
             return -1
         self._client.require_broker_session(broker_session)
@@ -119,7 +156,9 @@ class CtpAdapter(TradingAdapter):
             'long' if direction in (SignalDirection.LONG, SignalDirection.CLOSE_SHORT) else 'short'
         )}
         try:
-            self._journal.register_order(local_order, day, front, session, str(ref))
+            self._journal.register_order(local_order, day, front, session, str(ref), expected_revision=order_revision)
+        except ExecutionOrderConflict:
+            raise
         except Exception:
             self._journal_failed = True
             return -1
@@ -153,24 +192,37 @@ class CtpAdapter(TradingAdapter):
     async def query_orders(self, symbol: str = "") -> list[dict]:
         return await self._client.query_orders(symbol)
 
-    async def query_risk_state(self) -> tuple[BrokerSession, list[dict], dict]:
+    async def _query_trading_snapshot(self) -> tuple[BrokerSession, list[dict], dict, list[dict]]:
         get_session = self._client.get_broker_query_session
         session = await asyncio.to_thread(get_session)
         trading_day = session[1]
         if len(trading_day) != 8 or not trading_day.isascii() or not trading_day.isdigit():
             raise CtpQueryError("无法确认柜台交易日")
 
+        orders = await self.query_orders()
         positions = await self.query_positions()
         account = await self.query_account()
         if await asyncio.to_thread(get_session) != session:
             raise CtpQueryError("查询期间柜台会话或交易日已变化，请重试")
         if not account:
             raise CtpQueryError("柜台未返回资金账户，无法进行风控")
-        return session, positions, account
+        return session, positions, account, orders
+
+    async def query_risk_state(self) -> tuple[BrokerSession, list[dict], dict]:
+        if self._journal is None or self._journal_failed:
+            raise CtpQueryError("柜台回报账本不可用，无法核验未成交委托")
+        await self._wait_for_journal_writes()
+        if self._journal_failed:
+            raise CtpQueryError("柜台回报账本不可用，无法核验未成交委托")
+        revision = await asyncio.to_thread(self._journal.order_revision)
+        session, positions, account, orders = await self._query_trading_snapshot()
+        local_orders = await asyncio.to_thread(self._journal.pending_local_orders, session[1])
+        return session, positions, {
+            **account, 'order_revision': revision, 'pending_open_orders': _pending_open_orders(orders, local_orders),
+        }
 
     async def query_trading_state(self) -> dict:
-        session, positions, account = await self.query_risk_state()
-        orders = await self.query_orders()
+        session, positions, account, orders = await self._query_trading_snapshot()
         status = self.get_status()
         if await asyncio.to_thread(self._client.get_broker_query_session) != session:
             raise CtpQueryError("查询期间柜台会话或交易日已变化，请重试")

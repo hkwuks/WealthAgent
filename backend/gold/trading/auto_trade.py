@@ -279,20 +279,20 @@ class AutoTradeEngine:
                 return
 
             # 执行到CTP
-            await self._execute(signal, current_price, adapter, session)
+            await self._execute(signal, current_price, adapter, session, account['order_revision'])
 
         except Exception as e:
             logger.error(f"[AutoTrade] 信号生成/执行失败: {e}")
 
     async def _execute(self, signal: GoldSignal, market_price: float,
-                       adapter: TradingAdapter, session: BrokerSession):
+                       adapter: TradingAdapter, session: BrokerSession, order_revision: int):
         """执行信号到CTP"""
         try:
             om = OrderManager(self.store)
             sim = InternalSimAccount()
             executor = LiveExecutor(adapter, om, sim)
             result = await asyncio.to_thread(executor.execute, signal, market_price=market_price,
-                                             broker_session=session)
+                                             broker_session=session, order_revision=order_revision)
             if result["executed"]:
                 self._risk_checker.record_signal(signal)
                 logger.info(f"[AutoTrade] 委托请求已提交: ref={result.get('ctp_ref')}")
