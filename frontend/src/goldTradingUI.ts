@@ -74,6 +74,8 @@ export class GoldTradingUI {
   private isWorking = false
   private signalTimer: ReturnType<typeof setInterval> | null = null
   private ctpTimer: ReturnType<typeof setInterval> | null = null
+  private ctpRequestId = 0
+  private ctpLoading = false
   private riskTimer: ReturnType<typeof setInterval> | null = null
 
   init(container: HTMLDivElement) {
@@ -100,7 +102,9 @@ export class GoldTradingUI {
     window.addEventListener('resize', () => this.onResize())
 
     // CTP 定时刷新
-    this.ctpTimer = setInterval(() => this.loadCtpData(), 10000)
+    this.ctpTimer = setInterval(() => {
+      if (!this.ctpLoading) this.loadCtpData()
+    }, 10000)
     this.loadCtpData()
     const savedInterval = localStorage.getItem('gold_signal_auto_interval')
     if (savedInterval) {
@@ -1436,9 +1440,17 @@ export class GoldTradingUI {
   // ===== 模拟交易（支持 SimNow/openctp 切换） =====
 
   private async loadCtpData() {
+    const requestId = ++this.ctpRequestId
+    this.ctpLoading = true
     try {
       const resp = await api.getCtpData()
-      if (!resp.success || !resp.data) return
+      if (requestId !== this.ctpRequestId) return
+      if (!resp.success || !resp.data || typeof resp.data.enabled !== 'boolean' ||
+          typeof resp.data.connected !== 'boolean' || !resp.data.account ||
+          typeof resp.data.account !== 'object' || Array.isArray(resp.data.account) ||
+          !Array.isArray(resp.data.positions) || !Array.isArray(resp.data.orders)) {
+        throw new Error('模拟交易数据不可用')
+      }
       const d = resp.data
 
       // 状态指示器
@@ -1525,7 +1537,20 @@ export class GoldTradingUI {
             '</tbody></table>'
         }
       }
-    } catch (_) { /* 静默 */ }
+    } catch (_) {
+      if (requestId !== this.ctpRequestId) return
+      const badge = document.getElementById('ctp-badge')
+      if (badge) {
+        badge.textContent = '⚠️ 查询失败，状态未知'
+        badge.className = 'ctp-badge ctp-off'
+      }
+      for (const id of ['ctp-account', 'ctp-positions', 'ctp-orders']) {
+        const element = document.getElementById(id)
+        if (element) element.textContent = '查询失败，数据不可用'
+      }
+    } finally {
+      if (requestId === this.ctpRequestId) this.ctpLoading = false
+    }
   }
 
   // ===== 风险监控面板 =====
