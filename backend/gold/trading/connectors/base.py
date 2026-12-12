@@ -87,6 +87,11 @@ class TradingAdapter(abc.ABC):
         """查询已记录的柜台回报与本地订单的匹配结果。"""
         ...
 
+    @abc.abstractmethod
+    async def recover_reconciliation(self, trading_day: str) -> dict:
+        """Obtain and persist the broker's current trading day snapshot."""
+        ...
+
     # ── 状态 ──────────────────────────────────────────────
 
     @abc.abstractmethod

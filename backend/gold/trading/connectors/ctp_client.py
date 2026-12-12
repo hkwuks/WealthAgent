@@ -13,6 +13,7 @@ import os
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
 
@@ -27,6 +28,8 @@ from backend.gold.trading.connectors.ctp_config import CtpConfig
 _THOST_OPT_LONG = "0"      # THOST_FTDC_OPT_Long
 _THOST_OPT_SHORT = "1"     # THOST_FTDC_OPT_Short
 _POSITION_DIRECTIONS = {"2": "long", "3": "short"}
+_QUERY_INTERVAL_SECONDS = 1.0
+_QUERY_TIMEOUT_SECONDS = 5.0
 _THOST_F_OPEN = "0"        # THOST_FTDC_F_Open
 _THOST_F_CLOSE = "1"       # THOST_FTDC_F_Close
 _THOST_F_CLOSETODAY = "2"  # THOST_FTDC_F_CloseToday
@@ -43,6 +46,27 @@ _ORDER_STATUS_MAP = {
     "b": "not_touched",    # 条件单未触发
     "c": "touched",        # 条件单已触发
 }
+
+
+def _order_event(order) -> dict:
+    return {
+        "type": "order_status", "ref": order.OrderRef,
+        "status": _ORDER_STATUS_MAP.get(order.OrderStatus, "unknown"),
+        "traded_volume": order.VolumeTraded, "price": order.LimitPrice,
+        "front_id": order.FrontID, "session_id": order.SessionID,
+        "trading_day": order.TradingDay, "exchange_id": order.ExchangeID,
+        "order_sys_id": order.OrderSysID, "symbol": order.InstrumentID,
+    }
+
+
+def _trade_event(trade) -> dict:
+    return {
+        "type": "trade", "ref": trade.OrderRef, "symbol": trade.InstrumentID,
+        "direction": {"0": "long", "1": "short"}.get(trade.Direction, "unknown"),
+        "volume": trade.Volume, "price": trade.Price, "trade_id": trade.TradeID,
+        "trading_day": trade.TradingDay, "exchange_id": trade.ExchangeID,
+        "order_sys_id": trade.OrderSysID,
+    }
 
 
 # ── 模块选择 ──────────────────────────────────────────────────
@@ -99,6 +123,14 @@ class CtpQueryError(RuntimeError):
 
 class CtpRequestUnavailable(CtpQueryError):
     """原生请求尚未发送，连接或会话已不可用。"""
+
+
+@dataclass
+class _SnapshotQuery:
+    request_id: int
+    kind: str
+    future: asyncio.Future
+    rows: list[dict] = field(default_factory=list)
 
 
 class CtpClient:
@@ -161,10 +193,11 @@ class CtpClient:
         self._order_result: list = []
         self._order_done: threading.Event = threading.Event()
         self._order_query_lock = asyncio.Lock()
+        self._next_query_at = 0.0
+        self._next_query_id = 2
+        self._snapshot_query: _SnapshotQuery | None = None
         self._order_request_id = 0
         self._order_query_error = None
-        self._risk_query_lock = asyncio.Lock()
-        self._risk_request_id = 1000000
         self._position_request_id = 0
         self._account_request_id = 0
         self._position_query_error = None
@@ -269,6 +302,7 @@ class CtpClient:
                     client._position_done.set()
                     client._account_done.set()
                     client._notify({"type": "td_connected", "ok": False})
+                    client._interrupt_snapshot("交易连接已断开")
                 logger.warning(f"[CTP Trader] 交易前置断开 reason={nReason}")
 
             def OnRspAuthenticate(self, pRspAuthenticate, pRspInfo, nRequestID, bIsLast):
@@ -338,19 +372,7 @@ class CtpClient:
                 ref = pOrder.OrderRef
                 status = _ORDER_STATUS_MAP.get(pOrder.OrderStatus, "unknown")
                 logger.info(f"[CTP] 订单状态 ref={ref} status={status} traded={pOrder.VolumeTraded}")
-                event = {
-                    "type": "order_status",
-                    "ref": ref,
-                    "status": status,
-                    "traded_volume": pOrder.VolumeTraded,
-                    "price": pOrder.LimitPrice,
-                    "front_id": pOrder.FrontID,
-                    "session_id": pOrder.SessionID,
-                    "trading_day": pOrder.TradingDay,
-                    "exchange_id": pOrder.ExchangeID,
-                    "order_sys_id": pOrder.OrderSysID,
-                    "symbol": pOrder.InstrumentID,
-                }
+                event = _order_event(pOrder)
                 with client._order_ref_lock:
                     if self._generation == client._generation:
                         client._notify(event)
@@ -360,18 +382,7 @@ class CtpClient:
                     return
                 ref = pTrade.OrderRef
                 logger.info(f"[CTP] 成交 ref={ref} {pTrade.InstrumentID} {pTrade.Direction} {pTrade.Volume}手 @{pTrade.Price}")
-                event = {
-                    "type": "trade",
-                    "ref": ref,
-                    "symbol": pTrade.InstrumentID,
-                    "direction": {"0": "long", "1": "short"}.get(pTrade.Direction, "unknown"),
-                    "volume": pTrade.Volume,
-                    "price": pTrade.Price,
-                    "trade_id": pTrade.TradeID,
-                    "trading_day": pTrade.TradingDay,
-                    "exchange_id": pTrade.ExchangeID,
-                    "order_sys_id": pTrade.OrderSysID,
-                }
+                event = _trade_event(pTrade)
                 with client._order_ref_lock:
                     if self._generation == client._generation:
                         client._notify(event)
@@ -426,6 +437,8 @@ class CtpClient:
             def OnRspQryOrder(self, pOrder, pRspInfo, nRequestID, bIsLast):
                 if self._generation != client._generation:
                     return
+                if client._collect_snapshot("order", pOrder, pRspInfo, nRequestID, bIsLast):
+                    return
                 if nRequestID != client._order_request_id:
                     return
                 if pRspInfo and pRspInfo.ErrorID:
@@ -443,6 +456,14 @@ class CtpClient:
                     })
                 if bIsLast:
                     client._order_done.set()
+
+            def OnRspQryTrade(self, pTrade, pRspInfo, nRequestID, bIsLast):
+                if self._generation == client._generation:
+                    client._collect_snapshot("trade", pTrade, pRspInfo, nRequestID, bIsLast)
+
+            def OnRspError(self, pRspInfo, nRequestID, bIsLast):
+                if self._generation == client._generation and pRspInfo and pRspInfo.ErrorID:
+                    client._collect_snapshot(None, None, pRspInfo, nRequestID, bIsLast)
 
             def _authenticate(self):
                 try:
@@ -574,6 +595,7 @@ class CtpClient:
             self._order_done.set()
             self._position_done.set()
             self._account_done.set()
+            self._interrupt_snapshot("交易连接已关闭")
             await asyncio.to_thread(self._release_sync)
             logger.info("[CTP] 已关闭")
 
@@ -625,7 +647,95 @@ class CtpClient:
 
     def _submit_query(self, method: str, field, request_id: int) -> int:
         with self._native_request('td', require_login=True) as api:
+            self._next_query_at = time.monotonic() + _QUERY_INTERVAL_SECONDS
             return getattr(api, method)(field, request_id)
+
+    async def _dispatch_query(self, method: str, query, request_id: int) -> int:
+        delay = self._next_query_at - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        return await asyncio.to_thread(self._submit_query, method, query, request_id)
+
+    def _allocate_query_id(self) -> int:
+        self._next_query_id += 1
+        return self._next_query_id
+
+    def _collect_snapshot(self, kind, row, info, request_id: int, last: bool) -> bool:
+        """Copy the SDK row on its callback thread before handing it off."""
+        pending = self._snapshot_query
+        if pending is None or pending.request_id != request_id:
+            return False
+        if kind is not None and kind != pending.kind:
+            return False
+        error = f"柜台补查失败（{info.ErrorID}）" if info and info.ErrorID else None
+        event = None
+        if row is not None and error is None:
+            try:
+                event = _order_event(row) if kind == "order" else _trade_event(row)
+            except (AttributeError, TypeError, ValueError):
+                error = "柜台补查返回了无法解析的回报"
+        self._loop.call_soon_threadsafe(self._receive_snapshot, request_id, event, error, last)
+        return True
+
+    def _receive_snapshot(self, request_id: int, event: dict | None, error: str | None, last: bool):
+        pending = self._snapshot_query
+        if pending is None or pending.request_id != request_id or pending.future.done():
+            return
+        if event is not None:
+            pending.rows.append(event)
+        if last or error:
+            pending.future.set_result((pending.rows, error))
+
+    def _interrupt_snapshot(self, error: str):
+        pending = self._snapshot_query
+        if pending is not None:
+            self._loop.call_soon_threadsafe(self._receive_snapshot, pending.request_id, None, error, True)
+
+    def _snapshot_session(self, trading_day: str) -> tuple:
+        with self._native_request('td', require_login=True) as api:
+            with self._order_ref_lock:
+                identity = self._generation, self._front_id, self._session_id
+            if trading_day != str(api.GetTradingDay()).strip():
+                raise CtpQueryError("柜台只支持补查当前交易日")
+            with self._order_ref_lock:
+                if (self._closing or not self._td_logged_in or
+                        identity != (self._generation, self._front_id, self._session_id)):
+                    raise CtpQueryError("补查期间交易会话已变化")
+            return identity
+
+    async def query_execution_snapshot(self, trading_day: str) -> list[dict]:
+        """Fetch the current session's full order and trade responses."""
+        async with self._order_query_lock:
+            session = await asyncio.to_thread(self._snapshot_session, trading_day)
+            orders = await self._fetch_snapshot_rows("order", "Order")
+            if await asyncio.to_thread(self._snapshot_session, trading_day) != session:
+                raise CtpQueryError("补查期间交易会话已变化")
+            trades = await self._fetch_snapshot_rows("trade", "Trade")
+            if await asyncio.to_thread(self._snapshot_session, trading_day) != session:
+                raise CtpQueryError("补查期间交易会话已变化")
+            events = orders + trades
+            if any(event["trading_day"] != trading_day for event in events):
+                raise CtpQueryError("柜台补查返回了不同交易日的回报")
+            return events
+
+    async def _fetch_snapshot_rows(self, kind: str, sdk_suffix: str) -> list[dict]:
+        query = getattr(self._td_module, f"CThostFtdcQry{sdk_suffix}Field")()
+        query.BrokerID = self._cfg.broker_id
+        query.InvestorID = self._cfg.user_id
+        pending = _SnapshotQuery(self._allocate_query_id(), kind, self._loop.create_future())
+        self._snapshot_query = pending
+        try:
+            result = await self._dispatch_query(f"ReqQry{sdk_suffix}", query, pending.request_id)
+            if result != 0:
+                raise CtpQueryError(f"柜台未接受补查请求（{result}）")
+            rows, error = await asyncio.wait_for(pending.future, _QUERY_TIMEOUT_SECONDS)
+            if error:
+                raise CtpQueryError(error)
+            return rows
+        except TimeoutError as exc:
+            raise CtpQueryError("柜台补查超时，响应不完整") from exc
+        finally:
+            self._snapshot_query = None
 
     # ── 下单 ───────────────────────────────────────────────────
 
@@ -718,20 +828,19 @@ class CtpClient:
     async def query_positions(self, symbol: str = "") -> list[dict]:
         if self._closing or not self._td_logged_in:
             raise CtpQueryError("交易柜台未登录")
-        async with self._risk_query_lock:
+        async with self._order_query_lock:
             if self._closing or not self._td_logged_in:
                 raise CtpQueryError("交易柜台未登录")
             self._position_result = []
             self._position_query_error = None
             self._position_done.clear()
-            self._risk_request_id += 1
-            self._position_request_id = self._risk_request_id
+            self._position_request_id = self._allocate_query_id()
             field = self._td_module.CThostFtdcQryInvestorPositionField()
             field.BrokerID = self._cfg.broker_id
             field.InvestorID = self._cfg.user_id
             if symbol:
                 field.InstrumentID = symbol
-            result = await asyncio.to_thread(self._submit_query, 'ReqQryInvestorPosition', field, self._position_request_id)
+            result = await self._dispatch_query('ReqQryInvestorPosition', field, self._position_request_id)
             if result != 0:
                 raise CtpQueryError(f"柜台未接受持仓查询: {result}")
             if not await asyncio.to_thread(self._position_done.wait, 5.0):
@@ -743,18 +852,17 @@ class CtpClient:
     async def query_account(self) -> dict:
         if self._closing or not self._td_logged_in:
             raise CtpQueryError("交易柜台未登录")
-        async with self._risk_query_lock:
+        async with self._order_query_lock:
             if self._closing or not self._td_logged_in:
                 raise CtpQueryError("交易柜台未登录")
             self._account_result = {}
             self._account_query_error = None
             self._account_done.clear()
-            self._risk_request_id += 1
-            self._account_request_id = self._risk_request_id
+            self._account_request_id = self._allocate_query_id()
             field = self._td_module.CThostFtdcQryTradingAccountField()
             field.BrokerID = self._cfg.broker_id
             field.InvestorID = self._cfg.user_id
-            result = await asyncio.to_thread(self._submit_query, 'ReqQryTradingAccount', field, self._account_request_id)
+            result = await self._dispatch_query('ReqQryTradingAccount', field, self._account_request_id)
             if result != 0:
                 raise CtpQueryError(f"柜台未接受资金查询: {result}")
             if not await asyncio.to_thread(self._account_done.wait, 5.0):
@@ -772,13 +880,13 @@ class CtpClient:
             self._order_result = []
             self._order_query_error = None
             self._order_done.clear()
-            self._order_request_id += 1
+            self._order_request_id = self._allocate_query_id()
             field = self._td_module.CThostFtdcQryOrderField()
             field.BrokerID = self._cfg.broker_id
             field.InvestorID = self._cfg.user_id
             if symbol:
                 field.InstrumentID = symbol
-            result = await asyncio.to_thread(self._submit_query, 'ReqQryOrder', field, self._order_request_id)
+            result = await self._dispatch_query('ReqQryOrder', field, self._order_request_id)
             if result != 0:
                 raise CtpQueryError(f"柜台未接受委托查询: {result}")
             done = await asyncio.to_thread(self._order_done.wait, 5.0)
@@ -797,6 +905,7 @@ class CtpClient:
             "td_connected": self._td_connected and not self._closing,
             "md_logged_in": self._md_logged_in and not self._closing,
             "td_logged_in": self._td_logged_in and not self._closing,
+            "trading_day": self._trading_day if self._td_logged_in and not self._closing else None,
             "symbols": self._cfg.symbols,
             "main_contract": self.get_main_contract(),
             "open_interest": dict(self._open_interest_map),

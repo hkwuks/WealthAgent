@@ -2073,6 +2073,23 @@ async def get_ctp_reconciliation(trading_day: str = Query(..., pattern=r"^\d{8}$
                                         "exchange_corrections_connected": False}}
 
 
+@router.post("/ctp/reconciliation/recover")
+async def recover_ctp_reconciliation(trading_day: str = Query(..., pattern=r"^\d{8}$")):
+    """补查当前交易日的委托与成交，并返回该次对账结果。"""
+    from backend.gold.trading.connectors.ctp_client import CtpQueryError
+
+    client = await _get_adapter()
+    if client is None:
+        raise HTTPException(status_code=503, detail="交易后端未启用")
+    try:
+        result = await client.recover_reconciliation(trading_day)
+    except CtpQueryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"success": True, "data": {"trading_day": trading_day, **result,
+                                        "recovery_complete": False,
+                                        "exchange_corrections_connected": False}}
+
+
 @router.get("/ctp/data")
 async def get_ctp_data():
     """全量数据（一次调用返回状态+持仓+资金+委托）"""

@@ -23,6 +23,9 @@ def make_client():
     client._order_ref_lock = threading.RLock()
     client._native_condition = threading.Condition(client._order_ref_lock)
     client._native_inflight = 0
+    client._next_query_at = 0.0
+    client._next_query_id = 2
+    client._snapshot_query = None
     client._next_order_ref = 6
     client._request_context = {'5': ('20261211', 4, 8)}
     client._order_done = threading.Event()
