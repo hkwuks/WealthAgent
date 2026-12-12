@@ -175,9 +175,9 @@ class GoldPositionLimitCheck(RiskCheck):
             return RiskVerdict(passed=False, level=RiskLevel.REJECT, reason="开仓价格或数量无效", check_name=self.name)
         positions = ctx.extra.get("positions", [])
         # 同品种手数
-        prefix = signal.symbol.rstrip("0123456789")
+        prefix = signal.symbol.rstrip("0123456789").casefold()
         same = [p for p in positions
-                if p.get("symbol", "").rstrip("0123456789") == prefix]
+                if p.get("symbol", "").rstrip("0123456789").casefold() == prefix]
         total = sum(p.get("volume", 0) for p in same)
         projected = total + signal.volume
         if projected > self._max_lots:
