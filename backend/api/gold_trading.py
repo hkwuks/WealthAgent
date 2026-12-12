@@ -1913,38 +1913,51 @@ async def get_gold_config():
 _adapter = None           # TradingAdapter 实例
 _adapter_lock = asyncio.Lock()
 _adapter_mode = None      # 当前已初始化的模式
+_adapter_start_error: str | None = None
 
 
 async def _get_adapter() -> Optional["TradingAdapter"]:
     """获取交易适配器（延迟初始化）"""
-    global _adapter, _adapter_mode
+    global _adapter, _adapter_mode, _adapter_start_error
 
     from backend.gold.core.config import gold_settings
-    s = gold_settings
-    if not s.ctp_enabled:
-        return None
-
-    mode = (s.trading_mode or "simnow").lower()
-    if _adapter is not None and _adapter_mode == mode:
-        return _adapter
 
     async with _adapter_lock:
-        if _adapter is not None and _adapter_mode != mode:
-            await _adapter.stop()
-            _adapter = None
+        if not gold_settings.ctp_enabled:
+            return None
+        mode = (gold_settings.trading_mode or "simnow").lower()
         if _adapter is not None:
-            return _adapter
+            if _adapter_mode == mode:
+                return _adapter
+            await _adapter.stop()
+            _adapter = _adapter_mode = None
 
         try:
             from backend.gold.trading.connectors import create_adapter
-            _adapter = create_adapter(mode)
-            await _adapter.start()
-            _adapter_mode = mode
-            logger.info(f"[交易适配器] 已创建: {mode}")
-            return _adapter
-        except Exception as e:
-            logger.error(f"[交易适配器] 创建失败: {e}")
+            candidate = create_adapter(mode)
+            await candidate.start()
+        except Exception as exc:
+            _adapter_start_error = ("模拟柜台 SDK 缺失或无法加载" if isinstance(exc, ImportError)
+                                    else "模拟柜台启动失败")
+            logger.error(f"[交易适配器] 创建失败: {mode} ({type(exc).__name__})")
             return None
+        _adapter = candidate
+        _adapter_mode = mode
+        _adapter_start_error = None
+        logger.info(f"[交易适配器] 已创建: {mode}")
+        return _adapter
+
+
+def _unavailable_ctp_status() -> dict:
+    from backend.gold.core.config import gold_settings
+
+    enabled = gold_settings.ctp_enabled
+    return {
+        "enabled": enabled,
+        "mode": (gold_settings.trading_mode or "simnow").lower(),
+        "connected": False,
+        "message": (_adapter_start_error or "模拟柜台未连接") if enabled else "模拟交易未启用",
+    }
 
 
 @router.get("/modes")
@@ -1963,23 +1976,21 @@ async def get_trading_modes():
 @router.post("/mode")
 async def set_trading_mode(mode: str = "simnow"):
     """切换交易模式（运行时切换会自动重启适配器）"""
-    global _adapter, _adapter_mode
+    global _adapter, _adapter_mode, _adapter_start_error
 
     valid_modes = ["simnow", "openctp"]
     if mode not in valid_modes:
         raise HTTPException(status_code=400, detail=f"不支持的模式: {mode}，支持: {valid_modes}")
 
-    # 更新配置中的模式
     from backend.gold.core.config import gold_settings
-    gold_settings.trading_mode = mode
 
-    # 如果已连接且模式不同，关闭旧的
-    if _adapter is not None and _adapter_mode != mode:
-        async with _adapter_lock:
-            if _adapter is not None:
-                await _adapter.stop()
-                _adapter = None
-                _adapter_mode = None
+    async with _adapter_lock:
+        if _adapter is not None and _adapter_mode != mode:
+            await _adapter.stop()
+            _adapter = _adapter_mode = None
+        if gold_settings.trading_mode != mode:
+            _adapter_start_error = None
+        gold_settings.trading_mode = mode
 
     logger.info(f"[交易] 模式已切换: {mode}")
     return {"success": True, "data": {"mode": mode}}
@@ -1990,17 +2001,7 @@ async def get_ctp_status():
     """模拟交易连接状态"""
     client = await _get_adapter()
     if client is None:
-        from backend.gold.core.config import GoldSettings
-        s = GoldSettings()
-        return {
-            "success": True,
-            "data": {
-                "enabled": s.ctp_enabled,
-                "mode": s.trading_mode,
-                "connected": False,
-                "message": "未启用或配置不完整",
-            },
-        }
+        return {"success": True, "data": _unavailable_ctp_status()}
     status = client.get_status()
     return {
         "success": True,
@@ -2139,14 +2140,10 @@ async def get_ctp_data():
     from backend.gold.trading.connectors.ctp_client import CtpQueryError
     client = await _get_adapter()
     if client is None:
-        from backend.gold.core.config import GoldSettings
-        s = GoldSettings()
         return {
             "success": True,
             "data": {
-                "enabled": s.ctp_enabled,
-                "mode": s.trading_mode,
-                "connected": False,
+                **_unavailable_ctp_status(),
                 "status": None,
                 "account": {},
                 "positions": [],

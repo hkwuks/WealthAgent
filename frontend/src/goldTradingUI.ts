@@ -1463,7 +1463,8 @@ export class GoldTradingUI {
           badge.textContent = '🟢 已连接'
           badge.className = 'ctp-badge ctp-on'
         } else {
-          badge.textContent = '🔴 已断开'
+          const message = typeof d.message === 'string' && d.message ? d.message : '已断开'
+          badge.textContent = `🔴 ${message}`
           badge.className = 'ctp-badge ctp-off'
         }
       }
@@ -1472,6 +1473,11 @@ export class GoldTradingUI {
       const sel = document.getElementById('trading-mode-select') as HTMLSelectElement
       if (sel && d.mode) {
         sel.value = d.mode
+      }
+
+      if (d.status === null) {
+        this.clearCtpData(d.enabled ? '柜台未连接，数据不可用' : '模拟交易未启用')
+        return
       }
 
       // 资金账户
@@ -1544,12 +1550,16 @@ export class GoldTradingUI {
         badge.textContent = '⚠️ 查询失败，状态未知'
         badge.className = 'ctp-badge ctp-off'
       }
-      for (const id of ['ctp-account', 'ctp-positions', 'ctp-orders']) {
-        const element = document.getElementById(id)
-        if (element) element.textContent = '查询失败，数据不可用'
-      }
+      this.clearCtpData('查询失败，数据不可用')
     } finally {
       if (requestId === this.ctpRequestId) this.ctpLoading = false
+    }
+  }
+
+  private clearCtpData(message: string) {
+    for (const id of ['ctp-account', 'ctp-positions', 'ctp-orders']) {
+      const element = document.getElementById(id)
+      if (element) element.textContent = message
     }
   }
 

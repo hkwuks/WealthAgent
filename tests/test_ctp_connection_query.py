@@ -1,6 +1,7 @@
 import asyncio
 import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -110,6 +111,99 @@ def test_orders_endpoint_returns_service_unavailable(monkeypatch):
     with pytest.raises(HTTPException) as error:
         asyncio.run(gold_trading.get_ctp_orders())
     assert error.value.status_code == 503
+
+
+@pytest.mark.parametrize('switch_first', [False, True])
+def test_mode_switch_waits_for_the_adapter_lifecycle_lock(monkeypatch, switch_first):
+    from backend.api import gold_trading
+    from backend.gold.core.config import gold_settings
+    from backend.gold.trading import connectors
+
+    monkeypatch.setattr(gold_settings, 'ctp_enabled', True)
+    monkeypatch.setattr(gold_settings, 'trading_mode', 'simnow')
+    monkeypatch.setattr(gold_trading, '_adapter', None)
+    monkeypatch.setattr(gold_trading, '_adapter_mode', None)
+    monkeypatch.setattr(gold_trading, '_adapter_start_error', None)
+    old = SimpleNamespace(name='simnow', start=AsyncMock(), stop=AsyncMock())
+    new = SimpleNamespace(name='openctp', start=AsyncMock(), stop=AsyncMock())
+    factory = Mock(side_effect={'simnow': old, 'openctp': new}.__getitem__)
+    monkeypatch.setattr(connectors, 'create_adapter', factory)
+
+    async def run():
+        lock = asyncio.Lock()
+        monkeypatch.setattr(gold_trading, '_adapter_lock', lock)
+        async with lock:
+            if switch_first:
+                switching = asyncio.create_task(gold_trading.set_trading_mode('openctp'))
+                await asyncio.sleep(0)
+                queued = asyncio.create_task(gold_trading._get_adapter())
+            else:
+                queued = asyncio.create_task(gold_trading._get_adapter())
+                await asyncio.sleep(0)
+                switching = asyncio.create_task(gold_trading.set_trading_mode('openctp'))
+            await asyncio.sleep(0)
+            acknowledged_while_locked = switching.done()
+
+        assert await queued is (new if switch_first else old)
+        assert (await switching)['data']['mode'] == 'openctp'
+        assert not acknowledged_while_locked
+        if switch_first:
+            old.start.assert_not_awaited()
+        else:
+            old.stop.assert_awaited_once()
+            assert gold_trading._adapter is None
+        assert await gold_trading._get_adapter() is new
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('error, message', [
+    (ModuleNotFoundError('private SDK path'), '模拟柜台 SDK 缺失或无法加载'),
+    (RuntimeError('private startup detail'), '模拟柜台启动失败'),
+])
+def test_startup_failure_preserves_runtime_mode_and_reports_safe_reason(monkeypatch, error, message):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api import gold_trading
+    from backend.gold.core.config import gold_settings
+    from backend.gold.trading import connectors
+
+    monkeypatch.setenv('GOLD_TRADING_MODE', 'simnow')
+    monkeypatch.setenv('GOLD_CTP_ENABLED', 'true')
+    monkeypatch.setattr(gold_settings, 'trading_mode', 'simnow')
+    monkeypatch.setattr(gold_settings, 'ctp_enabled', True)
+    monkeypatch.setattr(gold_trading, '_adapter', None)
+    monkeypatch.setattr(gold_trading, '_adapter_mode', None)
+    monkeypatch.setattr(gold_trading, '_adapter_start_error', None)
+    monkeypatch.setattr(gold_trading, '_adapter_lock', asyncio.Lock())
+    candidate = SimpleNamespace(
+        name='openctp', start=AsyncMock(side_effect=[error, error, None]), stop=AsyncMock(),
+        query_trading_state=AsyncMock(return_value={
+            'status': {'md_logged_in': True}, 'account': {'balance': 100},
+            'positions': [], 'orders': [],
+        }),
+    )
+    monkeypatch.setattr(connectors, 'create_adapter', Mock(return_value=candidate))
+    app = FastAPI()
+    app.include_router(gold_trading.router)
+
+    with TestClient(app) as http:
+        assert http.post('/gold/trading/mode', params={'mode': 'openctp'}).status_code == 200
+        data = http.get('/gold/trading/ctp/data').json()['data']
+        status = http.get('/gold/trading/ctp/status').json()['data']
+        assert gold_trading._adapter is None
+        recovered = http.get('/gold/trading/ctp/data').json()['data']
+
+    for payload in (data, status):
+        assert payload['enabled'] is True
+        assert payload['mode'] == 'openctp'
+        assert payload['connected'] is False
+        assert payload['message'] == message
+    assert data['status'] is None
+    assert recovered['mode'] == 'openctp'
+    assert recovered['connected'] is True
+    assert recovered['account'] == {'balance': 100}
+    assert 'message' not in recovered
 
 
 @pytest.mark.parametrize('change', ['session', 'day', None])
