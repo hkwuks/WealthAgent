@@ -22,12 +22,13 @@ def make_client():
     client._order_result = []
     client._order_done = threading.Event()
     client._order_query_lock = asyncio.Lock()
+    client._next_query_at = 0.0
+    client._next_query_id = 2
+    client._snapshot_query = None
     client._order_request_id = 0
     client._order_query_error = None
     client._position_done = threading.Event()
     client._account_done = threading.Event()
-    client._risk_query_lock = asyncio.Lock()
-    client._risk_request_id = 1000000
     client._position_request_id = 0
     client._account_request_id = 0
     client._td_module.CThostFtdcQryInvestorPositionField = SimpleNamespace

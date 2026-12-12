@@ -42,10 +42,12 @@ class CtpAdapter(TradingAdapter):
             if len(self._journal_tasks) >= 10000:
                 self._journal_failed = True
             else:
-                task = asyncio.create_task(self._record_event(event))
-                self._journal_tasks.add(task)
-                task.add_done_callback(self._journal_done)
+                self._track_journal_write(asyncio.create_task(self._record_event(event)))
         self._notify(msg)
+
+    def _track_journal_write(self, task: asyncio.Task):
+        self._journal_tasks.add(task)
+        task.add_done_callback(self._journal_done)
 
     async def _record_event(self, event: dict):
         async with self._journal_lock:
@@ -150,6 +152,30 @@ class CtpAdapter(TradingAdapter):
         if self._journal_failed:
             raise CtpQueryError("柜台回报记录失败，无法确认对账完整性")
         return await asyncio.to_thread(self._journal.reconciliation, trading_day)
+
+    async def recover_reconciliation(self, trading_day: str) -> dict:
+        if self._journal is None:
+            raise CtpQueryError("柜台回报记录尚未启动")
+        events = await self._client.query_execution_snapshot(trading_day)
+        if len(self._journal_tasks) >= 10000:
+            raise CtpQueryError("回报写入繁忙，请稍后重试补查")
+        write = asyncio.create_task(self._record_snapshot(events))
+        self._track_journal_write(write)
+        try:
+            inserted = await asyncio.shield(write)
+        except Exception as exc:
+            raise CtpQueryError("柜台补查结果未能写入账本") from exc
+        reconciliation = await self.query_reconciliation(trading_day)
+        return {
+            **reconciliation,
+            "broker_snapshot_complete": True,
+            "events_received": len(events),
+            "events_inserted": inserted,
+        }
+
+    async def _record_snapshot(self, events: list[dict]) -> int:
+        async with self._journal_lock:
+            return await asyncio.to_thread(self._journal.append_many, events)
 
     def get_status(self) -> dict:
         s = self._client.get_status()

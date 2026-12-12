@@ -61,20 +61,27 @@ class ExecutionEventJournal:
             conn.close()
 
     def append(self, event: dict) -> bool:
+        return bool(self.append_many([event]))
+
+    def append_many(self, events: list[dict]) -> int:
+        """Commit a complete snapshot atomically using the live event identity."""
+        with self._connect() as conn:
+            conn.executemany(
+                '''INSERT OR IGNORE INTO execution_provider_events
+                   (scope, fingerprint, event_type, trading_day, exchange_id, order_sys_id, payload)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)''',
+                (self._event_values(event) for event in events),
+            )
+            return conn.total_changes
+
+    def _event_values(self, event: dict) -> tuple:
         if event.get('type') not in {'order_status', 'order_rejected', 'trade'}:
             raise ValueError('unsupported execution event')
         payload = json.dumps(event, sort_keys=True, ensure_ascii=False,
                              separators=(',', ':'), allow_nan=False)
         fingerprint = hashlib.sha256(payload.encode('utf-8')).hexdigest()
-        with self._connect() as conn:
-            cursor = conn.execute(
-                '''INSERT OR IGNORE INTO execution_provider_events
-                   (scope, fingerprint, event_type, trading_day, exchange_id, order_sys_id, payload)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)''',
-                (self._scope, fingerprint, event['type'], event.get('trading_day'),
-                 event.get('exchange_id'), event.get('order_sys_id'), payload),
-            )
-            return cursor.rowcount == 1
+        return (self._scope, fingerprint, event['type'], event.get('trading_day'),
+                event.get('exchange_id'), event.get('order_sys_id'), payload)
 
     def events(self) -> list[dict]:
         with self._connect() as conn:
