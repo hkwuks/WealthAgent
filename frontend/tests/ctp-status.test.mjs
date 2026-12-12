@@ -17,7 +17,7 @@ const { GoldTradingUI, api } = await import(`data:text/javascript;base64,${Buffe
 
 function setup() {
   elements.clear()
-  for (const id of ['ctp-badge', 'ctp-account', 'ctp-positions', 'ctp-orders']) {
+  for (const id of ['ctp-badge', 'ctp-account', 'ctp-positions', 'ctp-orders', 'trading-mode-select']) {
     elements.set(id, {
       _text: '', _html: '', className: '',
       set textContent(value) { this._text = value; this._html = value },
@@ -32,6 +32,29 @@ function setup() {
 const success = { success: true, data: { enabled: true, connected: true,
   account: { balance: 500, available: 400, margin: 100, pnl: 0 },
   positions: [{ symbol: 'au', direction: 'long', volume: 1, pnl: 0 }], orders: [] } }
+
+test('an unavailable adapter keeps the selected mode and explains why data is missing', async () => {
+  const ui = setup()
+  api.getCtpData = async () => success
+  await ui.loadCtpData()
+
+  api.getCtpData = async () => ({ success: true, data: { enabled: true, connected: false,
+    mode: 'openctp', status: null, message: '模拟柜台 SDK 缺失或无法加载',
+    account: {}, positions: [], orders: [] } })
+  await ui.loadCtpData()
+
+  assert.equal(elements.get('trading-mode-select').value, 'openctp')
+  assert.match(elements.get('ctp-badge').textContent, /SDK 缺失/)
+  for (const id of ['ctp-account', 'ctp-positions', 'ctp-orders']) {
+    assert.match(elements.get(id).textContent, /数据不可用/)
+    assert.doesNotMatch(elements.get(id).innerHTML, /500|无持仓|无委托记录/)
+  }
+
+  api.getCtpData = async () => ({ ...success, data: { ...success.data, mode: 'openctp' } })
+  await ui.loadCtpData()
+  assert.match(elements.get('ctp-badge').textContent, /已连接/)
+  assert.match(elements.get('ctp-account').innerHTML, /500/)
+})
 
 test('failed and invalid responses clear old data and a later success recovers', async () => {
   const ui = setup()
