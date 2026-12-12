@@ -10,10 +10,12 @@ from math import isfinite
 
 from backend.core.execution_event_journal import ExecutionEventJournal, ExecutionOrderConflict, is_final_order_status
 from backend.gold.core.config import gold_settings
-from backend.gold.trading.connectors.base import BrokerSession, BrokerSessionChanged, TradingAdapter
-from backend.gold.trading.connectors.ctp_client import CtpClient, CtpQueryError
+from backend.gold.trading.connectors.base import (
+    BrokerSession, BrokerSessionChanged, ExecutionQuote, ExecutionQuoteUnavailable, TradingAdapter,
+)
+from backend.gold.trading.connectors.ctp_client import CtpClient, CtpQueryError, is_gold_month_contract
 from backend.gold.trading.connectors.ctp_config import CtpConfig
-from backend.gold.core.models import GoldTickData, SignalDirection
+from backend.gold.core.models import GoldSignal, GoldTickData, SignalDirection
 
 
 def open_ctp_execution_journal(config: CtpConfig) -> ExecutionEventJournal:
@@ -143,10 +145,12 @@ class CtpAdapter(TradingAdapter):
 
     def send_order(self, symbol: str, direction: SignalDirection,
                    price: float, volume: int, *, local_order: dict, broker_session: BrokerSession,
-                   order_revision: int) -> int:
+                   order_revision: int, quote: ExecutionQuote | None = None) -> int:
         if self._journal is None or self._journal_failed or self._journal_tasks:
             return -1
         self._client.require_broker_session(broker_session)
+        if quote is not None:
+            self._client.require_execution_quote(quote, symbol, price, broker_session[1])
         identity = self._client.reserve_order()
         (_, front_id, session_id), trading_day = broker_session
         if identity is None or identity[:3] != (trading_day, front_id, session_id):
@@ -164,10 +168,11 @@ class CtpAdapter(TradingAdapter):
             return -1
         try:
             result = self._client.send_order(symbol, direction, price, volume, ref,
-                                             broker_session=broker_session)
+                                             broker_session=broker_session, quote=quote)
         except Exception as exc:
             try:
-                state = 'failed' if isinstance(exc, BrokerSessionChanged) else 'unknown'
+                refused = isinstance(exc, (BrokerSessionChanged, ExecutionQuoteUnavailable))
+                state = 'failed' if refused else 'unknown'
                 self._journal.mark_submission(local_order['order_id'], state)
             except Exception:
                 self._journal_failed = True
@@ -220,6 +225,36 @@ class CtpAdapter(TradingAdapter):
         return session, positions, {
             **account, 'order_revision': revision, 'pending_open_orders': _pending_open_orders(orders, local_orders),
         }
+
+    def resolve_execution_signal(self, signal: GoldSignal, positions: list[dict],
+                                 trading_day: str) -> tuple[GoldSignal, ExecutionQuote | None]:
+        if signal.symbol.strip().casefold() != "au0":
+            return signal, None
+
+        if signal.direction in (SignalDirection.CLOSE_LONG, SignalDirection.CLOSE_SHORT):
+            side = "long" if signal.direction == SignalDirection.CLOSE_LONG else "short"
+            holdings: dict[str, int] = {}
+            for position in positions:
+                symbol, volume = position.get("symbol"), position.get("volume")
+                if (position.get("direction") == side and is_gold_month_contract(symbol)
+                        and type(volume) is int and volume > 0):
+                    key = symbol.casefold()
+                    holdings[key] = holdings.get(key, 0) + volume
+            if len(holdings) != 1:
+                raise ExecutionQuoteUnavailable("AU0 平仓需要唯一匹配的月份持仓，请指定实际合约")
+            contract, held = next(iter(holdings.items()))
+            if not 0 < signal.volume <= held:
+                raise ExecutionQuoteUnavailable("实际月份合约的持仓手数不足，无法平仓")
+        else:
+            contract = self.get_main_contract()
+            if not is_gold_month_contract(contract):
+                raise ExecutionQuoteUnavailable("尚未识别有效的黄金主力月份合约")
+
+        quote = self._client.get_execution_quote(contract, trading_day)
+        prepared = signal.model_copy(update={
+            "symbol": quote.symbol, "price": quote.price, "stop_loss": None, "take_profit": None,
+        })
+        return prepared, quote
 
     async def query_trading_state(self) -> dict:
         session, positions, account, orders = await self._query_trading_snapshot()

@@ -11,9 +11,10 @@
 
 import abc
 import asyncio
+from dataclasses import dataclass
 from typing import Callable, Optional
 
-from backend.gold.core.models import GoldTickData, SignalDirection
+from backend.gold.core.models import GoldSignal, GoldTickData, SignalDirection
 
 
 BrokerSession = tuple[tuple[int, int, int], str]
@@ -21,6 +22,19 @@ BrokerSession = tuple[tuple[int, int, int], str]
 
 class BrokerSessionChanged(RuntimeError):
     """The session checked by risk controls is no longer available."""
+
+
+class ExecutionQuoteUnavailable(RuntimeError):
+    """An executable contract or current quote could not be confirmed."""
+
+
+@dataclass(frozen=True)
+class ExecutionQuote:
+    symbol: str
+    price: float
+    trading_day: str
+    deadline: float
+    feed: tuple[int, int]
 
 
 class TradingAdapter(abc.ABC):
@@ -58,7 +72,7 @@ class TradingAdapter(abc.ABC):
     @abc.abstractmethod
     def send_order(self, symbol: str, direction: SignalDirection,
                    price: float, volume: int, *, local_order: dict, broker_session: BrokerSession,
-                   order_revision: int) -> int:
+                   order_revision: int, quote: ExecutionQuote | None = None) -> int:
         """
         下单
 
@@ -93,6 +107,12 @@ class TradingAdapter(abc.ABC):
     @abc.abstractmethod
     async def query_risk_state(self) -> tuple[BrokerSession, list[dict], dict]:
         """查询同一柜台会话的持仓和资金，并返回会话标识。"""
+        ...
+
+    @abc.abstractmethod
+    def resolve_execution_signal(self, signal: GoldSignal, positions: list[dict],
+                                 trading_day: str) -> tuple[GoldSignal, ExecutionQuote | None]:
+        """Resolve a signal to the instrument and price used by risk and submission."""
         ...
 
     @abc.abstractmethod

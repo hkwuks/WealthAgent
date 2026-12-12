@@ -366,7 +366,7 @@ def test_local_order_is_persisted_before_broker_submission(tmp_path):
     order = {'order_id': 'local-1', 'symbol': 'au0000'}
     persisted = {**order, 'execution_direction': 'long'}
 
-    def send(*args, broker_session):
+    def send(*args, broker_session, quote):
         assert broker_session == BROKER_SESSION
         assert journal.local_order('20261211', 4, 8, '5') == persisted
         assert journal.local_orders('20261211')[0]['submission_state'] == 'prepared'

@@ -13,7 +13,9 @@ from backend.gold.core.models import (
     GoldSignal, GoldOrder, GoldTrade, OrderStatus,
 )
 from backend.gold.risk.order_manager import OrderManager
-from backend.gold.trading.connectors.base import BrokerSession, BrokerSessionChanged, TradingAdapter
+from backend.gold.trading.connectors.base import (
+    BrokerSession, BrokerSessionChanged, ExecutionQuote, ExecutionQuoteUnavailable, TradingAdapter,
+)
 from backend.gold.trading.execution.sim_account import InternalSimAccount
 from loguru import logger
 
@@ -29,7 +31,7 @@ class LiveExecutor:
         self.sim = sim_account or InternalSimAccount()
 
     def execute(self, signal: GoldSignal, market_price: float = 0, *, broker_session: BrokerSession,
-                order_revision: int) -> dict:
+                order_revision: int, quote: ExecutionQuote | None = None) -> dict:
         """
         执行信号
 
@@ -63,8 +65,9 @@ class LiveExecutor:
                 local_order=order.model_dump(mode="json"),
                 broker_session=broker_session,
                 order_revision=order_revision,
+                quote=quote,
             )
-        except (BrokerSessionChanged, ExecutionOrderConflict) as exc:
+        except (BrokerSessionChanged, ExecutionOrderConflict, ExecutionQuoteUnavailable) as exc:
             order.status = OrderStatus.REJECTED
             return {"order": order.model_dump(), "executed": False, "reason": str(exc), "ctp_status": "failed"}
         except Exception:

@@ -10,17 +10,21 @@ CTP 客户端 — 封装 CTP 行情/交易 API，桥接到 asyncio
 """
 import asyncio
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, time as wall_time, timedelta, timezone
+from math import isfinite
 from typing import Callable, Optional
 
 from loguru import logger
 
 from backend.gold.core.models import GoldTickData, SignalDirection, OrderStatus
-from backend.gold.trading.connectors.base import BrokerSession, BrokerSessionChanged
+from backend.gold.trading.connectors.base import (
+    BrokerSession, BrokerSessionChanged, ExecutionQuote, ExecutionQuoteUnavailable,
+)
 from backend.gold.trading.connectors.ctp_config import CtpConfig
 from backend.gold.trading.connectors.ctp_settlement import settlement_fragment, settlement_receipt
 
@@ -32,9 +36,16 @@ _THOST_OPT_SHORT = "1"     # THOST_FTDC_OPT_Short
 _POSITION_DIRECTIONS = {"2": "long", "3": "short"}
 _QUERY_INTERVAL_SECONDS = 1.0
 _QUERY_TIMEOUT_SECONDS = 5.0
+_EXECUTION_QUOTE_SECONDS = 15
+_SHANGHAI_TIME = timezone(timedelta(hours=8))
+_GOLD_MONTH = re.compile(r"au[0-9]{2}(?:0[1-9]|1[0-2])", re.IGNORECASE | re.ASCII)
 _THOST_F_OPEN = "0"        # THOST_FTDC_F_Open
 _THOST_F_CLOSE = "1"       # THOST_FTDC_F_Close
 _THOST_F_CLOSETODAY = "2"  # THOST_FTDC_F_CloseToday
+
+
+def is_gold_month_contract(symbol: str) -> bool:
+    return isinstance(symbol, str) and _GOLD_MONTH.fullmatch(symbol) is not None
 
 # 订单状态映射
 _ORDER_STATUS_MAP = {
@@ -176,6 +187,8 @@ class CtpClient:
         self._md_connected = False
         self._td_connected = False
         self._md_logged_in = False
+        self._market_epoch = 0
+        self._execution_quotes: dict[str, ExecutionQuote] = {}
         self._td_logged_in = False
         self._front_id = 0
         self._session_id = 0
@@ -243,6 +256,7 @@ class CtpClient:
                         return
                     client._md_connected = False
                     client._md_logged_in = False
+                    client._market_epoch += 1
                     client._notify({"type": "md_connected", "ok": False})
                 logger.warning(f"[CTP Md] 行情前置断开 reason={nReason}")
 
@@ -267,6 +281,8 @@ class CtpClient:
                     last_volume=pData.Volume,
                     open_interest=pData.OpenInterest,
                 )
+                client._record_execution_quote(tick, getattr(pData, "TradingDay", ""),
+                                               getattr(pData, "UpdateTime", ""), self._generation)
                 client._on_tick(tick)
 
         return CtpMdSpi
@@ -515,11 +531,49 @@ class CtpClient:
     def _update_open_interest(self, symbol: str, oi: float):
         if oi > 0:
             old_main = self._main_contract
-            self._open_interest_map[symbol] = max(self._open_interest_map.get(symbol, 0), oi)
+            self._open_interest_map[symbol] = oi
             new_main = max(self._open_interest_map, key=self._open_interest_map.get)
             if new_main != old_main and old_main:
                 logger.info(f"[CTP] 主力合约切换: {old_main} → {new_main} (OI: {self._open_interest_map})")
             self._main_contract = new_main
+
+    def _record_execution_quote(self, tick: GoldTickData, trading_day: str, update_time: str,
+                                generation: int) -> None:
+        if not is_gold_month_contract(tick.symbol) or not isfinite(tick.last_price) or tick.last_price <= 0:
+            return
+        try:
+            changed = wall_time.fromisoformat(update_time)
+        except (TypeError, ValueError):
+            return
+        now = datetime.now(_SHANGHAI_TIME)
+        delta = (now.hour - changed.hour) * 3600 + (now.minute - changed.minute) * 60 + now.second - changed.second
+        age = (delta + 43200) % 86400 - 43200
+        if (not -1 <= age < _EXECUTION_QUOTE_SECONDS or not isinstance(trading_day, str)
+                or not re.fullmatch(r"[0-9]{8}", trading_day)):
+            return
+        with self._order_ref_lock:
+            if generation != self._generation or not self._md_logged_in or self._closing:
+                return
+            deadline = time.monotonic() + _EXECUTION_QUOTE_SECONDS - max(age, 0)
+            self._execution_quotes[tick.symbol.casefold()] = ExecutionQuote(
+                tick.symbol, tick.last_price, trading_day, deadline, (generation, self._market_epoch),
+            )
+
+    def get_execution_quote(self, symbol: str, trading_day: str) -> ExecutionQuote:
+        with self._order_ref_lock:
+            quote = self._execution_quotes.get(symbol.casefold())
+        if quote is None:
+            raise ExecutionQuoteUnavailable("没有可核验的月份合约报价")
+        self.require_execution_quote(quote, symbol, quote.price, trading_day)
+        return quote
+
+    def require_execution_quote(self, quote: ExecutionQuote, symbol: str, price: float,
+                                trading_day: str) -> None:
+        with self._order_ref_lock:
+            if (self._closing or not self._md_logged_in or quote.feed != (self._generation, self._market_epoch)
+                    or quote.trading_day != trading_day or time.monotonic() >= quote.deadline
+                    or quote.symbol.casefold() != symbol.casefold() or quote.price != price):
+                raise ExecutionQuoteUnavailable("月份合约报价已失效，请重新生成委托")
 
     # ── 生命周期 ──────────────────────────────────────────────
 
@@ -813,7 +867,9 @@ class CtpClient:
 
     def send_order(self, symbol: str, direction: SignalDirection,
                    price: float, volume: int,
-                   order_ref: int, *, broker_session: BrokerSession) -> int:
+                   order_ref: int, *, broker_session: BrokerSession, quote: ExecutionQuote | None = None) -> int:
+        if symbol.strip().casefold() == "au0":
+            raise ExecutionQuoteUnavailable("AU0 必须先解析为带有效报价的月份合约")
         if self._closing or not self._td_logged_in:
             raise BrokerSessionChanged("柜台会话已变化，请重新核验风控")
         ref = order_ref
@@ -852,6 +908,8 @@ class CtpClient:
             with self._native_request('td', require_login=True, expected_session=expected_session, ref=ref,
                                       expected_generation=generation) as api:
                 self.require_broker_session(broker_session)
+                if quote is not None:
+                    self.require_execution_quote(quote, symbol, price, trading_day)
                 result = api.ReqOrderInsert(field, ref)
                 with self._order_ref_lock:
                     if (self._closing or not self._td_logged_in or expected_session !=
