@@ -69,6 +69,7 @@ def test_recovery_deduplicates_push_and_query_and_restores_matched_trade(tmp_pat
         )
         result = await adapter.recover_reconciliation(DAY)
         assert result['broker_snapshot_complete'] is True
+        assert result['coverage']['broker_snapshot']['events_received'] == 2
         assert len(set(request_ids)) == 2
         assert [row['status'] for row in result['trades']] == ['matched']
         assert len(adapter._journal.events()) == 2
@@ -111,6 +112,7 @@ def test_recovery_does_not_commit_an_incomplete_snapshot(tmp_path, monkeypatch, 
         with pytest.raises(CtpQueryError):
             await adapter.recover_reconciliation(DAY)
         assert adapter._journal.events() == []
+        assert adapter._journal.reconciliation_history(30) == []
 
     asyncio.run(run())
 
@@ -170,14 +172,14 @@ def test_cancelled_recovery_does_not_abort_a_snapshot_already_writing(tmp_path):
 
         adapter._client = SimpleNamespace(query_execution_snapshot=snapshot)
         entered, release = threading.Event(), threading.Event()
-        append_many = journal.append_many
+        record_snapshot = journal.record_broker_snapshot
 
-        def write(batch):
+        def write(day, started_at, batch):
             entered.set()
             assert release.wait(3)
-            return append_many(batch)
+            return record_snapshot(day, started_at, batch)
 
-        journal.append_many = write
+        journal.record_broker_snapshot = write
         request = asyncio.create_task(adapter.recover_reconciliation(DAY))
         try:
             assert await asyncio.to_thread(entered.wait, 2)
@@ -186,9 +188,10 @@ def test_cancelled_recovery_does_not_abort_a_snapshot_already_writing(tmp_path):
                 await request
         finally:
             release.set()
-        await adapter.query_reconciliation(DAY)
+        result = await adapter.query_reconciliation(DAY)
         assert journal.events() == events
         assert not adapter._journal_failed
+        assert result['coverage']['broker_snapshot']['events_received'] == 2
 
     asyncio.run(run())
 
