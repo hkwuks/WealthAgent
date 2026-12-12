@@ -1,4 +1,7 @@
+import asyncio
 from datetime import date
+
+import pytest
 
 from backend.core.risk import RiskPipeline
 from backend.core.signal import Direction, Signal
@@ -17,6 +20,183 @@ class TwoDayStrategy(Strategy):
             if self.days == 2:
                 self.ctx.emit(Signal(id="", strategy="test", symbol="B", direction=Direction.LONG,
                                      price=point.nav, volume=10, confidence=1))
+
+
+def test_fifo_fees_follow_confirmed_lots_and_reserved_shares(monkeypatch):
+    from backend.core import FundNavPoint, T1ExecutionEngine
+    from backend.fund_quant.adapter import FundCostModelAdapter
+    from backend.fund_quant.data import storage
+
+    monkeypatch.setattr(storage, "get_fund_meta", lambda _: {"fund_type": "stock"})
+    executor = T1ExecutionEngine(
+        confirmation_delays={"A": {"subscription_confirm_days": 1, "redemption_confirm_days": 1}},
+        cost_model=FundCostModelAdapter(),
+    )
+    executor.set_capital(10_000)
+
+    def order(name, direction, volume, submitted):
+        executor.submit(Signal(name, "test", "A", direction, 1, volume, extra={"submit_date": submitted}))
+
+    def mark(day):
+        return executor.on_bar(FundNavPoint("A", date.fromisoformat(day), 1))
+
+    order("old", Direction.LONG, 1000, "2025-01-01")
+    mark("2025-01-02")
+    mark("2025-01-03")
+    order("recent", Direction.LONG, 1000, "2025-01-31")
+    mark("2025-02-03")
+    mark("2025-02-04")
+    order("redeem-one", Direction.CLOSE_LONG, 1100, "2025-02-05")
+    order("redeem-two", Direction.CLOSE_LONG, 900, "2025-02-05")
+    assert not mark("2025-02-06")
+    fills = mark("2025-02-07")
+    assert [fill.commission for fill in fills] == pytest.approx([6.5, 13.5])
+    oldest, newest = executor.get_trade_log()[-2:]
+    assert [lot["holding_days"] for lot in oldest["redemption_lots"]] == [34, 2]
+    assert newest["redemption_lots"] == [{"confirmed_date": "2025-02-04", "volume": 900, "holding_days": 2}]
+    assert not executor.positions()
+
+
+def test_paper_nav_replay_keeps_historical_fee_schedule(tmp_path, monkeypatch):
+    from backend.core import Fill
+    from backend.fund_quant.adapter import FundCostModelAdapter
+    from backend.fund_quant.backtest.cost_model import FundCostModel
+    from backend.fund_quant.core.models import CostModelConfig
+    from backend.fund_quant.data import storage
+
+    class BuyA(Strategy):
+        def on_data(self, bar):
+            if bar.date == date(2025, 1, 2) and bar.fund_code == "A":
+                self.ctx.emit(Signal("buy", "test", "A", Direction.LONG, bar.nav, 100))
+
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: BuyA))
+    monkeypatch.setattr(storage, "get_fund_meta", lambda _: {"fund_type": "stock", "subscription_fee_tiers_json": "0.99"})
+    fees = CostModelConfig(subscription_fee_tiers={"stock": [("2024-01-01", .01), ("2025-01-05", .02)]})
+    engine = FundPaperEngine(str(tmp_path))
+    engine.set_risk_pipeline(RiskPipeline())
+    adapter = FundCostModelAdapter(FundCostModel(fees))
+    engine.set_cost_model(adapter)
+    probe = Signal("probe", "test", "A", Direction.LONG, 1, 100)
+    assert adapter.calc(probe, Fill("probe", 1, 100)) == pytest.approx(9.9)
+    session = engine.start("test", ["A", "B"], 1000)
+    days = ["2025-01-02", "2025-01-03", "2025-01-06"]
+    nav = {code: [{"date": day, "nav": 1} for day in days] for code in ("A", "B")}
+    for day in days:
+        original = engine.daily_run(session.session_id, nav, date.fromisoformat(day))
+    assert original.trade_log[0]["fee"] == pytest.approx(.10)
+    assert original.execution_state["fund_lots"]["A"][0]["confirmed_date"] == "2025-01-03"
+    assert original.nav_audit_from() == "2025-01-02"
+
+    restarted = FundPaperEngine(str(tmp_path))
+    restarted.set_risk_pipeline(RiskPipeline())
+    restarted.set_cost_model(FundCostModelAdapter(FundCostModel(CostModelConfig(
+        subscription_fee_tiers={"stock": .04},
+    ))))
+    nav["B"][-1]["nav"] = 1.1
+    replayed = restarted.daily_run(session.session_id, nav, date.fromisoformat(days[-1]))
+    assert replayed.trade_log == original.trade_log
+    assert replayed.cash == original.cash
+    assert replayed.nav_corrections[0]["changes"] == [
+        {"date": "2025-01-06", "symbol": "B", "previous": 1, "revised": 1.1},
+    ]
+
+    replayed.nav_fee_inputs = {}
+    replayed.execution_state.pop("fund_lots")
+    restarted._save_session(replayed)
+    nav["A"][1]["nav"] = 2
+    for rows in nav.values():
+        rows.append({"date": "2025-01-07", "nav": 1})
+    legacy = restarted.daily_run(session.session_id, nav, date(2025, 1, 7))
+    assert legacy.trade_log == original.trade_log
+    assert legacy.nav_audit_from() == "2025-01-07"
+    assert legacy.execution_state["fund_lots"]["A"] == [
+        {"confirmed_date": "2025-01-03", "price": 1, "volume": 100},
+    ]
+
+
+def test_paper_api_advances_partial_nav_and_replays_late_prices(tmp_path, monkeypatch):
+    from backend.api import fund_quant
+    from backend.fund_quant.data import storage
+
+    class BuyBoth(Strategy):
+        def on_data(self, bar):
+            if bar.date in (date(2025, 1, 2), date(2025, 1, 6)):
+                self.ctx.emit(Signal(f"buy-{bar.fund_code}-{bar.date}", "test", bar.fund_code,
+                                     Direction.LONG, bar.nav, 1))
+
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: BuyBoth))
+    monkeypatch.setattr(storage, "get_fund_meta", lambda _: None)
+    engine = FundPaperEngine(str(tmp_path))
+    engine.set_risk_pipeline(RiskPipeline())
+    monkeypatch.setattr(fund_quant, "fund_paper_engine", engine)
+    session = engine.start("test", ["A", "B"], 1000, confirmation_delays={
+        "A": {"subscription_confirm_days": 1},
+        "B": {"subscription_confirm_days": 0},
+    })
+    session.created_at = "2025-01-02T00:00:00"
+    engine._save_session(session)
+    nav = {
+        "A": [{"date": day, "nav": 10} for day in ("2025-01-02", "2025-01-03", "2025-01-06", "2025-01-08")],
+        "B": [{"date": day, "nav": 10} for day in ("2025-01-02", "2025-01-08")],
+    }
+    monkeypatch.setattr(storage, "get_nav_history", lambda code: nav[code])
+    req = fund_quant.PaperTradeRunRequest(paper_trade_id=session.session_id)
+
+    def step():
+        return asyncio.run(fund_quant.paper_trade_run(req))["data"]
+
+    step()
+    step()
+    assert "等待其余基金净值" in step()["message"]
+    partial = engine.get_status(session.session_id)
+    assert partial.equity_curve[-1]["missing_nav"] == ["B"]
+    assert [(row["symbol"], row["date"]) for row in partial.trade_log] == [("A", "2025-01-06")]
+    assert not partial.last_decisions
+    step()
+    nav["B"].extend([{"date": "2025-01-03", "nav": 11}, {"date": "2025-01-06", "nav": 12}])
+    assert "更正" in step()["message"]
+    corrected = engine.get_status(session.session_id)
+    assert [(row["symbol"], row["date"]) for row in corrected.trade_log] == [
+        ("B", "2025-01-03"), ("A", "2025-01-06"), ("B", "2025-01-08"),
+    ]
+    assert corrected.equity_curve[-2]["missing_nav"] == []
+    assert corrected.nav_corrections[0]["previous"]["trade_log"][0]["date"] == "2025-01-06"
+    assert corrected.nav_corrections[0]["affected_from"] == "2025-01-03"
+    assert corrected.nav_corrections[0]["changes"][0]["previous"] is None
+    step()
+    assert len(engine.get_status(session.session_id).nav_corrections) == 1
+
+
+def test_paper_api_freezes_parameters_and_uses_them_in_strategy(tmp_path, monkeypatch):
+    from backend.api import fund_quant
+    from backend.fund_quant.data import storage
+
+    class ConfigureBuy(Strategy):
+        default_params = {"shares": 1, "enabled": True}
+        def on_data(self, bar):
+            if self.params["enabled"]:
+                self.ctx.emit(Signal("buy", "test", bar.fund_code, Direction.LONG, bar.nav, self.params["shares"]))
+
+    async def load_funds(codes, *, require_managed=False):
+        return []
+
+    monkeypatch.setattr(fund_quant, "_load_nav_backtest_funds", load_funds)
+    monkeypatch.setattr(fund_quant, "validate_strategy_funds", lambda *_: [])
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: ConfigureBuy))
+    monkeypatch.setattr(storage, "get_fund_meta", lambda _: None)
+    engine = FundPaperEngine(str(tmp_path))
+    engine.set_risk_pipeline(RiskPipeline())
+    monkeypatch.setattr(fund_quant, "fund_paper_engine", engine)
+    req = fund_quant.PaperTradeStartRequest.model_validate({
+        "strategy_name": "test", "fund_codes": ["A"], "params": {"shares": 7},
+    })
+    session_id = asyncio.run(fund_quant.paper_trade_start(req))["data"]["paper_trade_id"]
+    req.params["shares"] = 10
+    nav = {"A": [{"date": "2025-01-02", "nav": 10}]}
+    engine.daily_run(session_id, nav, date(2025, 1, 2))
+    status = asyncio.run(fund_quant.paper_trade_status(session_id))["data"]
+    assert status["params"] == {"shares": 7, "enabled": True}
+    assert status["pending_orders"][0]["signal"]["volume"] == 7
 
 
 def test_restarts_preserve_strategy_and_execute_pending_on_correct_fund(tmp_path, monkeypatch):

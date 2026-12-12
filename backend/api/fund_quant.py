@@ -7,7 +7,7 @@ from datetime import date, datetime
 from typing import Optional, List, Any
 import numpy as np
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from loguru import logger
 
 from .factor_research import router as factor_research_router
@@ -2168,6 +2168,7 @@ class PaperTradeStartRequest(BaseModel):
     strategy_name: str
     fund_codes: List[str]
     initial_capital: float = 100000.0
+    params: dict = Field(default_factory=dict)
 
 class PaperTradeRunRequest(BaseModel):
     paper_trade_id: str
@@ -2186,13 +2187,14 @@ async def paper_trade_start(req: PaperTradeStartRequest):
             "message": "持仓基金不符合当前模拟策略", "issues": issues,
         })
     try:
-        StrategyRegistry.get(req.strategy_name)
+        strategy_cls = StrategyRegistry.get(req.strategy_name)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"策略 {req.strategy_name} 未注册") from exc
     try:
         session = await asyncio.to_thread(
             fund_paper_engine.start, strategy_name=req.strategy_name,
             symbols=req.fund_codes, initial_capital=req.initial_capital,
+            params={**strategy_cls.default_params, **req.params},
             confirmation_delays=_fund_execution_delays(funds),
         )
     except ValueError as exc:
@@ -2226,11 +2228,10 @@ async def paper_trade_run(req: PaperTradeRunRequest):
     histories = await asyncio.gather(*(asyncio.to_thread(get_nav_history, code) for code in session.symbols))
     nav_data = {code: rows for code, rows in zip(session.symbols, histories) if rows}
 
-    dates = [set(row["date"] for row in nav_data.get(code, []) if row.get("date") and row.get("nav"))
-             for code in session.symbols]
-    common = set.intersection(*dates) if dates else set()
+    dates = await asyncio.to_thread(fund_paper_engine._nav_by_day, session.symbols, nav_data)
     start = session.last_run_date or session.created_at[:10]
-    candidates = sorted(day for day in common if day <= date.today().isoformat() and
+    today = date.today().isoformat()
+    candidates = sorted(day for day in dates if day <= today and
                         (day > start if session.last_run_date else day >= start))
     run_day = candidates[0] if candidates else session.last_run_date
     updated = session
@@ -2245,7 +2246,8 @@ async def paper_trade_run(req: PaperTradeRunRequest):
     if updated and len(updated.nav_corrections) > len(session.nav_corrections):
         message = "净值已更正并重算，原账本已保留"
     elif updated and updated.last_run_date != session.last_run_date:
-        message = "已运行"
+        message = ("已有委托已处理，等待其余基金净值生成信号"
+                   if updated.equity_curve[-1].get("missing_nav") else "已运行")
     return {
         "success": True,
         "data": {
@@ -2291,7 +2293,8 @@ async def paper_trade_status(paper_trade_id: str):
         "status": session.status,
         "last_run_date": session.last_run_date,
         "created_at": session.created_at,
-        "nav_audit_from": min(session.nav_observations, default=None),
+        "params": session.params,
+        "nav_audit_from": session.nav_audit_from(),
         "nav_corrections": [{key: entry[key] for key in ("recorded_at", "affected_from", "changes")}
                             for entry in session.nav_corrections],
     }}

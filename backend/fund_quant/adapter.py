@@ -2037,31 +2037,61 @@ class AuroraRatingEnhancedSelection(_AuroraSelectionAdapter):
 class FundCostModelAdapter(CostModel):
     """Adapt FundCostModel to core.CostModel interface — 薄适配层，逻辑复用 backtest.cost_model"""
 
-    def __init__(self, fund_cost_model=None):
-        from .backtest.cost_model import FundCostModel as _Base
-        self._model = fund_cost_model or _Base()
+    def __init__(self, fund_cost_model=None, *, fee_inputs: dict | None = None):
+        from .backtest.cost_model import FundCostModel
+        self._model = fund_cost_model or FundCostModel()
+        self._fee_inputs = fee_inputs
 
-    def calc(self, signal: Signal, fill: Fill) -> float:
+    @staticmethod
+    def _product_fee_inputs(symbol: str) -> dict:
         from .data.storage import get_fund_meta
         from .core.models import FEE_TIER_COMPAT
-        fund_code = signal.symbol
+        from .backtest.cost_model import FundCostModel
+
         try:
-            meta = get_fund_meta(fund_code) if fund_code else None
+            meta = get_fund_meta(symbol) or {}
         except Exception:
-            meta = None
-        fund_type = (meta or {}).get("fund_type", "equity")
-        # 费率表键为 stock/hybrid/bond/...，DB 可能存新值 equity/index — 归一化
-        fund_type = FEE_TIER_COMPAT.get(fund_type, fund_type)
-        amount = fill.price * fill.volume
-        # 按方向计费：开仓只付申购费，平仓只付赎回费（按持有天数档位）。
-        # 管理费/托管费已内扣在 NAV 里，不重复计。
-        holding_days = 0
-        if hasattr(signal, "extra") and isinstance(signal.extra, dict):
-            holding_days = int(signal.extra.get("holding_days", 0) or 0)
+            meta = {}
+        fund_type = meta.get("fund_type") or "equity"
+        return {"fund_type": FEE_TIER_COMPAT.get(fund_type, fund_type),
+                "subscription_rate": FundCostModel.subscription_rate_from_meta(meta)}
+
+    def snapshot(self, symbols: list[str]) -> dict:
+        return {
+            "observed_on": date.today().isoformat(),
+            "config": self._model.config.model_dump(mode="json"),
+            "discount": self._model._discount,
+            "products": {symbol: self._product_fee_inputs(symbol) for symbol in symbols},
+        }
+
+    @classmethod
+    def from_snapshot(cls, inputs: dict) -> FundCostModelAdapter:
+        from .backtest.cost_model import FundCostModel
+        from .core.models import CostModelConfig
+        model = FundCostModel(CostModelConfig.model_validate(inputs["config"]))
+        model.set_discount(inputs["discount"])
+        return cls(model, fee_inputs=inputs)
+
+    def calc(self, signal: Signal, fill: Fill) -> float:
+        if self._fee_inputs is None:
+            product = self._product_fee_inputs(signal.symbol)
+            observed_on = date.today()
+        else:
+            product = self._fee_inputs["products"][signal.symbol]
+            observed_on = date.fromisoformat(self._fee_inputs["observed_on"])
+        fund_type = product["fund_type"]
+        stamp = signal.extra.get("pricing_date")
+        pricing_date = date.fromisoformat(stamp[:10]) if stamp else observed_on
         if signal.direction in (Direction.LONG, Direction.SHORT):
-            return self._model.get_subscription_fee(fund_type, amount, fund_code=fund_code)
-        red_fee_rate = self._model.get_redemption_fee(fund_type, holding_days)
-        return red_fee_rate * amount
+            rate = product["subscription_rate"] if pricing_date >= observed_on else None
+            return self._model.get_subscription_fee(
+                fund_type, fill.price * fill.volume, as_of=pricing_date, product_rate=rate,
+            )
+        lots = signal.extra.get("redemption_lots")
+        if lots is None:
+            lots = [{"volume": fill.volume, "holding_days": int(signal.extra.get("holding_days", 0) or 0)}]
+        return sum(fill.price * lot["volume"] * self._model.get_redemption_fee(fund_type, lot["holding_days"])
+                   for lot in lots)
 
 
 def demo():

@@ -1,8 +1,7 @@
 import { PanelBase } from '../layout'
 import { fundQuantApi, type AuroraBacktestResult, type StrategyParams } from '../api'
 import { state } from '../state'
-
-const PARAMS_KEY_PREFIX = 'fundQuant.strategyParams.'
+import { strategyParams, saveStrategyParams, resetStrategyParams } from '../strategyParams'
 
 /**
  * 场外基金回测面板 — 用 AuroraCore 统一引擎处理净值与申赎
@@ -63,9 +62,21 @@ export class StrategyBacktest extends PanelBase {
     const paramsBtn = this.el?.querySelector('.sb-params') as HTMLButtonElement
     const resetBtn = this.el?.querySelector('.sb-params-reset') as HTMLButtonElement
 
+    const syncMode = () => {
+      if (!modeSel || !strategySel) return
+      modeSel.style.display = strategySel.value === 'all_weather_aurora' ? '' : 'none'
+      modeSel.value = String(strategyParams('all_weather_aurora').mode)
+    }
+    syncMode()
     strategySel?.addEventListener('change', () => {
-      modeSel!.style.display = strategySel.value === 'all_weather_aurora' ? '' : 'none'
+      syncMode()
       this.hideParams()
+    })
+    modeSel?.addEventListener('change', () => {
+      const strategy = 'all_weather_aurora'
+      saveStrategyParams(strategy, { ...strategyParams(strategy), mode: modeSel.value })
+      const field = this.el?.querySelector<HTMLSelectElement>('[data-param="mode"]')
+      if (field) field.value = modeSel.value
     })
 
     paramsBtn?.addEventListener('click', () => void this.toggleParams())
@@ -82,7 +93,6 @@ export class StrategyBacktest extends PanelBase {
     if (btn) btn.textContent = '回测中…'
     try {
       const strategySel = this.el?.querySelector('.sb-strategy') as HTMLSelectElement
-      const modeSel = this.el?.querySelector('.sb-mode') as HTMLSelectElement
       const startInput = this.el?.querySelector('.sb-start') as HTMLInputElement
       const strategy = strategySel?.value || 'all_weather_aurora'
       const end = new Date().toISOString().slice(0, 10)
@@ -97,12 +107,7 @@ export class StrategyBacktest extends PanelBase {
         this.showError(`请先在基金管理中补充交易属性：${unknown.map(f => f.fund_name || f.fund_code).join('、')}`)
         return
       }
-      const params = this.readParams()
-      if (strategy === 'all_weather_aurora' && params.mode === undefined) params.mode = modeSel?.value || 'fixed'
-      if (strategy === 'black_litterman_aurora') {
-        const views = (state.get('blViews') as any[]) || []
-        if (views.length) params.views = views
-      }
+      const params = strategyParams(strategy)
 
       const res = await fundQuantApi.runAuroraBacktest({
         fund_codes: codes, start_date: startInput?.value || '2021-01-01', end_date: end,
@@ -142,7 +147,7 @@ export class StrategyBacktest extends PanelBase {
         start_date: start,
         end_date: new Date().toISOString().slice(0, 10),
         initial_capital: 100000,
-        params: this.readParams(),
+        params: strategyParams(strategy),
       })
       const summary = response.data?.summary
       if (msg) msg.textContent = summary
@@ -177,7 +182,8 @@ export class StrategyBacktest extends PanelBase {
     const body = this.el?.querySelector('.sb-params-body') as HTMLElement | null
     const resetBtn = this.el?.querySelector('.sb-params-reset') as HTMLButtonElement | null
     if (!body) return
-    const saved = this.loadParams(strategy.name)
+    if (body.hidden || this.el?.querySelector<HTMLSelectElement>('.sb-strategy')?.value !== strategy.name) return
+    const saved = strategyParams(strategy.name)
     const params = Object.entries(strategy.default_params)
       .filter(([name, value]) => typeof value === 'number' || typeof value === 'boolean' || Boolean(strategy.param_choices?.[name]))
       .map(([name, value]) => {
@@ -199,41 +205,34 @@ export class StrategyBacktest extends PanelBase {
       })
       .filter(Boolean)
     body.innerHTML = params.length ? params.join('') : '该策略没有可编辑的参数'
-    body.onchange = () => this.saveParams(strategy.name, this.readParams())
+    body.oninput = () => {
+      const params = this.readParams(strategy.name)
+      saveStrategyParams(strategy.name, params)
+      const modeSel = this.el?.querySelector<HTMLSelectElement>('.sb-mode')
+      if (modeSel && typeof params.mode === 'string') modeSel.value = params.mode
+    }
     if (resetBtn) resetBtn.hidden = params.length === 0
   }
 
-  private readParams(): Record<string, unknown> {
-    const params: Record<string, unknown> = {}
+  private readParams(strategy: string): Record<string, unknown> {
+    const params = strategyParams(strategy)
     this.el?.querySelectorAll<HTMLInputElement | HTMLSelectElement>('.sb-params-body [data-param]').forEach(input => {
       const name = input.dataset.param!
       if (input instanceof HTMLInputElement && input.type === 'checkbox') params[name] = input.checked
       else if (input instanceof HTMLInputElement && input.type === 'number' && input.value !== '') params[name] = Number(input.value)
       else if (input.value !== '') params[name] = input.value
+      else delete params[name]
     })
     return params
-  }
-
-  private storageKey(strategy: string): string {
-    return PARAMS_KEY_PREFIX + strategy
-  }
-
-  private loadParams(strategy: string): Record<string, unknown> {
-    try {
-      const saved = localStorage.getItem(this.storageKey(strategy))
-      return saved ? JSON.parse(saved) : {}
-    } catch { return {} }
-  }
-
-  private saveParams(strategy: string, params: Record<string, unknown>): void {
-    try { localStorage.setItem(this.storageKey(strategy), JSON.stringify(params)) } catch { /* 存储不可用时忽略 */ }
   }
 
   private async resetParams(): Promise<void> {
     const strategy = (this.el?.querySelector('.sb-strategy') as HTMLSelectElement | null)?.value
     const body = this.el?.querySelector('.sb-params-body') as HTMLElement | null
     if (!strategy || !body) return
-    try { localStorage.removeItem(this.storageKey(strategy)) } catch { /* 存储不可用时忽略 */ }
+    resetStrategyParams(strategy)
+    const modeSel = this.el?.querySelector<HTMLSelectElement>('.sb-mode')
+    if (modeSel && strategy === 'all_weather_aurora') modeSel.value = String(strategyParams(strategy).mode)
     body.textContent = '加载参数中…'
     try {
       const response = await fundQuantApi.getStrategyParams(strategy)
@@ -245,7 +244,12 @@ export class StrategyBacktest extends PanelBase {
 
   private hideParams(): void {
     const body = this.el?.querySelector('.sb-params-body') as HTMLElement | null
-    if (body) body.hidden = true
+    if (body) {
+      body.hidden = true
+      body.oninput = null
+    }
+    const resetBtn = this.el?.querySelector<HTMLButtonElement>('.sb-params-reset')
+    if (resetBtn) resetBtn.hidden = true
   }
 
   private renderMetrics(d: AuroraBacktestResult): void {
