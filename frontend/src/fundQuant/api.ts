@@ -20,9 +20,10 @@ async function post<T>(path: string, body?: any): Promise<T> {
     body: body ? JSON.stringify(body) : undefined,
   })
   if (!res.ok) {
-    if (path === '/backtest/aurora-run') {
+    if (path === '/backtest/aurora-run' || path === '/backtest/walk-forward') {
       const data = await res.json().catch(() => null)
       if (typeof data?.detail === 'string') throw new Error(data.detail)
+      if (typeof data?.detail?.message === 'string') throw new Error(data.detail.message)
     }
     throw new Error(`HTTP ${res.status}: ${path}`)
   }

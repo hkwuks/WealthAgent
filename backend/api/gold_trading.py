@@ -711,7 +711,7 @@ async def _check_risk_with_ctp(
     if not account:
         raise HTTPException(status_code=503, detail="柜台未返回资金账户，无法进行风控")
     try:
-        execution_signal, quote = adapter.resolve_execution_signal(signal, positions, session[1])
+        execution_signal, quote = adapter.resolve_execution_signal(signal, positions, session[1], account)
     except ExecutionQuoteUnavailable as exc:
         return RiskCheckResult(passed=False, risk_level=RiskLevel.REJECT, reason=str(exc)), None
 
@@ -2129,7 +2129,8 @@ async def get_ctp_reconciliation_history(limit: int = Query(30, ge=1, le=90)):
         days = await asyncio.to_thread(read_history)
     except (DatabaseError, OSError) as exc:
         raise HTTPException(status_code=503, detail="无法读取柜台回报账本") from exc
-    return {"success": True, "data": {"mode": config.mode, "days": days}}
+    return {"success": True, "data": {"mode": config.mode, "days": days,
+                                       "exchange_corrections_connected": False}}
 
 
 @router.post("/ctp/reconciliation/settlement/check")

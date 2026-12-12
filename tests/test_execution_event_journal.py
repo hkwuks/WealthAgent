@@ -366,7 +366,7 @@ def test_local_order_is_persisted_before_broker_submission(tmp_path):
     order = {'order_id': 'local-1', 'symbol': 'au0000'}
     persisted = {**order, 'execution_direction': 'long'}
 
-    def send(*args, broker_session, quote):
+    def send(*args, broker_session, quote, close_offset):
         assert broker_session == BROKER_SESSION
         assert journal.local_order('20261211', 4, 8, '5') == persisted
         assert journal.local_orders('20261211')[0]['submission_state'] == 'prepared'
@@ -388,8 +388,11 @@ def test_open_and_close_orders_record_execution_side(tmp_path, direction, side):
     adapter._journal_tasks = set()
     adapter._journal_failed = False
     adapter._client = active_client(lambda *args, **kwargs: 5)
-    assert adapter.send_order('au0000', direction, 500, 1,
-                              local_order={'order_id': 'local-1'}, broker_session=BROKER_SESSION, order_revision=0) == 5
+    local = {'order_id': 'local-1'}
+    if direction in {SignalDirection.CLOSE_SHORT, SignalDirection.CLOSE_LONG}:
+        local['close_offset'] = '3'
+    assert adapter.send_order('au2702', direction, 500, 1,
+                              local_order=local, broker_session=BROKER_SESSION, order_revision=0) == 5
     assert adapter._journal.local_order('20261211', 4, 8, '5')['execution_direction'] == side
 
 

@@ -269,7 +269,7 @@ class AutoTradeEngine:
 
             # 风控检查
             adapter, session, positions, account = await self._query_risk_state()
-            execution_signal, quote = adapter.resolve_execution_signal(signal, positions, session[1])
+            execution_signal, quote = adapter.resolve_execution_signal(signal, positions, session[1], account)
             risk_result = await asyncio.to_thread(
                 self._risk_checker.check, execution_signal, positions=positions, account=account,
                 atr_value=atr, current_price=current_price,

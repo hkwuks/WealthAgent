@@ -56,13 +56,16 @@ class LiveExecutor:
 
         # 发送到交易后端
         order.status = OrderStatus.PENDING
+        local_order = order.model_dump(mode="json")
+        if signal.close_offset is not None:
+            local_order["close_offset"] = signal.close_offset.value
         try:
             ref = self.adapter.send_order(
                 symbol=signal.symbol,
                 direction=signal.direction,
                 price=signal.price,
                 volume=signal.volume,
-                local_order=order.model_dump(mode="json"),
+                local_order=local_order,
                 broker_session=broker_session,
                 order_revision=order_revision,
                 quote=quote,

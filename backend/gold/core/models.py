@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from datetime import date, datetime
 from enum import Enum
 from typing import Optional
@@ -15,6 +15,11 @@ class RiskLevel(str, Enum):
     PASS = "pass"
     WARNING = "warning"
     REJECT = "reject"
+
+
+class CloseOffset(str, Enum):
+    TODAY = "3"
+    YESTERDAY = "4"
 
 
 # ===== 行情数据 =====
@@ -64,6 +69,7 @@ class GoldSignal(BaseModel):
     confidence: float = 0.0
     reason: Optional[str] = None
     created_at: Optional[datetime] = None
+    close_offset: Optional[CloseOffset] = Field(default=None, exclude=True)
 
 
 class OrderStatus(str, Enum):
