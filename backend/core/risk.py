@@ -36,6 +36,22 @@ class RiskContext:
     extra: dict = field(default_factory=dict)
 
 
+def mark_fund_risk(ctx: RiskContext, value: float, *, final: bool = True) -> None:
+    if final:
+        ctx.peak_value = max(ctx.peak_value, value)
+    ctx.portfolio_value = value
+    start = ctx.extra["day_start_equity"]
+    ctx.max_drawdown = max(0.0, 1 - value / ctx.peak_value) if ctx.peak_value > 0 else 0.0
+    ctx.daily_loss = max(0.0, 1 - value / start) if start > 0 else 0.0
+
+
+def fund_signal_verdicts(pipeline: RiskPipeline, ctx: RiskContext, signal: Signal) -> list[RiskVerdict]:
+    if signal.direction in (Direction.CLOSE_LONG, Direction.CLOSE_SHORT):
+        return pipeline.run_signal(signal, ctx, skip_checks={"max_drawdown", "daily_loss", "consecutive_loss"})
+    ctx.daily_signal_count += 1
+    return pipeline.run_signal(signal, ctx)
+
+
 class RiskCheck(ABC):
     """单个风控检查"""
     name: str = ""

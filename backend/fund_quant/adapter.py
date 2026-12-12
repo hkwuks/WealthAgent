@@ -2043,7 +2043,7 @@ class FundCostModelAdapter(CostModel):
         self._fee_inputs = fee_inputs
 
     @staticmethod
-    def _product_fee_inputs(symbol: str) -> dict:
+    def _product_fee_inputs(symbol: str, today: date) -> dict:
         from .data.storage import get_fund_meta
         from .core.models import FEE_TIER_COMPAT
         from .backtest.cost_model import FundCostModel
@@ -2054,14 +2054,16 @@ class FundCostModelAdapter(CostModel):
             meta = {}
         fund_type = meta.get("fund_type") or "equity"
         return {"fund_type": FEE_TIER_COMPAT.get(fund_type, fund_type),
-                "subscription_rate": FundCostModel.subscription_rate_from_meta(meta)}
+                "subscription_rate": FundCostModel.subscription_rate_from_meta(meta),
+                "subscription_rate_observed_on": FundCostModel.subscription_rate_observed_on(meta, today).isoformat()}
 
     def snapshot(self, symbols: list[str]) -> dict:
+        today = date.today()
         return {
-            "observed_on": date.today().isoformat(),
+            "observed_on": today.isoformat(),
             "config": self._model.config.model_dump(mode="json"),
             "discount": self._model._discount,
-            "products": {symbol: self._product_fee_inputs(symbol) for symbol in symbols},
+            "products": {symbol: self._product_fee_inputs(symbol, today) for symbol in symbols},
         }
 
     @classmethod
@@ -2074,8 +2076,8 @@ class FundCostModelAdapter(CostModel):
 
     def calc(self, signal: Signal, fill: Fill) -> float:
         if self._fee_inputs is None:
-            product = self._product_fee_inputs(signal.symbol)
             observed_on = date.today()
+            product = self._product_fee_inputs(signal.symbol, observed_on)
         else:
             product = self._fee_inputs["products"][signal.symbol]
             observed_on = date.fromisoformat(self._fee_inputs["observed_on"])
@@ -2083,7 +2085,8 @@ class FundCostModelAdapter(CostModel):
         stamp = signal.extra.get("pricing_date")
         pricing_date = date.fromisoformat(stamp[:10]) if stamp else observed_on
         if signal.direction in (Direction.LONG, Direction.SHORT):
-            rate = product["subscription_rate"] if pricing_date >= observed_on else None
+            rate_date = date.fromisoformat(product.get("subscription_rate_observed_on", observed_on.isoformat()))
+            rate = product["subscription_rate"] if pricing_date >= rate_date else None
             return self._model.get_subscription_fee(
                 fund_type, fill.price * fill.volume, as_of=pricing_date, product_rate=rate,
             )

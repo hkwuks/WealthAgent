@@ -19,6 +19,29 @@ from backend.core.style_drift import StyleDriftDetector
 # 统计层检查
 # ═══════════════════════════════════════════════════════════════
 
+def fund_risk_pipeline(strategy_name: str = ""):
+    from backend.core import (
+        RiskPipeline, MaxDrawdownCheck, DailyLossCheck,
+        ConsecutiveLossCheck, SignalFrequencyCheck,
+    )
+
+    pipeline = RiskPipeline()
+    if strategy_name.endswith("_aurora"):
+        # Allocation strategies set their own position limits.
+        checks = [
+            SignalFrequencyCheck(max_per_day=20),
+            MaxDrawdownCheck(drawdown_limit=0.20),
+            DailyLossCheck(limit=0.05),
+            ConsecutiveLossCheck(max_losses=7),
+        ]
+    else:
+        from ..adapter import FundDomainAdapter
+        checks = FundDomainAdapter().get_risk_checks("equity")
+    for check in checks:
+        pipeline.add(check)
+    return pipeline
+
+
 class ConfidenceCheck(RiskCheck):
     """信号置信度过滤
 

@@ -3,7 +3,7 @@
 import uuid
 import asyncio
 from functools import partial
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional, List, Any
 import numpy as np
 from fastapi import APIRouter, HTTPException, Query
@@ -19,16 +19,19 @@ from ..fund_quant.core.enums import SignalType, Direction
 from ..fund_quant.data.storage import (
     init_db, get_signals, save_backtest_result, get_backtest_result,
     list_backtest_results, get_nav_history, get_fund_meta, save_nav_points,
+    get_cash_distributions, save_cash_distributions,
     get_index_nav_prices,
     get_bond_yield_data,
     get_etf_market_data,
     compute_tracking_errors,
 )
 from ..fund_quant.data.collector import fund_data_collector
+from ..fund_quant.backtest.dividend import fund_distribution_events, missing_dividend_coverage
 from ..fund_quant.data.quality import data_quality_checker
 from ..fund_quant.signal.output import signal_output_service
 from ..fund_quant.risk.metrics import risk_metrics_calculator
-from ..fund_quant.core.trading import validate_strategy_funds
+from ..fund_quant.core.trading import validate_strategy_funds, validated_strategy_params
+from ..fund_quant.risk.risk_checks import fund_risk_pipeline as _fund_risk_pipeline
 
 router = APIRouter(prefix="/fund-quant", tags=["基金量化"])
 router.include_router(factor_research_router)
@@ -68,7 +71,8 @@ class WalkForwardRequest(BaseModel):
 
 class DataCollectRequest(BaseModel):
     fund_codes: List[str]
-    years: int = 5
+    years: int = Field(default=5, ge=1, le=30)
+    dividends_only: bool = False
 
 
 class EvaluatePoolRequest(BaseModel):
@@ -775,35 +779,6 @@ async def strategy_allocation_current(req: StrategyAllocationRequest):
 
 # ── 回测 ──
 
-def _fund_risk_pipeline(strategy_name: str = ""):
-    """构造历史时序安全的基金风控管线。
-
-    配置策略本身生成目标权重；通用单基金上限会错误拒绝其合法配置，故只保留
-    组合级回撤、日损失、连续亏损与信号频率约束。选基策略走同一套组合级约束
-    （其目标仓位由 Top-N 等权决定，见 _AuroraSelectionAdapter._max_position_pct），
-    不再附加单基金/集中度/现金层级检查。
-    """
-    from backend.core import (
-        RiskPipeline, MaxDrawdownCheck, DailyLossCheck,
-        ConsecutiveLossCheck, SignalFrequencyCheck,
-    )
-
-    pipeline = RiskPipeline()
-    if strategy_name.endswith("_aurora"):
-        checks = [
-            SignalFrequencyCheck(max_per_day=20),
-            MaxDrawdownCheck(drawdown_limit=0.20),
-            DailyLossCheck(limit=0.05),
-            ConsecutiveLossCheck(max_losses=7),
-        ]
-    else:
-        from ..fund_quant.adapter import FundDomainAdapter
-        checks = FundDomainAdapter().get_risk_checks("equity")
-    for check in checks:
-        pipeline.add(check)
-    return pipeline
-
-
 def _run_aurora_metrics(strategy_name: str, fund_codes: list[str],
                         start_date: str, end_date: str,
                         initial_capital: float, params: dict, confirmation_delays=None) -> dict:
@@ -877,7 +852,8 @@ def _filter_nav_records(records: list[dict], start_date: str, end_date: str) -> 
     return [r for r in records if start_date <= str(r.get("date", "")) <= end_date]
 
 
-def _equal_weight_benchmark_return(fund_codes: list[str], start_date: str, end_date: str) -> float | None:
+def _equal_weight_benchmark_return(fund_codes: list[str], start_date: str, end_date: str,
+                                   dividend_history: dict | None = None) -> float | None:
     """按共同可观测交易日计算基金池等权基准收益。"""
     by_code = {}
     for code in fund_codes:
@@ -894,13 +870,15 @@ def _equal_weight_benchmark_return(fund_codes: list[str], start_date: str, end_d
     dates = sorted(set.intersection(*(set(values) for values in by_code.values())))
     if len(dates) < 2:
         return None
+    dividends = fund_distribution_events(dividend_history or {})
     cumulative = 1.0
     for previous, current in zip(dates, dates[1:]):
-        daily = [values[current] / values[previous] - 1
-                 for values in by_code.values()
-                 if previous in values and current in values]
-        if daily:
-            cumulative *= 1 + float(np.mean(daily))
+        daily = []
+        for code, values in by_code.items():
+            cash = sum(event.per_share for event in dividends if event.symbol == code
+                       and previous < event.ex_date <= current and event.record_date > dates[0])
+            daily.append((values[current] + cash) / values[previous] - 1)
+        cumulative *= 1 + float(np.mean(daily))
     return cumulative - 1.0
 
 
@@ -921,6 +899,10 @@ def _build_fund_backtest_engine(config_dict: dict, all_points):
     strategy = strategy_cls()
     strategy.params.update(custom_params)
     execution = T1ExecutionEngine(confirmation_delays=config_dict.get("confirmation_delays"))
+    dividend_history = config_dict.get("dividend_history")
+    if dividend_history is None:
+        dividend_history = get_cash_distributions(sorted({point.fund_code for point in all_points}))
+    execution.set_fund_distributions(fund_distribution_events(dividend_history))
     execution.set_capital(initial_capital)
 
     engine = BacktestEngine(BacktestConfig(initial_capital=initial_capital))
@@ -970,7 +952,8 @@ def _run_backtest_sync(config_dict: dict) -> str:
             ))
     all_points.sort(key=lambda p: (p.date, p.fund_code))
 
-    engine = _build_fund_backtest_engine(config_dict, all_points)
+    dividend_history = get_cash_distributions(fund_codes)
+    engine = _build_fund_backtest_engine({**config_dict, "dividend_history": dividend_history}, all_points)
 
     report = engine.run()
 
@@ -1006,7 +989,7 @@ def _run_backtest_sync(config_dict: dict) -> str:
 
     # Calmar
     calmar = ann_return / mdd if mdd > 0 else 0
-    benchmark_return = _equal_weight_benchmark_return(fund_codes, start, end)
+    benchmark_return = _equal_weight_benchmark_return(fund_codes, start, end, dividend_history)
 
     # 保存结果
     from ..fund_quant.core.models import BacktestResult as BResult, BacktestConfig as BConfig
@@ -1029,7 +1012,7 @@ def _run_backtest_sync(config_dict: dict) -> str:
         win_rate=round(win_rate, 4),
         total_trades=report.total_trades,
         benchmark_return=round(benchmark_return, 4) if benchmark_return is not None else None,
-        warnings=["基金分红、转换、清盘等事件尚未纳入此回测；费用按当前可用资料估算。"] +
+        warnings=_fund_dividend_warnings(dividend_history, fund_codes, all_points) +
                  (["缺少历史时点基金规模、费率和评级资料，相关选基维度使用默认值。"]
                   if strategy_name in ("multi_factor_aurora", "index_selection_aurora", "rating_enhanced_aurora") else []) +
                  (["跟踪误差、流动性和溢价稳定性的历史时点数据未提供，评分使用中性值。"]
@@ -1144,9 +1127,10 @@ def _run_fund_walk_forward(req: WalkForwardRequest, confirmation_delays=None):
     sessions = [sorted(points, key=lambda point: point.fund_code) for _, points in sorted(by_day.items())]
     if len(sessions) < options["train_window_days"] + options["test_window_days"]:
         raise ValueError("交易日数量不足以划分训练期和测试期")
+    dividend_history = get_cash_distributions(req.fund_codes)
     config = {"strategy_name": req.strategy_name, "fund_codes": req.fund_codes,
               "initial_capital": req.initial_capital, "params": req.params,
-              "confirmation_delays": confirmation_delays}
+              "confirmation_delays": confirmation_delays, "dividend_history": dividend_history}
     validator = WalkForwardValidator(train_window=options["train_window_days"],
         test_window=options["test_window_days"], step_size=options["step_size_days"],
         expanding=options["expanding_window"], purge_days=0, complete_only=True)
@@ -1175,7 +1159,11 @@ def _run_fund_walk_forward(req: WalkForwardRequest, confirmation_delays=None):
                          "avg_benchmark_return": sum(w["benchmark_return"] for w in compared) / len(compared) if compared else None,
                          "avg_excess_return": sum(w["excess_return"] for w in compared) / len(compared) if compared else None}
     result["config"] = options
-    result["warning"] = "固定参数、无自动选参；测试账户独立重置；基金分红、转换、清盘事件尚未纳入" + ("，测试期未预热" if not options["warmup_days"] else "")
+    warnings = _fund_dividend_warnings(dividend_history, req.fund_codes,
+                                      [point for points in sessions for point in points])
+    result["warning"] = "固定参数、无自动选参；测试账户独立重置" + (
+        "，测试期未预热" if not options["warmup_days"] else ""
+    ) + "；" + " ".join(warnings)
     if req.strategy_name in ("multi_factor_aurora", "index_selection_aurora", "rating_enhanced_aurora"):
         result["warning"] += "；缺少历史时点基金规模、费率和评级资料"
     if overlap:
@@ -1467,18 +1455,31 @@ async def get_quant_nav(fund_code: str):
 @router.post("/data/collect")
 async def trigger_collection(req: DataCollectRequest):
     """触发数据采集"""
+    today = date.today()
+    requested_start = today - timedelta(days=365 * req.years)
+    prior = await asyncio.to_thread(get_cash_distributions, req.fund_codes)
     results = []
     for fund_code in req.fund_codes:
+        row = {"fund_code": fund_code, "status": "ok", "count": 0}
+        if not req.dividends_only:
+            try:
+                points = await fund_data_collector.fetch_nav_history(
+                    fund_code=fund_code, start_date=requested_start.strftime("%Y%m%d"),
+                )
+                if points:
+                    await asyncio.to_thread(save_nav_points, points)
+                    row["count"] = len(points)
+            except Exception as exc:
+                row.update(status="error", message=str(exc))
         try:
-            points = await fund_data_collector.fetch_nav_history(
-                fund_code=fund_code,
-                start_date=date.today().replace(year=date.today().year - req.years).strftime("%Y%m%d"),
-            )
-            if points:
-                await asyncio.to_thread(save_nav_points, points)
-            results.append({"fund_code": fund_code, "status": "ok", "count": len(points)})
-        except Exception as e:
-            results.append({"fund_code": fund_code, "status": "error", "message": str(e)})
+            previous = prior.get(fund_code)
+            start = min(requested_start.isoformat(), previous["start_date"]) if previous else requested_start.isoformat()
+            events = await fund_data_collector.fetch_dividend_history(fund_code, start, today.isoformat())
+            await asyncio.to_thread(save_cash_distributions, fund_code, start, today.isoformat(), events)
+            row.update(dividend_status="ok", dividend_count=len(events))
+        except Exception as exc:
+            row.update(dividend_status="error", dividend_message=str(exc))
+        results.append(row)
     return {"success": True, "data": results}
 
 
@@ -2100,18 +2101,25 @@ def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
             ))
     all_points.sort(key=lambda p: (p.date, p.fund_code))
 
+    from backend.core.strategy import StrategyRegistry
+
     confirmation_delays = _fund_execution_delays(funds)
+    dividend_history = get_cash_distributions(req.fund_codes)
     try:
+        params = validated_strategy_params(StrategyRegistry.get(req.strategy_name), req.params) if req.params else {}
         engine = _build_fund_backtest_engine(
             {"strategy_name": req.strategy_name, "initial_capital": req.initial_capital,
-             "params": req.params, "confirmation_delays": confirmation_delays},
+             "params": params, "confirmation_delays": confirmation_delays, "dividend_history": dividend_history},
             all_points,
         )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (KeyError, RuntimeError) as exc:
+        raise HTTPException(status_code=404, detail=f"策略 {req.strategy_name} 未注册") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     report = engine.run()
     benchmark = run_equal_weight_buy_and_hold(
         req.fund_codes, all_points, req.initial_capital, confirmation_delays, FundCostModelAdapter(),
+        distributions=fund_distribution_events(dividend_history),
     )
     n_date = len({p.date for p in all_points})
     return {
@@ -2123,13 +2131,24 @@ def _run_aurora_backtest(req: VectorizedBacktestRequest, funds):
             "n_trades": report.total_trades,
             "funds": req.fund_codes,
             "strategy": req.strategy_name,
-            "warnings": ["基金分红、转换、清盘等事件尚未纳入此回测；费用按当前可用资料估算。"] +
+            "warnings": _fund_dividend_warnings(dividend_history, req.fund_codes, all_points) +
                         (["缺少历史时点基金规模、费率和评级资料，相关选基维度使用默认值。"]
                          if req.strategy_name in ("multi_factor_aurora", "index_selection_aurora", "rating_enhanced_aurora") else []) +
                         (["跟踪误差、流动性和溢价稳定性的历史时点数据未提供，评分使用中性值。"]
                          if req.strategy_name == "index_selection_aurora" else []),
         },
     }
+
+
+def _fund_dividend_warnings(history: dict, codes: list[str], points) -> list[str]:
+    warnings = ["基金转换和清盘事件尚未纳入。费用按可用资料估算。"]
+    if points:
+        start = min(point.date for point in points).isoformat()
+        end = max(point.date for point in points).isoformat()
+        missing = missing_dividend_coverage(history, codes, start, end)
+        if missing:
+            warnings.append("现金分红历史覆盖不足：" + "、".join(missing))
+    return warnings
 
 
 def _fund_backtest_metrics(report, n_date: int) -> dict:
@@ -2172,6 +2191,7 @@ class PaperTradeStartRequest(BaseModel):
 
 class PaperTradeRunRequest(BaseModel):
     paper_trade_id: str
+    replay_only: bool = False
 
 from ..fund_quant.paper.paper_engine import fund_paper_engine
 
@@ -2194,7 +2214,7 @@ async def paper_trade_start(req: PaperTradeStartRequest):
         session = await asyncio.to_thread(
             fund_paper_engine.start, strategy_name=req.strategy_name,
             symbols=req.fund_codes, initial_capital=req.initial_capital,
-            params={**strategy_cls.default_params, **req.params},
+            params=validated_strategy_params(strategy_cls, req.params),
             confirmation_delays=_fund_execution_delays(funds),
         )
     except ValueError as exc:
@@ -2225,7 +2245,11 @@ async def paper_trade_run(req: PaperTradeRunRequest):
         confirmation_delays = _fund_execution_delays(await _load_nav_backtest_funds(session.symbols))
 
     # 获取所有基金净值数据
-    histories = await asyncio.gather(*(asyncio.to_thread(get_nav_history, code) for code in session.symbols))
+    cash_history, *histories = await asyncio.gather(
+        asyncio.to_thread(get_cash_distributions, session.symbols),
+        *(asyncio.to_thread(get_nav_history, code) for code in session.symbols),
+    )
+    distributions = {code: fund_distribution_events({code: history}) for code, history in cash_history.items()}
     nav_data = {code: rows for code, rows in zip(session.symbols, histories) if rows}
 
     dates = await asyncio.to_thread(fund_paper_engine._nav_by_day, session.symbols, nav_data)
@@ -2233,18 +2257,19 @@ async def paper_trade_run(req: PaperTradeRunRequest):
     today = date.today().isoformat()
     candidates = sorted(day for day in dates if day <= today and
                         (day > start if session.last_run_date else day >= start))
-    run_day = candidates[0] if candidates else session.last_run_date
+    run_day = candidates[0] if candidates and not req.replay_only else session.last_run_date
     updated = session
     if run_day:
         try:
             updated = await asyncio.to_thread(fund_paper_engine.daily_run, req.paper_trade_id, nav_data,
                                               date.fromisoformat(run_day), confirmation_delays=confirmation_delays,
-                                              expected_progress=(session.last_run_date, len(session.nav_corrections)))
+                                              expected_progress=(session.last_run_date, len(session.nav_corrections)),
+                                              cash_distributions=distributions)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     message = "未产生新记录，请确认当天净值、交易日及策略"
     if updated and len(updated.nav_corrections) > len(session.nav_corrections):
-        message = "净值已更正并重算，原账本已保留"
+        message = "净值或分红数据已更正并重算，原账本已保留"
     elif updated and updated.last_run_date != session.last_run_date:
         message = ("已有委托已处理，等待其余基金净值生成信号"
                    if updated.equity_curve[-1].get("missing_nav") else "已运行")
@@ -2278,11 +2303,17 @@ async def paper_trade_status(paper_trade_id: str):
     session = await asyncio.to_thread(fund_paper_engine.get_status, paper_trade_id)
     if session is None:
         raise HTTPException(status_code=404, detail="模拟交易会话未找到")
+    distribution_history = await asyncio.to_thread(get_cash_distributions, session.symbols)
     return {"success": True, "data": {
         "paper_trade_id": session.session_id,
         "strategy_name": session.strategy_name,
         "fund_codes": session.symbols,
         "initial_capital": session.initial_capital,
+        "dividend_log": session.dividend_log,
+        "pending_dividends": sum(session.execution_state.get("unpaid_dividends", {}).values()),
+        "missing_dividend_coverage": missing_dividend_coverage(
+            distribution_history, session.symbols, session.created_at[:10], session.last_run_date or date.today().isoformat(),
+        ),
         "cash": session.cash if session.cash_available is None else session.cash_available,
         "pending_redemptions": sum(session.execution_state.get("redemption_receivables", {}).values()),
         "positions": {k: v.get("shares", 0) for k, v in session.positions.items()},

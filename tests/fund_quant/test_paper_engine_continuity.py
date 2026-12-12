@@ -199,6 +199,177 @@ def test_paper_api_freezes_parameters_and_uses_them_in_strategy(tmp_path, monkey
     assert status["pending_orders"][0]["signal"]["volume"] == 7
 
 
+def test_same_allocation_policy_in_backtest_and_paper(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from backend.api import fund_quant
+    from backend.core import FundNavPoint
+    from backend.fund_quant.data import storage
+
+    monkeypatch.setattr(storage, "get_fund_meta", lambda _: None)
+    monkeypatch.setattr(fund_quant, "get_cash_distributions", lambda _: {})
+    codes = ["A", "B", "C"]
+    days = [date(2025, 1, 2) + timedelta(days=i) for i in range(24)]
+    params = {"mode": "fixed", "asset_template": {
+        code: {"asset_class": cls, "fixed_weight": weight}
+        for code, cls, weight in zip(codes, ["equity", "bond_long", "gold"], [.45, .35, .20])
+    }}
+    points = [FundNavPoint(code, day, 10) for day in days for code in codes]
+    engine = fund_quant._build_fund_backtest_engine(
+        {"strategy_name": "all_weather_aurora", "initial_capital": 10000, "params": params}, points,
+    )
+    backtest = engine.run()
+    paper = FundPaperEngine(str(tmp_path))
+    account = paper.start("all_weather_aurora", codes, 10000, params=params)
+    for day in days:
+        nav = {code: [{"date": day.isoformat(), "nav": 10}] for code in codes}
+        account = paper.daily_run(account.session_id, nav, day)
+    assert backtest.total_trades == 3
+    assert account.positions.keys() == set(codes)
+    assert account.equity_curve[-1]["equity"] == backtest.equity_curve[-1]["equity"]
+    assert [row["fee"] for row in account.trade_log] == [
+        row["fee"] for row in engine._execution.get_trade_log()
+    ]
+
+
+def test_paper_replays_entire_missing_first_day_after_account_start(tmp_path, monkeypatch):
+    from backend.api import fund_quant
+    from backend.core.backtest import NoCost
+    from backend.fund_quant.data import storage
+
+    class BuyOnOpeningDate(Strategy):
+        def on_data(self, bar):
+            if bar.date == date(2025, 1, 2):
+                self.ctx.emit(Signal("buy", "test", bar.fund_code, Direction.LONG, bar.nav, 10))
+
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: BuyOnOpeningDate))
+    monkeypatch.setattr(fund_quant, "get_cash_distributions", lambda _: {})
+    paper = FundPaperEngine(str(tmp_path))
+    paper.set_cost_model(NoCost())
+    paper.set_risk_pipeline(RiskPipeline())
+    monkeypatch.setattr(fund_quant, "fund_paper_engine", paper)
+    nav = [{"date": "2025-01-03", "nav": 10}]
+    monkeypatch.setattr(storage, "get_nav_history", lambda _: nav)
+    account = paper.start("test", ["A"], 1000, confirmation_delays={})
+    account.created_at = "2025-01-02T10:00:00"
+    paper._save_session(account)
+    req = fund_quant.PaperTradeRunRequest(paper_trade_id=account.session_id)
+    asyncio.run(fund_quant.paper_trade_run(req))
+    nav[:0] = [{"date": "2024-12-31", "nav": 10}, {"date": "2025-01-02", "nav": 10}]
+    assert "更正" in asyncio.run(fund_quant.paper_trade_run(req))["data"]["message"]
+    account = paper.get_status(account.session_id)
+    assert sorted(account.nav_observations) == ["2025-01-02", "2025-01-03"]
+    assert account.trade_log[0]["date"] == "2025-01-03"
+    assert account.nav_corrections[0]["previous"]["trade_log"] == []
+
+
+def test_frozen_product_rate_uses_first_known_date_for_delayed_nav(monkeypatch):
+    from backend.core import Fill
+    from backend.fund_quant.adapter import FundCostModelAdapter
+    from backend.fund_quant.data import storage
+
+    product = {"fund_type": "stock", "subscription_fee_tiers_json": "0", "updated_at": "2025-01-05 10:00:00"}
+    monkeypatch.setattr(storage, "get_fund_meta", lambda _: product)
+    adapter = FundCostModelAdapter()
+    frozen = FundCostModelAdapter.from_snapshot(adapter.snapshot(["A"]))
+    product["subscription_fee_tiers_json"] = "0.02"
+    signal = Signal("buy", "test", "A", Direction.LONG, 10, 1000, extra={"pricing_date": "2025-01-06"})
+    fill = Fill("buy", 10, 1000)
+    assert frozen.calc(signal, fill) == 0
+    signal.extra["pricing_date"] = "2025-01-03"
+    assert frozen.calc(signal, fill) == 15
+
+
+@pytest.mark.parametrize("params", [
+    {"rebalance_threshold": "bad"}, {"rebalance_threshold": -0.1}, {"mode": "unknown"},
+    {"asset_template": {"A": "bad"}}, {"lookback_days": 0},
+])
+def test_paper_rejects_invalid_params_before_account_creation(tmp_path, monkeypatch, params):
+    from fastapi import HTTPException
+    from backend.api import fund_quant
+
+    async def load_funds(*args, **kwargs):
+        return [{"fund_code": "A", "market_type": "off_exchange", "trade_mode": "t1"}]
+
+    monkeypatch.setattr(fund_quant, "_load_nav_backtest_funds", load_funds)
+    monkeypatch.setattr(fund_quant, "fund_paper_engine", FundPaperEngine(str(tmp_path)))
+    with pytest.raises(HTTPException) as failure:
+        asyncio.run(fund_quant.paper_trade_start(fund_quant.PaperTradeStartRequest(
+            strategy_name="all_weather_aurora", fund_codes=["A"], params=params,
+        )))
+    assert failure.value.status_code == 400
+    assert not list(tmp_path.glob("*.json"))
+
+
+def test_public_dividends_replay_and_release_cash_on_payment_date(tmp_path, monkeypatch):
+    from backend.api import fund_quant
+    from backend.core import FundNavPoint
+    from backend.core.backtest import NoCost
+    from backend.fund_quant.backtest.buy_and_hold import run_equal_weight_buy_and_hold
+    from backend.fund_quant.backtest.dividend import fund_distribution_events
+    from backend.fund_quant.data import storage
+
+    class BuyOnce(Strategy):
+        def on_data(self, bar):
+            if bar.date == date(2025, 1, 2):
+                self.ctx.emit(Signal("buy", "test", bar.fund_code, Direction.LONG, bar.nav, 100))
+
+    monkeypatch.setattr(storage, "_get_db_path", lambda: str(tmp_path / "fixture.db"))
+    storage.init_db()
+    monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: BuyOnce))
+    event = {"date": "2025-01-07", "record_date": "2025-01-06", "payment_date": "2025-01-08",
+             "dividend_per_share": 1.0, "fund_code": "000001"}
+
+    async def fetch_dividends(*args):
+        return [event]
+
+    monkeypatch.setattr(fund_quant.fund_data_collector, "fetch_dividend_history", fetch_dividends)
+    paper = FundPaperEngine(str(tmp_path))
+    paper.set_cost_model(NoCost())
+    paper.set_risk_pipeline(RiskPipeline())
+    monkeypatch.setattr(fund_quant, "fund_paper_engine", paper)
+    nav = [{"date": day, "nav": price} for day, price in [
+        ("2025-01-02", 10), ("2025-01-03", 10), ("2025-01-06", 10), ("2025-01-07", 9),
+    ]]
+    monkeypatch.setattr(storage, "get_nav_history", lambda _: nav)
+    delays = {"000001": {"subscription_confirm_days": 2}}
+    account = paper.start("test", ["000001"], 1000, confirmation_delays=delays)
+    account.created_at = "2025-01-02T10:00:00"
+    paper._save_session(account)
+    req = fund_quant.PaperTradeRunRequest(paper_trade_id=account.session_id)
+    for _ in nav:
+        asyncio.run(fund_quant.paper_trade_run(req))
+    assert paper.get_status(account.session_id).equity_curve[-1]["equity"] == 900
+    collection = asyncio.run(fund_quant.trigger_collection(fund_quant.DataCollectRequest(
+        fund_codes=["000001"], years=5, dividends_only=True,
+    )))
+    assert collection["data"][0]["dividend_status"] == "ok"
+    nav.append({"date": "2025-01-08", "nav": 9})
+    replay = fund_quant.PaperTradeRunRequest(paper_trade_id=account.session_id, replay_only=True)
+    asyncio.run(fund_quant.paper_trade_run(replay))
+    status = asyncio.run(fund_quant.paper_trade_status(account.session_id))["data"]
+    assert status["last_run_date"] == "2025-01-07"
+    assert status["trade_log"][0]["pricing_date"] == "2025-01-03"
+    assert status["trade_log"][0]["date"] == "2025-01-07"
+    assert status["equity_curve"][-1]["equity"] == 1000
+    assert status["cash"] == 0
+    assert status["pending_dividends"] == 100
+    assert status["dividend_log"][0]["amount"] == 100
+    assert len(status["nav_corrections"]) == 1
+
+    asyncio.run(fund_quant.paper_trade_run(req))
+    asyncio.run(fund_quant.paper_trade_run(req))
+    status = asyncio.run(fund_quant.paper_trade_status(account.session_id))["data"]
+    assert status["cash"] == 100 and status["pending_dividends"] == 0
+    assert len(status["dividend_log"]) == 1 and len(status["nav_corrections"]) == 1
+
+    points = [FundNavPoint("000001", date.fromisoformat(row["date"]), row["nav"]) for row in nav]
+    benchmark = run_equal_weight_buy_and_hold(
+        ["000001"], points, 1000, delays, NoCost(),
+        distributions=fund_distribution_events(storage.get_cash_distributions(["000001"])),
+    )
+    assert benchmark.equity_curve[-1]["equity"] == status["equity_curve"][-1]["equity"]
+
+
 def test_restarts_preserve_strategy_and_execute_pending_on_correct_fund(tmp_path, monkeypatch):
     monkeypatch.setattr(StrategyRegistry, "get", classmethod(lambda cls, name: TwoDayStrategy))
     def engine():

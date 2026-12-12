@@ -4,7 +4,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 from threading import RLock
 from math import isclose, isfinite
@@ -14,8 +14,8 @@ import uuid
 from .signal import Signal, Direction, Fill
 from .strategy import Strategy, StrategyContext, StrategyRegistry
 from .backtest import T1ExecutionEngine, CostModel, NoCost, FundLot, PricedFundOrder, slice_fund_lots
-from .risk import RiskPipeline, RiskContext, RiskLevel
-from .data import FundNavPoint, Bar
+from .risk import RiskPipeline, RiskContext, RiskLevel, mark_fund_risk, fund_signal_verdicts
+from .data import FundCashDistribution, FundNavPoint, Bar
 
 
 @dataclass
@@ -44,10 +44,19 @@ class PaperTradeSession:
     nav_observations: dict = field(default_factory=dict)
     nav_corrections: list = field(default_factory=list)
     nav_fee_inputs: dict = field(default_factory=dict)
+    cash_distributions: dict = field(default_factory=dict)
+    dividend_log: list = field(default_factory=list)
 
     def nav_audit_from(self) -> str | None:
-        cutoff = (self.nav_checkpoint or {}).get("last_run_date") or ""
-        return min((day for day in self.nav_fee_inputs if day > cutoff), default=None)
+        checkpoint = self.nav_checkpoint or {}
+        cutoff = checkpoint.get("last_run_date")
+        first_observed = min(self.nav_fee_inputs, default=None)
+        if first_observed is None:
+            return None
+        if cutoff:
+            # A checkpoint that preserved an older ledger can only replay later dates.
+            return (date.fromisoformat(cutoff) + timedelta(days=1)).isoformat()
+        return min(first_observed, self.created_at[:10] or first_observed)
 
 
 class PaperTradeEngine(ABC):
@@ -103,15 +112,17 @@ class PaperTradeEngine(ABC):
 
     def daily_run(self, session_id: str, nav_data: dict[str, list[dict]],
                   run_date: Optional[date] = None, *, confirmation_delays: dict | None = None,
-                  expected_progress: tuple[str | None, int] | None = None) -> Optional[PaperTradeSession]:
+                  expected_progress: tuple[str | None, int] | None = None,
+                  cash_distributions: dict[str, list[FundCashDistribution]] | None = None) -> Optional[PaperTradeSession]:
         """Execute one day of paper trading."""
         with self._session_lock:
             return self._daily_run(session_id, nav_data, run_date, confirmation_delays=confirmation_delays,
-                                   expected_progress=expected_progress)
+                                   expected_progress=expected_progress, cash_distributions=cash_distributions)
 
     def _daily_run(self, session_id: str, nav_data: dict[str, list[dict]],
                    run_date: Optional[date], *, confirmation_delays: dict | None = None,
-                   expected_progress: tuple[str | None, int] | None = None) -> Optional[PaperTradeSession]:
+                   expected_progress: tuple[str | None, int] | None = None,
+                   cash_distributions: dict[str, list[FundCashDistribution]] | None = None) -> Optional[PaperTradeSession]:
         session = self._load_session(session_id)
         if session is None or session.status != "running":
             return session
@@ -120,7 +131,11 @@ class PaperTradeEngine(ABC):
 
         nav_by_day = self._nav_by_day(session.symbols, nav_data)
         correction_count = len(session.nav_corrections)
-        session = self._replay_corrections(session, nav_by_day)
+        distributions = dict(session.cash_distributions)
+        for symbol, events in (cash_distributions or {}).items():
+            distributions[symbol] = [asdict(event) for event in events]
+        session = self._replay_corrections(session, nav_by_day, distributions)
+        session.cash_distributions = distributions
         changed = len(session.nav_corrections) != correction_count
         today = run_date or date.today()
         today_str = today.isoformat()
@@ -132,7 +147,8 @@ class PaperTradeEngine(ABC):
                 if session.nav_checkpoint is None or not session.nav_fee_inputs:
                     # A legacy ledger has no record of the fee inputs used before this checkpoint.
                     snapshot = asdict(session)
-                    for key in ("nav_checkpoint", "nav_observations", "nav_corrections", "nav_fee_inputs"):
+                    for key in ("nav_checkpoint", "nav_observations", "nav_corrections", "nav_fee_inputs",
+                                "cash_distributions"):
                         snapshot.pop(key)
                     session.nav_checkpoint = snapshot
                 fee_inputs = self._capture_fee_inputs(session.symbols)
@@ -144,14 +160,15 @@ class PaperTradeEngine(ABC):
             self._save_session(session)
         return session
 
-    def _replay_corrections(self, session: PaperTradeSession, nav_by_day: dict) -> PaperTradeSession:
+    def _replay_corrections(self, session: PaperTradeSession, nav_by_day: dict,
+                            distributions: dict) -> PaperTradeSession:
         audit_from = session.nav_audit_from()
         if audit_from is None:
             return session
         observations = deepcopy(session.nav_observations)
         snapshots = dict(session.nav_fee_inputs)
         changes = []
-        fee_inputs = None
+        fee_inputs = snapshots[min(snapshots)]
         for day in sorted(set(observations) | nav_by_day.keys()):
             if day < audit_from or day > session.last_run_date:
                 continue
@@ -165,9 +182,18 @@ class PaperTradeEngine(ABC):
                     prices[symbol] = amended
             if day in observations:
                 snapshots[day] = fee_inputs
+        for symbol, rows in distributions.items():
+            previous = {FundCashDistribution(**row) for row in session.cash_distributions.get(symbol, [])}
+            revised = {FundCashDistribution(**row) for row in rows}
+            for event in sorted(previous ^ revised, key=lambda event: event.key):
+                if audit_from <= event.record_date <= session.last_run_date:
+                    changes.append({"date": event.record_date, "symbol": symbol, "kind": "cash_dividend",
+                                    "previous": asdict(event) if event in previous else None,
+                                    "revised": asdict(event) if event in revised else None})
         if not changes:
             return session
         updated = PaperTradeSession(**deepcopy(session.nav_checkpoint))
+        updated.cash_distributions = distributions
         for day, prices in sorted(observations.items()):
             if day < audit_from:
                 continue
@@ -184,6 +210,7 @@ class PaperTradeEngine(ABC):
                 "cash": session.cash, "cash_available": session.cash_available,
                 "positions": session.positions, "pending_orders": session.pending_orders,
                 "equity_curve": session.equity_curve, "trade_log": session.trade_log,
+                "dividend_log": session.dividend_log, "cash_distributions": session.cash_distributions,
                 "execution_state": session.execution_state,
             },
         }]
@@ -202,6 +229,10 @@ class PaperTradeEngine(ABC):
                                       cost_model=self._cost_for_inputs(fee_inputs))
         execution.set_capital(session.cash)
         state = session.execution_state
+        execution.set_fund_distributions([FundCashDistribution(**row)
+                                          for rows in session.cash_distributions.values() for row in rows])
+        execution._distribution_entitlements = dict(state.get("distribution_entitlements", {}))
+        execution._unpaid_dividends = dict(state.get("unpaid_dividends", {}))
         execution._session_numbers = dict(state.get("session_numbers", {}))
         execution._redemption_receivables = {int(key): value for key, value in state.get("redemption_receivables", {}).items()}
         execution._priced = {oid: PricedFundOrder(**data) for oid, data in state.get("priced", {}).items()}
@@ -259,24 +290,35 @@ class PaperTradeEngine(ABC):
         bus._subscribers.setdefault("signal.generated", []).append(_capture)
 
         missing_nav = [sym for sym in session.symbols if sym not in today_prices]
-        if not missing_nav:
+        if not missing_nav or strategy.requires_complete_session:
             for sym in session.symbols:
-                strategy.on_data(FundNavPoint(fund_code=sym, date=today, nav=today_prices[sym]))
+                if sym in today_prices:
+                    strategy.on_data(FundNavPoint(fund_code=sym, date=today, nav=today_prices[sym]))
+        if missing_nav:
+            signals_published.clear()
+        else:
             strategy.on_session_end(today)
 
         # Risk + submit
         risk_pipeline = self._risk_for_session(session, execution)
         projected = execution.projected_portfolio()
-        risk_ctx = RiskContext(portfolio_value=execution.portfolio_value,
-                               positions=list(execution.positions()),
-                               extra={"as_of_date": today, "portfolio": projected})
+        previous_equity = session.equity_curve[-1]["equity"] if session.equity_curve else session.initial_capital
+        peak = session.risk_state.get("peak_value")
+        if peak is None:
+            peak = max((point["equity"] for point in session.equity_curve), default=session.initial_capital)
+        risk_ctx = RiskContext(
+            peak_value=max(peak, session.initial_capital),
+            positions=[p.symbol for p in execution.positions()],
+            extra={"as_of_date": today, "portfolio": projected, "initial_capital": session.initial_capital,
+                   "day_start_equity": previous_equity},
+        )
+        mark_fund_risk(risk_ctx, execution.portfolio_value)
+        session.risk_state["peak_value"] = risk_ctx.peak_value
         session.last_decisions = []
         for signal in signals_published:
-            rejection = next((r for r in risk_pipeline.run_signal(signal, risk_ctx)
+            rejection = next((r for r in fund_signal_verdicts(risk_pipeline, risk_ctx, signal)
                               if r.level == RiskLevel.REJECT), None)
             reason = (rejection.reason or "风控未通过") if rejection else None
-            if not reason and signal.direction == Direction.LONG and signal.price * signal.volume > execution.available_cash:
-                reason = "可用模拟资金不足"
             session.last_decisions.append({"symbol": signal.symbol, "direction": signal.direction.value,
                                            "status": "rejected" if reason else "pending", "reason": reason})
             if not reason:
@@ -309,6 +351,8 @@ class PaperTradeEngine(ABC):
             "priced": {oid: asdict(priced) for oid, priced in execution._priced.items()},
             "current_prices": execution._current_prices,
             "bar_index": execution._bar_index,
+            "distribution_entitlements": execution._distribution_entitlements,
+            "unpaid_dividends": execution._unpaid_dividends,
             "fund_lots": {symbol: [asdict(lot) for lot in lots]
                           for symbol, lots in execution._fund_lots.items()},
         }
@@ -319,6 +363,7 @@ class PaperTradeEngine(ABC):
         session.equity_curve.append({"date": today_str, "equity": round(execution.portfolio_value, 2),
                                      "cash": round(execution.available_cash, 2), "missing_nav": missing_nav})
         session.trade_log.extend(execution.get_trade_log())
+        session.dividend_log.extend(execution.dividend_log)
         session.last_run_date = today_str
         return True
 

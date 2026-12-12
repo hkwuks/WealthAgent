@@ -60,6 +60,13 @@ def init_db():
             PRIMARY KEY (fund_code, report_period)
         );
 
+        CREATE TABLE IF NOT EXISTS fund_cash_distribution_history (
+            fund_code TEXT PRIMARY KEY,
+            start_date TEXT NOT NULL,
+            end_date TEXT NOT NULL,
+            events_json TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS fund_metadata (
             fund_code TEXT PRIMARY KEY,
             fund_name TEXT,
@@ -188,6 +195,32 @@ def save_nav_points(points: List[NavPoint]):
                VALUES (?, ?, ?, ?, ?)""",
             [(p.fund_code, p.date.isoformat(), p.nav, p.adjusted_nav, p.source) for p in points],
         )
+
+
+def save_cash_distributions(fund_code: str, start_date: str, end_date: str, events: list[dict]) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO fund_cash_distribution_history
+               (fund_code, start_date, end_date, events_json) VALUES (?, ?, ?, ?)
+               ON CONFLICT(fund_code) DO UPDATE SET start_date=excluded.start_date,
+                   end_date=excluded.end_date, events_json=excluded.events_json
+               WHERE excluded.start_date <= fund_cash_distribution_history.start_date
+                 AND excluded.end_date >= fund_cash_distribution_history.end_date""",
+            (fund_code, start_date, end_date, json.dumps(events, ensure_ascii=False)),
+        )
+
+
+def get_cash_distributions(codes: list[str]) -> dict[str, dict]:
+    if not codes:
+        return {}
+    placeholders = ",".join("?" for _ in codes)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM fund_cash_distribution_history WHERE fund_code IN ({placeholders})", codes,
+        ).fetchall()
+    return {row["fund_code"]: {"start_date": row["start_date"], "end_date": row["end_date"],
+                               "events": json.loads(row["events_json"])}
+            for row in rows}
 
 
 def get_nav_history(fund_code: str, start_date: Optional[str] = None,

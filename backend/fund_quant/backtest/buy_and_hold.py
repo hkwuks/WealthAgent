@@ -33,11 +33,14 @@ class EqualWeightBuyAndHold(Strategy):
         self.submitted = True
 
 
-def run_equal_weight_buy_and_hold(fund_codes, points, initial_capital, confirmation_delays, cost_model):
+def run_equal_weight_buy_and_hold(fund_codes, points, initial_capital, confirmation_delays, cost_model,
+                                  *, distributions=()):
     strategy = EqualWeightBuyAndHold(fund_codes)
     engine = BacktestEngine(BacktestConfig(initial_capital=initial_capital))
     engine.set_strategy(strategy)
-    engine.set_executor(T1ExecutionEngine(confirmation_delays=confirmation_delays))
+    execution = T1ExecutionEngine(confirmation_delays=confirmation_delays)
+    execution.set_fund_distributions(distributions)
+    engine.set_executor(execution)
     engine.set_cost_model(cost_model)
     engine.set_data(points)
     report = engine.run()

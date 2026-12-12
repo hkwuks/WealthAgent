@@ -310,6 +310,9 @@ export interface PaperTradeSession {
   initial_capital: number
   cash: number
   pending_redemptions: number
+  pending_dividends: number
+  dividend_log: { date: string; symbol: string; amount: number; payment_date: string | null }[]
+  missing_dividend_coverage: string[]
   positions: Record<string, number>
   pending_orders: Record<string, any>[]
   equity_curve: { date: string; equity: number; cash: number; missing_nav?: string[] }[]
@@ -323,7 +326,7 @@ export interface PaperTradeSession {
   nav_corrections: {
     recorded_at: string
     affected_from: string
-    changes: { date: string; symbol: string; previous: number | null; revised: number }[]
+    changes: { date: string; symbol: string; kind?: 'cash_dividend'; previous: unknown; revised: unknown }[]
   }[]
 }
 
@@ -344,8 +347,10 @@ export const fundQuantApi = {
 
   // Nav
   getNav: (code: string) => get<{ success: boolean; data: { nav_history: NavPoint[] } }>(`/nav/${code}`),
-  collectNavData: (fundCodes: string[], years = 5) =>
-    post<{ success: boolean; data: { fund_code: string; status: string; count: number }[] }>('/data/collect', { fund_codes: fundCodes, years }),
+  collectNavData: (fundCodes: string[], years = 5, dividendsOnly = false) =>
+    post<{ success: boolean; data: { fund_code: string; status: string; count: number; dividend_status: string }[] }>(
+      '/data/collect', { fund_codes: fundCodes, years, dividends_only: dividendsOnly },
+    ),
 
   // Signals
   getSignals: (fund_code?: string, limit = 20) => {
@@ -456,8 +461,10 @@ export const fundQuantApi = {
     strategy_name: string; fund_codes: string[]; initial_capital?: number; params?: Record<string, unknown>;
   }) =>
     post<{ success: boolean; data: { paper_trade_id: string } }>('/paper-trade/start', req),
-  paperTradeRun: (paperTradeId: string) =>
-    post<{ success: boolean; data: any }>('/paper-trade/run', { paper_trade_id: paperTradeId }),
+  paperTradeRun: (paperTradeId: string, replayOnly = false) =>
+    post<{ success: boolean; data: any }>('/paper-trade/run', {
+      paper_trade_id: paperTradeId, replay_only: replayOnly,
+    }),
   paperTradeStop: (paperTradeId: string) =>
     post<{ success: boolean; data: any }>('/paper-trade/stop', { paper_trade_id: paperTradeId }),
   paperTradeList: () =>

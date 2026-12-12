@@ -1,8 +1,62 @@
 """基金交易属性与策略适用性校验。"""
 
+from copy import deepcopy
+from math import isfinite
 from typing import Any
 
+from backend.core.strategy import Strategy
+
 from backend.models import MarketType
+
+def _finite_number(value) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
+def validated_strategy_params(strategy: type[Strategy], overrides: dict) -> dict:
+    params = deepcopy(strategy.default_params)
+    choices = getattr(strategy, "param_choices", {})
+    for name, value in overrides.items():
+        if name not in params:
+            raise ValueError(f"未知策略参数：{name}")
+        default = params[name]
+        if type(default) is float:
+            valid = _finite_number(value)
+        elif default == "auto" and name in {"bond_vol_multiplier", "shrinkage"}:
+            valid = isinstance(value, str) or _finite_number(value)
+        else:
+            valid = type(value) is type(default)
+        if not valid or (name in choices and value not in choices[name]):
+            raise ValueError(f"策略参数格式无效：{name}")
+        if name == "asset_template" and any(
+            not isinstance(entry, dict) or not isinstance(entry.get("asset_class", "equity"), str)
+            or not _finite_number(entry.get("fixed_weight", 0)) or entry.get("fixed_weight", 0) < 0
+            for entry in value.values()
+        ):
+            raise ValueError("资产模板需要有效的资产类别和非负权重")
+        if name == "views" and any(
+            not isinstance(view, dict)
+            or not all(isinstance(view.get(key, ""), str) for key in ("fund_long", "fund_short", "long", "short"))
+            or not _finite_number(view.get("excess_return", view.get("excess", 0)))
+            for view in value
+        ):
+            raise ValueError("观点需要有效的基金代码和有限的预期超额收益")
+        if type(value) in (int, float):
+            bounds = strategy.param_ranges.get(name, {})
+            if (not _finite_number(value) or value < bounds.get("min", float("-inf"))
+                    or value > bounds.get("max", float("inf"))):
+                raise ValueError(f"策略参数超出范围：{name}")
+            if (name.endswith(("_days", "_years")) or name == "top_n") and value <= 0:
+                raise ValueError(f"策略参数必须大于零：{name}")
+            if name == "rebalance_threshold" and not 0 <= value <= 1:
+                raise ValueError(f"策略参数超出范围：{name}")
+        params[name] = deepcopy(value)
+    return params
+
 
 SUPPORTED_MARKET_TYPES = {"on_exchange", "off_exchange"}
 SUPPORTED_TRADE_MODES = {"t0", "t1", "t2"}

@@ -5,13 +5,13 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from math import isfinite
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 from zoneinfo import ZoneInfo
 
 from .signal import Direction, Order, OrderStatus, Fill, Position, Signal
 from .strategy import Strategy, StrategyContext
 from .event import Event, EventType, EventBus
-from .data import FundNavPoint
+from .data import FundCashDistribution, FundNavPoint
 
 if TYPE_CHECKING:
     from .event import EventBus, EventType
@@ -330,6 +330,11 @@ class T1ExecutionEngine(ExecutionEngine):
         self._redemption_receivables: dict[int, float] = {}
         self._priced: dict[str, PricedFundOrder] = {}
         self._fund_lots: dict[str, list[FundLot]] = {}
+        self._distribution_actions: list[tuple[str, int, FundCashDistribution]] = []
+        self._distribution_entitlements: dict[str, float] = {}
+        self._unpaid_dividends: dict[str, float] = {}
+        self.dividend_log: list[dict] = []
+        self.fund_distributions: list[FundCashDistribution] = []
 
     def set_capital(self, capital: float):
         self._capital = capital
@@ -366,7 +371,7 @@ class T1ExecutionEngine(ExecutionEngine):
     @property
     def portfolio_value(self) -> float:
         """总权益包括待到账赎回资金，只有可用现金可以买入。"""
-        total = self._capital + sum(self._redemption_receivables.values())
+        total = self._capital + sum(self._redemption_receivables.values()) + sum(self._unpaid_dividends.values())
         for sym, pos in self._positions.items():
             price = self._current_prices.get(sym, pos.avg_price)
             total += pos.volume * price
@@ -415,9 +420,55 @@ class T1ExecutionEngine(ExecutionEngine):
         """返回详细交易日志"""
         return list(self._trade_log)
 
+    def set_fund_distributions(self, events: Iterable[FundCashDistribution]) -> None:
+        self.fund_distributions = list(dict.fromkeys(events))
+        actions = []
+        for event in self.fund_distributions:
+            actions.extend(((event.record_date, 0, event), (event.ex_date, 1, event)))
+            if event.payment_date:
+                actions.append((event.payment_date, 2, event))
+        self._distribution_actions = sorted(actions, key=lambda item: (item[0], item[1], item[2].key))
+
+    def _eligible_fund_shares(self, symbol: str) -> float:
+        position = self._positions.get(symbol)
+        shares = position.volume if position and position.direction == Direction.LONG else 0.0
+        # These orders were priced before the rights date, even if confirmation is pending.
+        for oid, priced in self._priced.items():
+            signal = self._pending[oid][0]
+            if signal.symbol == symbol:
+                if signal.direction == Direction.LONG:
+                    shares += priced.volume
+                elif signal.direction == Direction.CLOSE_LONG:
+                    shares -= priced.volume
+        return max(0.0, shares)
+
+    def _advance_distributions(self, previous: str, today: str) -> None:
+        for stamp, action, event in self._distribution_actions:
+            if stamp > today:
+                break
+            if stamp <= previous:
+                continue
+            key = event.key
+            if action == 0:
+                amount = round(self._eligible_fund_shares(event.symbol) * event.per_share, 2)
+                if amount:
+                    self._distribution_entitlements[key] = amount
+            elif action == 1:
+                amount = self._distribution_entitlements.pop(key, 0.0)
+                if amount:
+                    self._unpaid_dividends[key] = amount
+                    self.dividend_log.append({
+                        "symbol": event.symbol, "date": event.ex_date, "payment_date": event.payment_date,
+                        "amount": amount,
+                    })
+            else:
+                self._capital += self._unpaid_dividends.pop(key, 0.0)
+
     def advance_session(self, bar_date: str) -> int:
         if bar_date not in self._session_numbers:
             session_number = len(self._session_numbers)
+            previous = next(reversed(self._session_numbers), "")
+            self._advance_distributions(previous, bar_date)
             self._session_numbers[bar_date] = session_number
             self._capital += self._redemption_receivables.pop(session_number, 0.0)
         return self._session_numbers[bar_date]
@@ -1064,7 +1115,7 @@ class BacktestEngine:
 
     def run(self, *, warmup_bars: int = 0) -> BacktestReport:
         """事件循环 — 预热阶段只更新指标，不执行交易。"""
-        from .risk import RiskPipeline, RiskLevel, RiskContext
+        from .risk import RiskPipeline, RiskLevel, RiskContext, mark_fund_risk, fund_signal_verdicts
 
         bus = self._event_bus or EventBus()
         strategy = self._strategy
@@ -1133,27 +1184,13 @@ class BacktestEngine:
             }
             return portfolio
 
-        def _mark_fund_risk(*, final: bool = False):
-            value = execution.portfolio_value
-            if final:
-                risk_ctx.peak_value = max(risk_ctx.peak_value, value)
-            risk_ctx.portfolio_value = value
-            peak = risk_ctx.peak_value
-            start = risk_ctx.extra["day_start_equity"]
-            risk_ctx.max_drawdown = max(0.0, 1 - value / peak) if peak > 0 else 0.0
-            risk_ctx.daily_loss = max(0.0, 1 - value / start) if start > 0 else 0.0
-
         def _submit_signals(bar):
             for signal in _signals_published:
                 if risk_pipeline:
                     if isinstance(execution, FuturesExecutionEngine):
                         signal_results = futures_risk_verdicts(execution, risk_pipeline, risk_ctx, signal)
-                    elif isinstance(execution, T1ExecutionEngine) and signal.direction in (
-                         Direction.CLOSE_LONG, Direction.CLOSE_SHORT,
-                    ):
-                        signal_results = risk_pipeline.run_signal(signal, risk_ctx, skip_checks={
-                            "max_drawdown", "daily_loss", "consecutive_loss",
-                        })
+                    elif isinstance(execution, T1ExecutionEngine):
+                        signal_results = fund_signal_verdicts(risk_pipeline, risk_ctx, signal)
                     else:
                         risk_ctx.daily_signal_count += 1
                         signal_results = risk_pipeline.run_signal(signal, risk_ctx)
@@ -1204,7 +1241,7 @@ class BacktestEngine:
             tradeable = True
             if isinstance(execution, T1ExecutionEngine):
                 execution.mark_bar(bar)
-                _mark_fund_risk()
+                mark_fund_risk(risk_ctx, execution.portfolio_value, final=False)
             if isinstance(execution, FuturesExecutionEngine):
                 tradeable = execution.mark_bar(bar)
                 risk_ctx.peak_value = max(risk_ctx.peak_value, execution.portfolio_value)
@@ -1272,7 +1309,7 @@ class BacktestEngine:
 
             if is_day_end:
                 if isinstance(execution, T1ExecutionEngine):
-                    _mark_fund_risk(final=True)
+                    mark_fund_risk(risk_ctx, execution.portfolio_value)
                 if hasattr(execution, "portfolio_value"):
                     ctx.portfolio_value = execution.portfolio_value
                     risk_ctx.portfolio_value = execution.portfolio_value
