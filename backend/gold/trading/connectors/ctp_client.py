@@ -705,7 +705,8 @@ class CtpClient:
         if pending is not None:
             self._loop.call_soon_threadsafe(self._receive_snapshot, pending.request_id, None, error, True)
 
-    def _broker_query_session(self) -> tuple[tuple[int, int, int], str]:
+    def get_broker_query_session(self) -> tuple[tuple[int, int, int], str]:
+        """Identify the broker session and trading day for grouped queries."""
         with self._native_request('td', require_login=True) as api:
             with self._order_ref_lock:
                 identity = self._generation, self._front_id, self._session_id
@@ -717,7 +718,7 @@ class CtpClient:
             return identity, broker_day
 
     def _snapshot_session(self, trading_day: str) -> tuple:
-        identity, broker_day = self._broker_query_session()
+        identity, broker_day = self.get_broker_query_session()
         if trading_day != broker_day:
             raise CtpQueryError("柜台只支持补查当前交易日")
         return identity
@@ -740,7 +741,7 @@ class CtpClient:
     async def query_settlement_statement(self, trading_day: str) -> dict | None:
         """Check a past daily broker statement and return its receipt only."""
         async with self._order_query_lock:
-            session = await asyncio.to_thread(self._broker_query_session)
+            session = await asyncio.to_thread(self.get_broker_query_session)
             broker_day = session[1]
             try:
                 if len(trading_day) != 8 or len(broker_day) != 8:
@@ -752,7 +753,7 @@ class CtpClient:
             if requested >= current:
                 raise CtpQueryError("只支持核验柜台当前交易日之前的日结算单")
             fragments = await self._fetch_snapshot_rows("settlement", "SettlementInfo", trading_day=trading_day)
-            if await asyncio.to_thread(self._broker_query_session) != session:
+            if await asyncio.to_thread(self.get_broker_query_session) != session:
                 raise CtpQueryError("查询期间柜台交易日或会话发生变化")
             try:
                 return settlement_receipt(fragments, trading_day, self._cfg.broker_id, self._cfg.user_id)

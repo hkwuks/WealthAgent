@@ -149,6 +149,23 @@ class CtpAdapter(TradingAdapter):
     async def query_orders(self, symbol: str = "") -> list[dict]:
         return await self._client.query_orders(symbol)
 
+    async def query_trading_state(self) -> dict:
+        get_session = self._client.get_broker_query_session
+        session = await asyncio.to_thread(get_session)
+        trading_day = session[1]
+        if len(trading_day) != 8 or not trading_day.isascii() or not trading_day.isdigit():
+            raise CtpQueryError("无法确认柜台交易日")
+
+        positions = await self.query_positions()
+        account = await self.query_account()
+        orders = await self.query_orders()
+        status = self.get_status()
+        if await asyncio.to_thread(get_session) != session:
+            raise CtpQueryError("查询期间柜台会话或交易日已变化，请重试")
+
+        status["trading_day"] = trading_day
+        return {"status": status, "account": account, "positions": positions, "orders": orders}
+
     async def query_reconciliation(self, trading_day: str) -> dict:
         if self._journal is None:
             raise CtpQueryError("柜台回报记录尚未启动")

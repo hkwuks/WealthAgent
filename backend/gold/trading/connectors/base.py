@@ -83,6 +83,11 @@ class TradingAdapter(abc.ABC):
         ...
 
     @abc.abstractmethod
+    async def query_trading_state(self) -> dict:
+        """查询同一柜台会话的状态、持仓、资金及委托。"""
+        ...
+
+    @abc.abstractmethod
     async def query_reconciliation(self, trading_day: str) -> dict:
         """查询已记录的柜台回报与本地订单的匹配结果。"""
         ...

@@ -112,6 +112,71 @@ def test_orders_endpoint_returns_service_unavailable(monkeypatch):
     assert error.value.status_code == 503
 
 
+@pytest.mark.parametrize('change', ['session', 'day', None])
+def test_ctp_data_only_returns_one_broker_session(monkeypatch, change):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api import gold_trading
+    from backend.gold.trading.connectors.ctp_adapter import CtpAdapter
+
+    client = make_client()
+    client._front_id, client._session_id = 1, 7
+    broker_day = '20261211'
+    client._td_api = SimpleNamespace(GetTradingDay=lambda: broker_day)
+    client.get_status = lambda: {'md_logged_in': True, 'trading_day': '20261211'}
+    adapter = CtpAdapter.__new__(CtpAdapter)
+    adapter._client = client
+    adapter._name = 'simnow'
+    adapter._journal = None
+    adapter._journal_failed = False
+    adapter._journal_tasks = set()
+    change_pending = change is not None
+
+    async def positions(symbol=''):
+        nonlocal change_pending
+        result = [{'symbol': 'AU_TEST', 'volume': client._session_id}]
+        if change_pending and change == 'session':
+            client._session_id += 1
+            change_pending = False
+        return result
+
+    async def account():
+        return {'balance': 1000}
+
+    async def orders(symbol=''):
+        nonlocal broker_day, change_pending
+        if change_pending and change == 'day':
+            broker_day = '20261214'
+            change_pending = False
+        return []
+
+    async def get_adapter():
+        return adapter
+
+    monkeypatch.setattr(client, 'query_positions', positions)
+    monkeypatch.setattr(client, 'query_account', account)
+    monkeypatch.setattr(client, 'query_orders', orders)
+    monkeypatch.setattr(gold_trading, '_get_adapter', get_adapter)
+    app = FastAPI()
+    app.include_router(gold_trading.router)
+    with TestClient(app) as http:
+        route = '/gold/trading/ctp/data'
+        if change is not None:
+            response = http.get(route)
+            assert response.status_code == 503
+            assert '会话' in response.json()['detail']
+        response = http.get(route)
+
+    assert response.status_code == 200
+    data = response.json()['data']
+    assert data['connected'] is True
+    assert data['status']['trading_day'] == broker_day
+    assert data['status']['adapter'] == 'simnow'
+    assert data['positions'] == [{'symbol': 'AU_TEST', 'volume': 8 if change == 'session' else 7}]
+    assert data['account'] == {'balance': 1000}
+    assert data['orders'] == []
+
+
 @pytest.mark.parametrize("kind", ["positions", "account"])
 def test_disconnected_risk_queries_fail_closed(kind):
     client = make_client()

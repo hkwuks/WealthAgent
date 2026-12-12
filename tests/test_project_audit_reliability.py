@@ -65,6 +65,34 @@ def test_attribution_refuses_missing_real_inputs():
     assert '不足' in result['message']
 
 
+def test_monthly_returns_compound_returns_and_update_statistics(monkeypatch):
+    navs = [{'date': (date(2026, 1, 2) + timedelta(days=i)).isoformat(), 'nav': 100.0}
+            for i in range(30)]
+    navs.extend([
+        {'date': '2026-02-02', 'nav': 110.0},
+        {'date': '2026-02-03', 'nav': 99.0},
+        {'date': '2026-03-02', 'nav': 108.9},
+        {'date': '2026-03-03', 'nav': 119.79},
+        {'date': '2026-04-01', 'nav': 100.06},
+        {'date': '2026-04-02', 'nav': 119.79},
+    ])
+    monkeypatch.setattr(fund_quant, 'get_nav_history', lambda _: navs)
+
+    result = asyncio.run(fund_quant.monthly_returns('000001'))['data']
+
+    assert result['matrix'] == [
+        {'year': 2026, 'month': 1, 'return': 0.0},
+        {'year': 2026, 'month': 2, 'return': -1.0},
+        {'year': 2026, 'month': 3, 'return': 21.0},
+        {'year': 2026, 'month': 4, 'return': 0.0},
+    ]
+    assert result['stats'] == {
+        'positive_months': 3, 'total_months': 4,
+        'avg_positive': 7.0, 'avg_negative': -1.0,
+        'max_positive': 21.0, 'max_negative': -1.0,
+    }
+
+
 def test_executor_does_not_repeat_references_or_claim_estimate_as_fill():
     class Order:
         status = OrderStatus.ACCEPTED
