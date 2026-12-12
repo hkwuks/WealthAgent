@@ -50,13 +50,20 @@ class LiveExecutor:
 
         # 发送到交易后端
         order.status = OrderStatus.PENDING
-        ref = self.adapter.send_order(
-            symbol=signal.symbol,
-            direction=signal.direction,
-            price=signal.price,
-            volume=signal.volume,
-            order_ref=0,
-        )
+        try:
+            ref = self.adapter.send_order(
+                symbol=signal.symbol,
+                direction=signal.direction,
+                price=signal.price,
+                volume=signal.volume,
+                local_order=order.model_dump(mode="json"),
+            )
+        except Exception:
+            return {
+                "order": order.model_dump(), "executed": False,
+                "reason": "委托结果未知，请先核对柜台，避免重复下单",
+                "ctp_ref": None, "ctp_status": "unknown", "sim_trade": None,
+            }
 
         executed = ref > 0
         ctp_status = "sent" if executed else "failed"

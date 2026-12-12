@@ -134,8 +134,10 @@ class CtpClient:
         self._td_logged_in = False
         self._front_id = 0
         self._session_id = 0
-        self._order_ref_lock = threading.Lock()
+        self._trading_day = ""
+        self._order_ref_lock = threading.RLock()
         self._next_order_ref = 1
+        self._request_context: dict[str, tuple[str, int, int]] = {}
 
         # 异步队列
         self.tick_queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
@@ -231,8 +233,9 @@ class CtpClient:
 
             def OnFrontDisconnected(self, nReason):
                 logger.warning(f"[CTP Trader] 交易前置断开 reason={nReason}")
-                client._td_connected = False
-                client._td_logged_in = False
+                with client._order_ref_lock:
+                    client._td_connected = False
+                    client._td_logged_in = False
                 client._order_query_error = "交易连接已断开"
                 client._order_done.set()
                 client._position_query_error = "交易连接已断开"
@@ -254,15 +257,19 @@ class CtpClient:
                     logger.info(f"[CTP Trader] 交易登录成功 front_id={pRspUserLogin.FrontID} session_id={pRspUserLogin.SessionID}")
                     try:
                         next_ref = int(pRspUserLogin.MaxOrderRef or 0) + 1
+                        trading_day = str(pRspUserLogin.TradingDay).strip()
+                        if len(trading_day) != 8 or not trading_day.isdigit():
+                            raise ValueError("invalid trading day")
                     except (AttributeError, TypeError, ValueError):
                         logger.error("[CTP Trader] 柜台委托编号无效，停止下单")
                         client._td_logged_in = False
                         return
-                    client._front_id = pRspUserLogin.FrontID
-                    client._session_id = pRspUserLogin.SessionID
                     with client._order_ref_lock:
+                        client._front_id = pRspUserLogin.FrontID
+                        client._session_id = pRspUserLogin.SessionID
+                        client._trading_day = trading_day
                         client._next_order_ref = max(client._next_order_ref, next_ref)
-                    client._td_logged_in = True
+                        client._td_logged_in = True
                 else:
                     logger.error(f"[CTP Trader] 交易登录失败: {pRspInfo.ErrorID} {pRspInfo.ErrorMsg}")
 
@@ -270,9 +277,21 @@ class CtpClient:
                 ref = pInputOrder.OrderRef
                 if pRspInfo.ErrorID != 0:
                     logger.warning(f"[CTP] 下单失败 ref={ref}: {pRspInfo.ErrorMsg}")
-                    client._notify({"type": "order_rejected", "ref": ref, "error": pRspInfo.ErrorMsg})
+                    self._record_rejection(pInputOrder, pRspInfo)
                 else:
-                    logger.info(f"[CTP] 下单成功 ref={ref}")
+                    logger.info(f"[CTP] 委托请求已响应，等待报单回报 ref={ref}")
+
+            def OnErrRtnOrderInsert(self, pInputOrder, pRspInfo):
+                self._record_rejection(pInputOrder, pRspInfo)
+
+            def _record_rejection(self, pInputOrder, pRspInfo):
+                ref = pInputOrder.OrderRef
+                event = {"type": "order_rejected", "ref": ref,
+                         "error_code": pRspInfo.ErrorID, "error": pRspInfo.ErrorMsg}
+                identity = client._request_context.get(str(ref))
+                if identity is not None:
+                    event.update(trading_day=identity[0], front_id=identity[1], session_id=identity[2])
+                client._notify(event)
 
             def OnRtnOrder(self, pOrder):
                 ref = pOrder.OrderRef
@@ -284,6 +303,12 @@ class CtpClient:
                     "status": status,
                     "traded_volume": pOrder.VolumeTraded,
                     "price": pOrder.LimitPrice,
+                    "front_id": pOrder.FrontID,
+                    "session_id": pOrder.SessionID,
+                    "trading_day": pOrder.TradingDay,
+                    "exchange_id": pOrder.ExchangeID,
+                    "order_sys_id": pOrder.OrderSysID,
+                    "symbol": pOrder.InstrumentID,
                 })
 
             def OnRtnTrade(self, pTrade):
@@ -293,10 +318,13 @@ class CtpClient:
                     "type": "trade",
                     "ref": ref,
                     "symbol": pTrade.InstrumentID,
-                    "direction": "long" if pTrade.Direction == _THOST_OPT_LONG else "short",
+                    "direction": {"0": "long", "1": "short"}.get(pTrade.Direction, "unknown"),
                     "volume": pTrade.Volume,
                     "price": pTrade.Price,
                     "trade_id": pTrade.TradeID,
+                    "trading_day": pTrade.TradingDay,
+                    "exchange_id": pTrade.ExchangeID,
+                    "order_sys_id": pTrade.OrderSysID,
                 })
 
             def OnRspQryInvestorPosition(self, pPosition, pRspInfo, nRequestID, bIsLast):
@@ -440,7 +468,7 @@ class CtpClient:
         self._td_spi = self._TdSpiCls()
         self._td_api.RegisterSpi(self._td_spi)
         self._td_api.RegisterFront(self._cfg.td_address)
-        self._td_api.SubscribePrivateTopic(self._td_module.THOST_TERT_QUICK)  # type: ignore
+        self._td_api.SubscribePrivateTopic(self._td_module.THOST_TERT_RESTART)  # type: ignore
         self._td_api.SubscribePublicTopic(self._td_module.THOST_TERT_QUICK)   # type: ignore
         self._td_api.Init()
 
@@ -472,19 +500,23 @@ class CtpClient:
 
     # ── 下单 ───────────────────────────────────────────────────
 
+    def reserve_order(self) -> tuple[str, int, int, int] | None:
+        with self._order_ref_lock:
+            if not self._td_logged_in or not self._trading_day or not self._front_id or not self._session_id:
+                return None
+            ref = self._next_order_ref
+            self._next_order_ref += 1
+            identity = self._trading_day, self._front_id, self._session_id
+            self._request_context[str(ref)] = identity
+            return *identity, ref
+
     def send_order(self, symbol: str, direction: SignalDirection,
                    price: float, volume: int,
-                   order_ref: int = 0) -> int:
+                   order_ref: int, expected_session: tuple[str, int, int]) -> int:
         if not self._td_logged_in:
             logger.error("[CTP] 未登录，无法下单")
             return -1
-
-        if order_ref:
-            ref = order_ref
-        else:
-            with self._order_ref_lock:
-                ref = self._next_order_ref
-                self._next_order_ref += 1
+        ref = order_ref
 
         field = self._td_module.CThostFtdcInputOrderField()
         field.BrokerID = self._cfg.broker_id
@@ -514,7 +546,12 @@ class CtpClient:
         field.VolumeCondition = "1"
         field.MinVolume = 1
 
-        result = self._td_api.ReqOrderInsert(field, ref)
+        with self._order_ref_lock:
+            if (not self._td_logged_in or expected_session !=
+                    (self._trading_day, self._front_id, self._session_id) or
+                    self._request_context.get(str(ref)) != expected_session):
+                return -1
+            result = self._td_api.ReqOrderInsert(field, ref)
         if result == 0:
             logger.info(f"[CTP] 委托请求已提交: {symbol} {direction.value} {volume}手 @{price} ref={ref}")
         else:

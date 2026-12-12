@@ -1,0 +1,340 @@
+import asyncio
+import threading
+from types import SimpleNamespace
+
+from backend.core.execution_event_journal import ExecutionEventJournal
+from backend.gold.core.models import SignalDirection
+from backend.gold.trading.connectors.ctp_adapter import CtpAdapter
+from backend.gold.trading.connectors.ctp_client import CtpClient
+
+
+def test_events_survive_restart_and_are_isolated_by_account(tmp_path):
+    db = str(tmp_path / 'events.db')
+    first = ExecutionEventJournal(db, 'simnow', 'account-a')
+    event = {'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+             'order_sys_id': ' 123', 'trade_id': 'T1', 'direction': 'long',
+             'ref': '5', 'symbol': 'au0000', 'volume': 1, 'price': 500.0}
+    assert first.append(event)
+    assert not first.append(event)
+    assert ExecutionEventJournal(db, 'simnow', 'account-a').events() == [event]
+    assert ExecutionEventJournal(db, 'simnow', 'account-b').events() == []
+    assert ExecutionEventJournal(db, 'openctp', 'account-a').events() == []
+
+
+def test_conflicting_trade_revisions_are_preserved(tmp_path):
+    journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+    event = {'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+             'order_sys_id': ' 123', 'trade_id': 'T1', 'direction': 'long',
+             'ref': '5', 'symbol': 'au0000', 'volume': 1, 'price': 500.0}
+    assert journal.append(event)
+    corrected = {**event, 'price': 501.0}
+    assert journal.append(corrected)
+    assert journal.events() == [event, corrected]
+
+
+def test_trade_links_only_through_exact_exchange_order_identity(tmp_path):
+    journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+    order = {'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1}
+    journal.register_order(order, '20261211', 4, 8, '5')
+    trade = {'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+             'order_sys_id': ' 123', 'trade_id': 'T1', 'direction': 'long',
+             'ref': '5', 'symbol': 'au0000', 'volume': 1, 'price': 500.0}
+    journal.append(trade)
+    assert journal.reconcile_trades('20261211')[0]['status'] == 'unmatched'
+    broker_order = {'type': 'order_status', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+                    'order_sys_id': ' 123', 'front_id': 4, 'session_id': 8, 'ref': '5',
+                    'status': 'all_traded', 'traded_volume': 1, 'price': 500.0, 'symbol': 'au0000'}
+    journal.append(broker_order)
+    assert journal.reconcile_trades('20261211')[0]['local_order'] == order
+    journal.append({**trade, 'order_sys_id': '123', 'trade_id': 'T2'})
+    assert journal.reconcile_trades('20261211')[1]['status'] == 'unmatched'
+    journal.append({**trade, 'trading_day': '20261212', 'trade_id': 'T3'})
+    assert journal.reconcile_trades('20261212')[0]['status'] == 'unmatched'
+    assert ExecutionEventJournal(journal.db_path, 'openctp', 'account-a').reconcile_trades('20261211') == []
+
+
+def test_ambiguous_exchange_identity_is_not_matched(tmp_path):
+    journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+    for ref in ('1', '2'):
+        journal.register_order({'order_id': f'local-{ref}', 'symbol': 'au0000', 'volume': 1}, '20261211', 4, 8, ref)
+        journal.append({'type': 'order_status', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+                        'order_sys_id': 'same', 'front_id': 4, 'session_id': 8, 'ref': ref})
+    trade = {'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE', 'order_sys_id': 'same',
+             'trade_id': 'T1', 'direction': 'long', 'volume': 1, 'price': 500, 'symbol': 'au0000'}
+    journal.append(trade)
+    assert journal.reconcile_trades('20261211')[0]['status'] == 'unmatched'
+
+
+def test_reconciliation_keeps_conflicting_fills_unconfirmed(tmp_path):
+    journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+    order = {'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1}
+    journal.register_order(order, '20261211', 4, 8, '5')
+    journal.append({'type': 'order_status', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+                    'order_sys_id': ' 123', 'front_id': 4, 'session_id': 8, 'ref': '5'})
+    trade = {'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+             'order_sys_id': ' 123', 'trade_id': 'T1', 'direction': 'long',
+             'ref': '5', 'symbol': 'au0000', 'volume': 1, 'price': 500.0}
+    journal.append(trade)
+    assert journal.reconcile_trades('20261211')[0]['status'] == 'matched'
+    journal.append({**trade, 'price': 501.0})
+    rows = journal.reconcile_trades('20261211')
+    assert len(rows) == 2
+    assert all(row['status'] == 'conflict' and row['local_order'] is None for row in rows)
+
+
+def test_multiple_fills_cannot_exceed_local_order_volume(tmp_path):
+    journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+    journal.register_order({'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1}, '20261211', 4, 8, '5')
+    journal.append({'type': 'order_status', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+                    'order_sys_id': ' 123', 'front_id': 4, 'session_id': 8, 'ref': '5'})
+    trade = {'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+             'order_sys_id': ' 123', 'trade_id': 'T1', 'direction': 'long',
+             'ref': '5', 'symbol': 'au0000', 'volume': 1, 'price': 500.0}
+    journal.append(trade)
+    journal.append({**trade, 'trade_id': 'T2'})
+    assert all(row['status'] == 'conflict' for row in journal.reconcile_trades('20261211'))
+
+
+def test_ctp_trade_callback_exposes_exchange_identity():
+    client = CtpClient.__new__(CtpClient)
+    client._td_module = SimpleNamespace(CThostFtdcTraderSpi=object)
+    events = []
+    client._notify = events.append
+    trade = SimpleNamespace(OrderRef='5', InstrumentID='au0000', Direction='0',
+                            Volume=1, Price=500.0, TradeID='T1', TradingDay='20261211',
+                            ExchangeID='SHFE', OrderSysID=' 123')
+    client._make_td_spi_class()().OnRtnTrade(trade)
+    assert events[0]['exchange_id'] == 'SHFE'
+    assert events[0]['order_sys_id'] == ' 123'
+    assert events[0]['trading_day'] == '20261211'
+    trade.Direction = '?'
+    client._make_td_spi_class()().OnRtnTrade(trade)
+    assert events[1]['direction'] == 'unknown'
+
+
+def test_async_rejection_retains_the_original_submission_identity():
+    client = CtpClient.__new__(CtpClient)
+    client._td_module = SimpleNamespace(CThostFtdcTraderSpi=object)
+    client._request_context = {'5': ('20261211', 4, 8)}
+    events = []
+    client._notify = events.append
+    spi = client._make_td_spi_class()()
+    spi.OnErrRtnOrderInsert(SimpleNamespace(OrderRef='5'), SimpleNamespace(ErrorID=7, ErrorMsg='rejected'))
+    assert events[0]['type'] == 'order_rejected'
+    assert (events[0]['trading_day'], events[0]['front_id'], events[0]['session_id']) == ('20261211', 4, 8)
+    assert events[0]['error_code'] == 7
+
+
+def test_ctp_order_callback_exposes_session_and_exchange_identity():
+    client = CtpClient.__new__(CtpClient)
+    client._td_module = SimpleNamespace(CThostFtdcTraderSpi=object)
+    events = []
+    client._notify = events.append
+    order = SimpleNamespace(OrderRef='5', OrderStatus='3', VolumeTraded=0, LimitPrice=500.0,
+                            FrontID=4, SessionID=8, TradingDay='20261211', ExchangeID='SHFE',
+                            OrderSysID=' 123', InstrumentID='au0000')
+    client._make_td_spi_class()().OnRtnOrder(order)
+    assert (events[0]['front_id'], events[0]['session_id'], events[0]['ref']) == (4, 8, '5')
+    assert events[0]['order_sys_id'] == ' 123'
+
+
+def test_ctp_subscribes_to_current_day_private_event_replay(monkeypatch):
+    client = CtpClient.__new__(CtpClient)
+    topics = []
+    api = SimpleNamespace(RegisterSpi=lambda *_: None, RegisterFront=lambda *_: None,
+                          SubscribePrivateTopic=topics.append, SubscribePublicTopic=lambda *_: None,
+                          Init=lambda: None)
+    factory = SimpleNamespace(CreateFtdcMdApi=lambda *_: api, CreateFtdcTraderApi=lambda *_: api)
+    client._md_module = SimpleNamespace(CThostFtdcMdApi=factory)
+    client._td_module = SimpleNamespace(CThostFtdcTraderApi=factory, THOST_TERT_RESTART=1,
+                                        THOST_TERT_QUICK=2)
+    client._MdSpiCls = client._TdSpiCls = lambda: None
+    client._cfg = SimpleNamespace(md_address='test', td_address='test')
+    monkeypatch.setattr('backend.gold.trading.connectors.ctp_client.os.makedirs', lambda *a, **k: None)
+    client._init_sync()
+    assert topics == [1]
+
+
+def test_adapter_persists_callbacks_and_surfaces_storage_failure(tmp_path):
+    async def run():
+        adapter = CtpAdapter.__new__(CtpAdapter)
+        adapter._journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+        adapter._journal_tasks = set()
+        adapter._journal_lock = asyncio.Lock()
+        adapter._journal_failed = False
+        adapter._client = SimpleNamespace(reserve_order=lambda: ('20261211', 4, 8, 42),
+                                          send_order=lambda *args: 42)
+        adapter._notify = lambda msg: None
+        event = {'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+                 'order_sys_id': ' 123', 'trade_id': 'T1', 'direction': 'long',
+                 'ref': '5', 'symbol': 'au0000', 'volume': 1, 'price': 500.0}
+        adapter._on_client_event(event)
+        assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={'order_id': 'a'}) == -1
+        await asyncio.gather(*adapter._journal_tasks)
+        await asyncio.sleep(0)
+        assert adapter._journal.events() == [event]
+        assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={'order_id': 'a'}) == 42
+
+        def fail(_):
+            raise OSError('storage unavailable')
+        adapter._journal.append = fail
+        adapter._on_client_event(event)
+        await asyncio.gather(*adapter._journal_tasks, return_exceptions=True)
+        await asyncio.sleep(0)
+        assert adapter._journal_failed
+        assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={'order_id': 'b'}) == -1
+    asyncio.run(run())
+
+
+def test_rejection_journal_omits_broker_error_text(tmp_path):
+    async def run():
+        adapter = CtpAdapter.__new__(CtpAdapter)
+        adapter._journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+        adapter._journal_tasks = set()
+        adapter._journal_lock = asyncio.Lock()
+        adapter._journal_failed = False
+        adapter._notify = lambda msg: None
+        adapter._on_client_event({'type': 'order_rejected', 'ref': '5', 'error_code': 7,
+                                  'error': 'sensitive account details'})
+        await asyncio.gather(*adapter._journal_tasks)
+        assert adapter._journal.events() == [{'type': 'order_rejected', 'ref': '5', 'error_code': 7}]
+    asyncio.run(run())
+
+
+def test_overloaded_journal_blocks_submissions():
+    adapter = CtpAdapter.__new__(CtpAdapter)
+    adapter._journal = object()
+    adapter._journal_tasks = set(range(10000))
+    adapter._journal_failed = False
+    adapter._notify = lambda msg: None
+    adapter._on_client_event({'type': 'trade'})
+    assert adapter._journal_failed
+    assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={}) == -1
+
+
+def test_stop_waits_for_pending_broker_events(tmp_path):
+    async def run():
+        adapter = CtpAdapter.__new__(CtpAdapter)
+        adapter._journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+        adapter._journal_tasks = set()
+        adapter._journal_lock = asyncio.Lock()
+        adapter._journal_failed = False
+        adapter._notify = lambda msg: None
+
+        async def stop():
+            pass
+
+        adapter._client = SimpleNamespace(stop=stop)
+        adapter._on_client_event({'type': 'order_rejected', 'ref': '5', 'error_code': 7})
+        await adapter.stop()
+        assert adapter._journal.events() == [{'type': 'order_rejected', 'ref': '5', 'error_code': 7}]
+    asyncio.run(run())
+
+
+def test_local_order_is_persisted_before_broker_submission(tmp_path):
+    journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+    adapter = CtpAdapter.__new__(CtpAdapter)
+    adapter._journal = journal
+    adapter._journal_tasks = set()
+    adapter._journal_failed = False
+    order = {'order_id': 'local-1', 'symbol': 'au0000'}
+
+    def send(*args):
+        assert journal.local_order('20261211', 4, 8, '5') == order
+        assert journal.local_orders('20261211')[0]['submission_state'] == 'prepared'
+        return 5
+
+    adapter._client = SimpleNamespace(reserve_order=lambda: ('20261211', 4, 8, 5), send_order=send)
+    assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order=order) == 5
+    assert journal.local_orders('20261211')[0]['submission_state'] == 'request_sent'
+
+
+def test_registration_failure_blocks_broker_submission(tmp_path):
+    journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+    adapter = CtpAdapter.__new__(CtpAdapter)
+    adapter._journal = journal
+    adapter._journal_tasks = set()
+    adapter._journal_failed = False
+    sent = []
+    adapter._client = SimpleNamespace(reserve_order=lambda: ('20261211', 4, 8, 5),
+                                      send_order=lambda *args: sent.append(args))
+    assert adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={}) == -1
+    assert sent == []
+
+
+def test_session_change_after_reservation_blocks_submission():
+    client = CtpClient.__new__(CtpClient)
+    client._td_logged_in = True
+    client._td_module = SimpleNamespace(CThostFtdcInputOrderField=SimpleNamespace)
+    client._cfg = SimpleNamespace(broker_id='test', user_id='test')
+    client._trading_day, client._front_id, client._session_id = '20261211', 4, 9
+    client._order_ref_lock = threading.Lock()
+    sent = []
+    client._td_api = SimpleNamespace(ReqOrderInsert=lambda *args: sent.append(args))
+    assert client.send_order('au0000', SignalDirection.LONG, 500, 1, 5, ('20261211', 4, 8)) == -1
+    assert sent == []
+
+
+def test_submission_exception_is_reported_as_unknown():
+    from unittest.mock import Mock
+    from backend.gold.core.models import GoldSignal
+    from backend.gold.risk.order_manager import OrderManager
+    from backend.gold.trading.execution.executor import LiveExecutor
+
+    def fail(**kwargs):
+        raise RuntimeError('connection interrupted')
+
+    signal = GoldSignal(signal_id='s', strategy_id='a', strategy_name='test',
+                        symbol='au0000', direction=SignalDirection.LONG, price=500, volume=1)
+    result = LiveExecutor(SimpleNamespace(send_order=fail), OrderManager(data_store=Mock())).execute(signal)
+    assert not result['executed']
+    assert result['ctp_status'] == 'unknown'
+    assert '核对' in result['reason']
+
+
+def test_interrupted_broker_submission_remains_unknown_after_restart(tmp_path):
+    path = str(tmp_path / 'events.db')
+    adapter = CtpAdapter.__new__(CtpAdapter)
+    adapter._journal = ExecutionEventJournal(path, 'simnow', 'account-a')
+    adapter._journal_tasks = set()
+    adapter._journal_failed = False
+
+    def fail(*args):
+        raise OSError('connection interrupted')
+
+    adapter._client = SimpleNamespace(reserve_order=lambda: ('20261211', 4, 8, 5), send_order=fail)
+    import pytest
+    with pytest.raises(OSError):
+        adapter.send_order('au0000', SignalDirection.LONG, 500, 1, local_order={'order_id': 'local-1'})
+    assert ExecutionEventJournal(path, 'simnow', 'account-a').local_orders('20261211')[0]['submission_state'] == 'unknown'
+
+
+def test_reconciliation_api_uses_actual_callbacks_and_reports_limits(tmp_path, monkeypatch):
+    from backend.api import gold_trading
+
+    async def run():
+        adapter = CtpAdapter.__new__(CtpAdapter)
+        adapter._journal = ExecutionEventJournal(str(tmp_path / 'events.db'), 'simnow', 'account-a')
+        adapter._journal_tasks = set()
+        adapter._journal_lock = asyncio.Lock()
+        adapter._journal_failed = False
+        adapter._notify = lambda msg: None
+        order = {'order_id': 'local-1', 'symbol': 'au0000', 'volume': 1}
+        adapter._journal.register_order(order, '20261211', 4, 8, '5')
+        adapter._on_client_event({'type': 'trade', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+                                  'order_sys_id': ' 123', 'trade_id': 'T1', 'direction': 'long',
+                                  'ref': '5', 'symbol': 'au0000', 'volume': 1, 'price': 500.0})
+        adapter._on_client_event({'type': 'order_status', 'trading_day': '20261211', 'exchange_id': 'SHFE',
+                                  'order_sys_id': ' 123', 'front_id': 4, 'session_id': 8, 'ref': '5'})
+
+        async def get_adapter():
+            return adapter
+
+        monkeypatch.setattr(gold_trading, '_get_adapter', get_adapter)
+        result = await gold_trading.get_ctp_reconciliation('20261211')
+        assert result['data']['trades'][0]['local_order'] == order
+        assert result['data']['orders'][0]['submission_state'] == 'prepared'
+        assert result['data']['orders'][0]['provider_events'][0]['order_sys_id'] == ' 123'
+        assert result['data']['recovery_complete'] is False
+        assert result['data']['exchange_corrections_connected'] is False
+    asyncio.run(run())

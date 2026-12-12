@@ -725,7 +725,7 @@ async def _execute_signal_to_ctp(store, signal: GoldSignal) -> dict:
         om = OrderManager(store)
         sim = InternalSimAccount()
         executor = LiveExecutor(adapter, om, sim)
-        result = executor.execute(signal, market_price=signal.price)
+        result = await asyncio.to_thread(executor.execute, signal, market_price=signal.price)
         return {
             "executed": result["executed"],
             "reason": result.get("reason"),
@@ -2055,6 +2055,22 @@ async def get_ctp_orders():
     except CtpQueryError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"success": True, "data": orders}
+
+
+@router.get("/ctp/reconciliation")
+async def get_ctp_reconciliation(trading_day: str = Query(..., pattern=r"^\d{8}$")):
+    """查询本地已接收回报的匹配结果，不代表柜台历史已完整恢复。"""
+    from backend.gold.trading.connectors.ctp_client import CtpQueryError
+    client = await _get_adapter()
+    if client is None:
+        raise HTTPException(status_code=503, detail="交易后端未启用")
+    try:
+        reconciliation = await client.query_reconciliation(trading_day)
+    except CtpQueryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"success": True, "data": {"trading_day": trading_day, **reconciliation,
+                                        "recovery_complete": False,
+                                        "exchange_corrections_connected": False}}
 
 
 @router.get("/ctp/data")

@@ -290,7 +290,7 @@ class AutoTradeEngine:
             om = OrderManager(self.store)
             sim = InternalSimAccount()
             executor = LiveExecutor(self.adapter, om, sim)
-            result = executor.execute(signal, market_price=market_price)
+            result = await asyncio.to_thread(executor.execute, signal, market_price=market_price)
             if result["executed"]:
                 self._risk_checker.record_signal(signal)
                 logger.info(f"[AutoTrade] 委托请求已提交: ref={result.get('ctp_ref')}")

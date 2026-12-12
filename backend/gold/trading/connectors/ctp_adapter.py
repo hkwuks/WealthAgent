@@ -4,8 +4,12 @@ CTP 适配器 — 封装 CtpClient 为 TradingAdapter 接口
 q 与直接使用 CtpClient 的代码完全兼容，
   但新代码应当走 TradingAdapter / create_adapter。
 """
+import asyncio
+
+from backend.core.execution_event_journal import ExecutionEventJournal
+from backend.gold.core.config import gold_settings
 from backend.gold.trading.connectors.base import TradingAdapter
-from backend.gold.trading.connectors.ctp_client import CtpClient
+from backend.gold.trading.connectors.ctp_client import CtpClient, CtpQueryError
 from backend.gold.trading.connectors.ctp_config import CtpConfig
 from backend.gold.core.models import GoldTickData, SignalDirection
 
@@ -17,6 +21,11 @@ class CtpAdapter(TradingAdapter):
         super().__init__()
         self._client = CtpClient(config)
         self._name = name or "simnow"
+        self._config = config
+        self._journal = None
+        self._journal_tasks: set[asyncio.Task] = set()
+        self._journal_lock = asyncio.Lock()
+        self._journal_failed = False
 
         # 把 CtpClient 的回调透传到 TradingAdapter
         self._client.on_tick_callback = self._on_client_tick
@@ -27,7 +36,25 @@ class CtpAdapter(TradingAdapter):
         self._on_tick(tick)
 
     def _on_client_event(self, msg: dict):
+        if msg.get("type") in {"order_status", "order_rejected", "trade"}:
+            # Provider error text can contain sensitive details; persist only its code.
+            event = {key: value for key, value in msg.items() if key != "error"}
+            if len(self._journal_tasks) >= 10000:
+                self._journal_failed = True
+            else:
+                task = asyncio.create_task(self._record_event(event))
+                self._journal_tasks.add(task)
+                task.add_done_callback(self._journal_done)
         self._notify(msg)
+
+    async def _record_event(self, event: dict):
+        async with self._journal_lock:
+            await asyncio.to_thread(self._journal.append, event)
+
+    def _journal_done(self, task: asyncio.Task):
+        self._journal_tasks.discard(task)
+        if task.cancelled() or task.exception() is not None:
+            self._journal_failed = True
 
     @property
     def client(self) -> CtpClient:
@@ -44,17 +71,48 @@ class CtpAdapter(TradingAdapter):
         return self._client.get_main_contract()
 
     async def start(self):
+        self._journal = await asyncio.to_thread(
+            ExecutionEventJournal, gold_settings.gold_db_path,
+            self._name, f"{self._config.broker_id}:{self._config.user_id}",
+        )
+        self._journal_failed = False
         self._client.on_tick_callback = self._on_client_tick
         self._client.event_callback = self._on_client_event
         await self._client.start()
 
     async def stop(self):
         await self._client.stop()
+        await asyncio.sleep(0)
+        if self._journal_tasks:
+            await asyncio.gather(*self._journal_tasks, return_exceptions=True)
 
     def send_order(self, symbol: str, direction: SignalDirection,
-                   price: float, volume: int,
-                   order_ref: int = 0) -> int:
-        return self._client.send_order(symbol, direction, price, volume, order_ref)
+                   price: float, volume: int, *, local_order: dict) -> int:
+        if self._journal is None or self._journal_failed or self._journal_tasks:
+            return -1
+        identity = self._client.reserve_order()
+        if identity is None:
+            return -1
+        day, front, session, ref = identity
+        try:
+            self._journal.register_order(local_order, day, front, session, str(ref))
+        except Exception:
+            self._journal_failed = True
+            return -1
+        try:
+            result = self._client.send_order(symbol, direction, price, volume, ref, identity[:3])
+        except Exception:
+            try:
+                self._journal.mark_submission(local_order['order_id'], 'unknown')
+            except Exception:
+                self._journal_failed = True
+            raise
+        try:
+            self._journal.mark_submission(local_order['order_id'], 'request_sent' if result > 0 else 'failed')
+        except Exception:
+            self._journal_failed = True
+            raise
+        return result
 
     def cancel_order(self, symbol: str, order_ref: int,
                      front_id: int = 0, session_id: int = 0) -> int:
@@ -69,7 +127,20 @@ class CtpAdapter(TradingAdapter):
     async def query_orders(self, symbol: str = "") -> list[dict]:
         return await self._client.query_orders(symbol)
 
+    async def query_reconciliation(self, trading_day: str) -> dict:
+        if self._journal is None:
+            raise CtpQueryError("柜台回报记录尚未启动")
+        if self._journal_tasks:
+            await asyncio.gather(*self._journal_tasks, return_exceptions=True)
+            await asyncio.sleep(0)
+        if self._journal_failed:
+            raise CtpQueryError("柜台回报记录失败，无法确认对账完整性")
+        return await asyncio.to_thread(self._journal.reconciliation, trading_day)
+
     def get_status(self) -> dict:
         s = self._client.get_status()
         s["adapter"] = self._name
+        s["execution_journal"] = "failed" if self._journal_failed else (
+            "pending" if self._journal_tasks else "ready" if self._journal is not None else "not_started"
+        )
         return s

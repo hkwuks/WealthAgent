@@ -13,6 +13,7 @@ def make_client():
     client._cfg = SimpleNamespace(broker_id="test", user_id="test")
     client._td_logged_in = True
     client._td_connected = True
+    client._order_ref_lock = threading.Lock()
     client._notify = lambda event: None
     client._order_result = []
     client._order_done = threading.Event()
