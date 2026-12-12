@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,10 +14,16 @@ from backend.gold.trading.execution.executor import LiveExecutor
 def test_ctp_returns_reference_only_when_request_is_accepted(response, expected):
     client = CtpClient.__new__(CtpClient)
     client._td_logged_in = True
+    client._closing = False
     client._td_module = SimpleNamespace(CThostFtdcInputOrderField=SimpleNamespace)
     client._cfg = SimpleNamespace(broker_id="test", user_id="test")
     client._td_api = SimpleNamespace(ReqOrderInsert=lambda field, ref: response)
-    assert client.send_order("au0000", SignalDirection.LONG, 500, 1, 42) == expected
+    client._trading_day, client._front_id, client._session_id = '20261211', 4, 8
+    client._order_ref_lock = threading.Lock()
+    client._native_condition = threading.Condition(client._order_ref_lock)
+    client._native_inflight = 0
+    client._request_context = {'42': ('20261211', 4, 8)}
+    assert client.send_order("au0000", SignalDirection.LONG, 500, 1, 42, ('20261211', 4, 8)) == expected
 
 
 def test_estimated_fill_does_not_mark_exchange_order_filled():

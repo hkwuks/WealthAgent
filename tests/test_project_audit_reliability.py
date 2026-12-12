@@ -68,13 +68,12 @@ def test_attribution_refuses_missing_real_inputs():
 def test_executor_does_not_repeat_references_or_claim_estimate_as_fill():
     class Order:
         status = OrderStatus.ACCEPTED
-        def model_dump(self): return {}
+        def model_dump(self, **kwargs): return {}
     class Manager:
         def create_from_signal(self, signal): return Order()
     class Adapter:
         def __init__(self): self.refs = []
         def send_order(self, **kwargs):
-            assert kwargs['order_ref'] == 0
             self.refs.append(len(self.refs) + 1)
             return self.refs[-1]
     adapter = Adapter()
@@ -88,25 +87,34 @@ def test_executor_does_not_repeat_references_or_claim_estimate_as_fill():
 def test_client_allocates_unique_refs_for_separate_submissions():
     client = CtpClient.__new__(CtpClient)
     client._td_logged_in = True
+    client._closing = False
     client._td_module = SimpleNamespace(CThostFtdcInputOrderField=SimpleNamespace)
     client._cfg = SimpleNamespace(broker_id='test', user_id='test')
     client._td_api = SimpleNamespace(ReqOrderInsert=lambda field, ref: 0)
     client._order_ref_lock = threading.Lock()
+    client._native_condition = threading.Condition(client._order_ref_lock)
+    client._native_inflight = 0
     client._next_order_ref = 41
-    assert client.send_order('au0000', SignalDirection.LONG, 500, 1) == 41
-    assert client.send_order('au0000', SignalDirection.LONG, 500, 1) == 42
+    client._trading_day, client._front_id, client._session_id = '20261211', 4, 8
+    client._request_context = {}
+    for expected in (41, 42):
+        identity = client.reserve_order()
+        assert identity[-1] == expected
+        assert client.send_order('au0000', SignalDirection.LONG, 500, 1, identity[-1], identity[:3]) == expected
 
 
 def test_login_seeds_order_reference_from_broker():
     client = CtpClient.__new__(CtpClient)
     client._td_module = SimpleNamespace(CThostFtdcTraderSpi=object)
+    client._closing = False
+    client._generation = 1
     client._order_ref_lock = threading.Lock()
     client._next_order_ref = 1
     spi = client._make_td_spi_class()()
-    spi.OnRspUserLogin(SimpleNamespace(FrontID=1, SessionID=2, MaxOrderRef='42'),
+    spi.OnRspUserLogin(SimpleNamespace(FrontID=1, SessionID=2, MaxOrderRef='42', TradingDay='20261211'),
                        SimpleNamespace(ErrorID=0), 1, True)
     assert client._next_order_ref == 43
-    spi.OnRspUserLogin(SimpleNamespace(FrontID=1, SessionID=2, MaxOrderRef='bad'),
+    spi.OnRspUserLogin(SimpleNamespace(FrontID=1, SessionID=2, MaxOrderRef='bad', TradingDay='20261211'),
                        SimpleNamespace(ErrorID=0), 1, True)
     assert client._td_logged_in is False
 

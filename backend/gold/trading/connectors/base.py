@@ -50,8 +50,7 @@ class TradingAdapter(abc.ABC):
 
     @abc.abstractmethod
     def send_order(self, symbol: str, direction: SignalDirection,
-                   price: float, volume: int,
-                   order_ref: int = 0) -> int:
+                   price: float, volume: int, *, local_order: dict) -> int:
         """
         下单
 
@@ -81,6 +80,11 @@ class TradingAdapter(abc.ABC):
     @abc.abstractmethod
     async def query_orders(self, symbol: str = "") -> list[dict]:
         """查询当日委托"""
+        ...
+
+    @abc.abstractmethod
+    async def query_reconciliation(self, trading_day: str) -> dict:
+        """查询已记录的柜台回报与本地订单的匹配结果。"""
         ...
 
     # ── 状态 ──────────────────────────────────────────────

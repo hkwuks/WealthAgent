@@ -12,6 +12,7 @@ import asyncio
 import os
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Callable, Optional
 
@@ -96,6 +97,10 @@ class CtpQueryError(RuntimeError):
     """柜台查询失败；不能将失败解释为没有委托。"""
 
 
+class CtpRequestUnavailable(CtpQueryError):
+    """原生请求尚未发送，连接或会话已不可用。"""
+
+
 class CtpClient:
     """
     CTP 客户端 — 行情订阅 + 交易下单
@@ -128,14 +133,21 @@ class CtpClient:
 
         # 状态
         self._running = False
+        self._closing = False
+        self._lifecycle_lock = asyncio.Lock()
+        self._generation = 0
         self._md_connected = False
         self._td_connected = False
         self._md_logged_in = False
         self._td_logged_in = False
         self._front_id = 0
         self._session_id = 0
-        self._order_ref_lock = threading.Lock()
+        self._trading_day = ""
+        self._order_ref_lock = threading.RLock()
+        self._native_condition = threading.Condition(self._order_ref_lock)
+        self._native_inflight = 0
         self._next_order_ref = 1
+        self._request_context: dict[str, tuple[str, int, int]] = {}
 
         # 异步队列
         self.tick_queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
@@ -172,32 +184,43 @@ class CtpClient:
         class CtpMdSpi(client._md_module.CThostFtdcMdSpi):
             def __init__(self):
                 super().__init__()
+                self._generation = client._generation
 
             def OnFrontConnected(self):
-                logger.info("[CTP Md] 行情前置连接成功")
-                client._md_connected = True
-                client._notify({"type": "md_connected", "ok": True})
-                field = client._md_module.CThostFtdcReqUserLoginField()
-                field.BrokerID = client._cfg.broker_id
-                field.UserID = client._cfg.user_id
-                field.Password = client._cfg.password
-                client._md_api.ReqUserLogin(field, 1)
+                try:
+                    with client._native_request('md', expected_generation=self._generation) as api:
+                        client._md_connected = True
+                        client._notify({"type": "md_connected", "ok": True})
+                        field = client._md_module.CThostFtdcReqUserLoginField()
+                        field.BrokerID = client._cfg.broker_id
+                        field.UserID = client._cfg.user_id
+                        field.Password = client._cfg.password
+                        api.ReqUserLogin(field, 1)
+                except CtpRequestUnavailable:
+                    return
 
             def OnFrontDisconnected(self, nReason):
+                with client._order_ref_lock:
+                    if self._generation != client._generation:
+                        return
+                    client._md_connected = False
+                    client._md_logged_in = False
+                    client._notify({"type": "md_connected", "ok": False})
                 logger.warning(f"[CTP Md] 行情前置断开 reason={nReason}")
-                client._md_connected = False
-                client._md_logged_in = False
-                client._notify({"type": "md_connected", "ok": False})
 
             def OnRspUserLogin(self, pRspUserLogin, pRspInfo, nRequestID, bIsLast):
                 if pRspInfo.ErrorID == 0:
-                    logger.info(f"[CTP Md] 行情登录成功")
-                    client._md_logged_in = True
-                    client._subscribe_symbols()
+                    with client._order_ref_lock:
+                        if client._closing or client._md_api is None or self._generation != client._generation:
+                            return
+                        client._md_logged_in = True
+                    client._subscribe_symbols(self._generation)
                 else:
                     logger.error(f"[CTP Md] 行情登录失败: {pRspInfo.ErrorID} {pRspInfo.ErrorMsg}")
 
             def OnRtnDepthMarketData(self, pData):
+                if self._generation != client._generation:
+                    return
                 tick = GoldTickData(
                     symbol=pData.InstrumentID,
                     exchange="SHFE",
@@ -218,11 +241,15 @@ class CtpClient:
             def __init__(self):
                 super().__init__()
                 self._authenticated = False
+                self._generation = client._generation
 
             def OnFrontConnected(self):
+                with client._order_ref_lock:
+                    if client._closing or self._generation != client._generation:
+                        return
+                    client._td_connected = True
+                    client._notify({"type": "td_connected", "ok": True})
                 logger.info("[CTP Trader] 交易前置连接成功")
-                client._td_connected = True
-                client._notify({"type": "td_connected", "ok": True})
                 if client._cfg.needs_auth:
                     self._authenticate()
                 else:
@@ -230,18 +257,23 @@ class CtpClient:
                     self._login()
 
             def OnFrontDisconnected(self, nReason):
+                with client._order_ref_lock:
+                    if self._generation != client._generation:
+                        return
+                    client._td_connected = False
+                    client._td_logged_in = False
+                    client._order_query_error = "交易连接已断开"
+                    client._order_done.set()
+                    client._position_query_error = "交易连接已断开"
+                    client._account_query_error = "交易连接已断开"
+                    client._position_done.set()
+                    client._account_done.set()
+                    client._notify({"type": "td_connected", "ok": False})
                 logger.warning(f"[CTP Trader] 交易前置断开 reason={nReason}")
-                client._td_connected = False
-                client._td_logged_in = False
-                client._order_query_error = "交易连接已断开"
-                client._order_done.set()
-                client._position_query_error = "交易连接已断开"
-                client._account_query_error = "交易连接已断开"
-                client._position_done.set()
-                client._account_done.set()
-                client._notify({"type": "td_connected", "ok": False})
 
             def OnRspAuthenticate(self, pRspAuthenticate, pRspInfo, nRequestID, bIsLast):
+                if client._closing or self._generation != client._generation:
+                    return
                 if pRspInfo.ErrorID == 0:
                     logger.info("[CTP Trader] 认证成功")
                     self._authenticated = True
@@ -250,56 +282,103 @@ class CtpClient:
                     logger.warning(f"[CTP Trader] 认证失败 ({pRspInfo.ErrorID}:{pRspInfo.ErrorMsg}), 不登录")
 
             def OnRspUserLogin(self, pRspUserLogin, pRspInfo, nRequestID, bIsLast):
+                if self._generation != client._generation:
+                    return
                 if pRspInfo.ErrorID == 0:
-                    logger.info(f"[CTP Trader] 交易登录成功 front_id={pRspUserLogin.FrontID} session_id={pRspUserLogin.SessionID}")
                     try:
                         next_ref = int(pRspUserLogin.MaxOrderRef or 0) + 1
+                        trading_day = str(pRspUserLogin.TradingDay).strip()
+                        if len(trading_day) != 8 or not trading_day.isdigit():
+                            raise ValueError("invalid trading day")
                     except (AttributeError, TypeError, ValueError):
                         logger.error("[CTP Trader] 柜台委托编号无效，停止下单")
                         client._td_logged_in = False
                         return
-                    client._front_id = pRspUserLogin.FrontID
-                    client._session_id = pRspUserLogin.SessionID
                     with client._order_ref_lock:
+                        if client._closing or self._generation != client._generation:
+                            return
+                        client._front_id = pRspUserLogin.FrontID
+                        client._session_id = pRspUserLogin.SessionID
+                        client._trading_day = trading_day
                         client._next_order_ref = max(client._next_order_ref, next_ref)
-                    client._td_logged_in = True
+                        client._td_logged_in = True
+                    logger.info(f"[CTP Trader] 交易登录成功 front_id={pRspUserLogin.FrontID} session_id={pRspUserLogin.SessionID}")
                 else:
                     logger.error(f"[CTP Trader] 交易登录失败: {pRspInfo.ErrorID} {pRspInfo.ErrorMsg}")
 
             def OnRspOrderInsert(self, pInputOrder, pRspInfo, nRequestID, bIsLast):
+                if self._generation != client._generation:
+                    return
                 ref = pInputOrder.OrderRef
                 if pRspInfo.ErrorID != 0:
                     logger.warning(f"[CTP] 下单失败 ref={ref}: {pRspInfo.ErrorMsg}")
-                    client._notify({"type": "order_rejected", "ref": ref, "error": pRspInfo.ErrorMsg})
+                    self._record_rejection(pInputOrder, pRspInfo)
                 else:
-                    logger.info(f"[CTP] 下单成功 ref={ref}")
+                    logger.info(f"[CTP] 委托请求已响应，等待报单回报 ref={ref}")
+
+            def OnErrRtnOrderInsert(self, pInputOrder, pRspInfo):
+                if self._generation != client._generation:
+                    return
+                self._record_rejection(pInputOrder, pRspInfo)
+
+            def _record_rejection(self, pInputOrder, pRspInfo):
+                ref = pInputOrder.OrderRef
+                event = {"type": "order_rejected", "ref": ref,
+                         "error_code": pRspInfo.ErrorID, "error": pRspInfo.ErrorMsg}
+                identity = client._request_context.get(str(ref))
+                if identity is not None:
+                    event.update(trading_day=identity[0], front_id=identity[1], session_id=identity[2])
+                with client._order_ref_lock:
+                    if self._generation == client._generation:
+                        client._notify(event)
 
             def OnRtnOrder(self, pOrder):
+                if self._generation != client._generation:
+                    return
                 ref = pOrder.OrderRef
                 status = _ORDER_STATUS_MAP.get(pOrder.OrderStatus, "unknown")
                 logger.info(f"[CTP] 订单状态 ref={ref} status={status} traded={pOrder.VolumeTraded}")
-                client._notify({
+                event = {
                     "type": "order_status",
                     "ref": ref,
                     "status": status,
                     "traded_volume": pOrder.VolumeTraded,
                     "price": pOrder.LimitPrice,
-                })
+                    "front_id": pOrder.FrontID,
+                    "session_id": pOrder.SessionID,
+                    "trading_day": pOrder.TradingDay,
+                    "exchange_id": pOrder.ExchangeID,
+                    "order_sys_id": pOrder.OrderSysID,
+                    "symbol": pOrder.InstrumentID,
+                }
+                with client._order_ref_lock:
+                    if self._generation == client._generation:
+                        client._notify(event)
 
             def OnRtnTrade(self, pTrade):
+                if self._generation != client._generation:
+                    return
                 ref = pTrade.OrderRef
                 logger.info(f"[CTP] 成交 ref={ref} {pTrade.InstrumentID} {pTrade.Direction} {pTrade.Volume}手 @{pTrade.Price}")
-                client._notify({
+                event = {
                     "type": "trade",
                     "ref": ref,
                     "symbol": pTrade.InstrumentID,
-                    "direction": "long" if pTrade.Direction == _THOST_OPT_LONG else "short",
+                    "direction": {"0": "long", "1": "short"}.get(pTrade.Direction, "unknown"),
                     "volume": pTrade.Volume,
                     "price": pTrade.Price,
                     "trade_id": pTrade.TradeID,
-                })
+                    "trading_day": pTrade.TradingDay,
+                    "exchange_id": pTrade.ExchangeID,
+                    "order_sys_id": pTrade.OrderSysID,
+                }
+                with client._order_ref_lock:
+                    if self._generation == client._generation:
+                        client._notify(event)
 
             def OnRspQryInvestorPosition(self, pPosition, pRspInfo, nRequestID, bIsLast):
+                if self._generation != client._generation:
+                    return
                 if nRequestID != client._position_request_id:
                     return
                 if pRspInfo and pRspInfo.ErrorID:
@@ -325,6 +404,8 @@ class CtpClient:
                     client._position_done.set()
 
             def OnRspQryTradingAccount(self, pAccount, pRspInfo, nRequestID, bIsLast):
+                if self._generation != client._generation:
+                    return
                 if nRequestID != client._account_request_id:
                     return
                 if pRspInfo and pRspInfo.ErrorID:
@@ -343,6 +424,8 @@ class CtpClient:
                     client._account_done.set()
 
             def OnRspQryOrder(self, pOrder, pRspInfo, nRequestID, bIsLast):
+                if self._generation != client._generation:
+                    return
                 if nRequestID != client._order_request_id:
                     return
                 if pRspInfo and pRspInfo.ErrorID:
@@ -363,21 +446,28 @@ class CtpClient:
 
             def _authenticate(self):
                 try:
-                    field = client._td_module.CThostFtdcReqAuthenticateField()
-                    field.BrokerID = client._cfg.broker_id
-                    field.UserID = client._cfg.user_id
-                    field.AppID = client._cfg.app_id
-                    field.AuthCode = client._cfg.auth_code
-                    client._td_api.ReqAuthenticate(field, 1)
+                    with client._native_request('td', expected_generation=self._generation) as api:
+                        field = client._td_module.CThostFtdcReqAuthenticateField()
+                        field.BrokerID = client._cfg.broker_id
+                        field.UserID = client._cfg.user_id
+                        field.AppID = client._cfg.app_id
+                        field.AuthCode = client._cfg.auth_code
+                        api.ReqAuthenticate(field, 1)
+                except CtpRequestUnavailable:
+                    return
                 except Exception as e:
                     logger.warning(f"[CTP Trader] 认证失败 ({e}), 不登录")
 
             def _login(self):
-                field = client._td_module.CThostFtdcReqUserLoginField()
-                field.BrokerID = client._cfg.broker_id
-                field.UserID = client._cfg.user_id
-                field.Password = client._cfg.password
-                client._td_api.ReqUserLogin(field, 2)
+                try:
+                    with client._native_request('td', expected_generation=self._generation) as api:
+                        field = client._td_module.CThostFtdcReqUserLoginField()
+                        field.BrokerID = client._cfg.broker_id
+                        field.UserID = client._cfg.user_id
+                        field.Password = client._cfg.password
+                        api.ReqUserLogin(field, 2)
+                except CtpRequestUnavailable:
+                    return
 
         return CtpTraderSpi
 
@@ -400,25 +490,44 @@ class CtpClient:
     # ── 生命周期 ──────────────────────────────────────────────
 
     async def start(self):
-        if self._running:
-            logger.warning("[CTP] 已在运行")
-            return
+        async with self._lifecycle_lock:
+            if self._running:
+                logger.warning("[CTP] 已在运行")
+                return
 
-        valid, msg = self._cfg.is_valid()
-        if not valid:
-            logger.warning(f"[CTP] {msg}")
-            return
+            valid, msg = self._cfg.is_valid()
+            if not valid:
+                logger.warning(f"[CTP] {msg}")
+                return
 
-        self._running = True
-        self._position_result = []
-        self._account_result = {}
-        self._order_result = []
+            self._closing = False
+            self._running = True
+            with self._order_ref_lock:
+                self._generation += 1
+            self._position_result = []
+            self._account_result = {}
+            self._order_result = []
 
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, self._init_sync)
+            init_task = asyncio.create_task(asyncio.to_thread(self._init_sync))
+            try:
+                await asyncio.shield(init_task)
+            except asyncio.CancelledError:
+                self._closing = True
+                self._running = False
+                try:
+                    await init_task
+                finally:
+                    await asyncio.to_thread(self._release_sync)
+                raise
+            except Exception:
+                self._closing = True
+                self._running = False
+                await asyncio.to_thread(self._release_sync)
+                raise
 
-        self._start_monitor()
-        logger.info("[CTP] 初始化完成（后台线程连接中）")
+            if not self._closing:
+                self._start_monitor()
+                logger.info("[CTP] 初始化完成（后台线程连接中）")
 
     def _init_sync(self):
         """CTP API 同步初始化（在线程池中运行）"""
@@ -440,51 +549,105 @@ class CtpClient:
         self._td_spi = self._TdSpiCls()
         self._td_api.RegisterSpi(self._td_spi)
         self._td_api.RegisterFront(self._cfg.td_address)
-        self._td_api.SubscribePrivateTopic(self._td_module.THOST_TERT_QUICK)  # type: ignore
+        self._td_api.SubscribePrivateTopic(self._td_module.THOST_TERT_RESTART)  # type: ignore
         self._td_api.SubscribePublicTopic(self._td_module.THOST_TERT_QUICK)   # type: ignore
         self._td_api.Init()
 
     async def stop(self):
         """关闭 CTP 连接"""
-        self._running = False
-        # ponytail: openctp_tts 的 Release() 会 segfault，只置空引用
-        if self._cfg.mode == "openctp":
-            self._md_api = None
-            self._td_api = None
-        else:
-            if self._md_api:
-                self._md_api.Release()
-                self._md_api = None
-            if self._td_api:
-                self._td_api.Release()
-                self._td_api = None
-        self._md_connected = False
-        self._td_connected = False
-        self._md_logged_in = False
-        self._td_logged_in = False
-        self._order_query_error = "交易连接已关闭"
-        self._order_done.set()
-        self._position_query_error = "交易连接已关闭"
-        self._account_query_error = "交易连接已关闭"
-        self._position_done.set()
-        self._account_done.set()
-        logger.info("[CTP] 已关闭")
+        self._closing = True
+        stop_task = asyncio.create_task(self._stop_locked())
+        try:
+            await asyncio.shield(stop_task)
+        except asyncio.CancelledError:
+            await stop_task
+            raise
+
+    async def _stop_locked(self):
+        async with self._lifecycle_lock:
+            self._running = False
+            self._md_connected = self._td_connected = False
+            self._md_logged_in = self._td_logged_in = False
+            self._order_query_error = "交易连接已关闭"
+            self._position_query_error = "交易连接已关闭"
+            self._account_query_error = "交易连接已关闭"
+            self._order_done.set()
+            self._position_done.set()
+            self._account_done.set()
+            await asyncio.to_thread(self._release_sync)
+            logger.info("[CTP] 已关闭")
+
+    def _release_sync(self):
+        # Wait for in-flight native requests; never hold the lock during Release,
+        # which can itself wait for a callback needing this lock.
+        with self._native_condition:
+            while self._native_inflight:
+                self._native_condition.wait()
+            md_api, td_api = self._md_api, self._td_api
+            self._md_api = self._td_api = None
+            self._md_connected = self._td_connected = False
+            self._md_logged_in = self._td_logged_in = False
+        # openctp_tts 的 Release() 会 segfault，只置空引用。
+        try:
+            if self._cfg.mode != "openctp":
+                try:
+                    if md_api:
+                        md_api.Release()
+                finally:
+                    if td_api:
+                        td_api.Release()
+        finally:
+            with self._order_ref_lock:
+                self._generation += 1
+
+    @contextmanager
+    def _native_request(self, kind: str, *, require_login: bool = False,
+                        expected_session: tuple[str, int, int] = None, ref: int = None,
+                        expected_generation: int = None):
+        with self._native_condition:
+            api = self._td_api if kind == 'td' else self._md_api
+            if self._closing or api is None or (require_login and not self._td_logged_in):
+                raise CtpRequestUnavailable("交易连接已关闭或未登录")
+            if expected_generation is not None and expected_generation != self._generation:
+                raise CtpRequestUnavailable("连接已更新")
+            if expected_session is not None and (
+                expected_session != (self._trading_day, self._front_id, self._session_id)
+                or self._request_context.get(str(ref)) != expected_session
+            ):
+                raise CtpRequestUnavailable("交易会话已变化")
+            self._native_inflight += 1
+        try:
+            yield api
+        finally:
+            with self._native_condition:
+                self._native_inflight -= 1
+                self._native_condition.notify_all()
+
+    def _submit_query(self, method: str, field, request_id: int) -> int:
+        with self._native_request('td', require_login=True) as api:
+            return getattr(api, method)(field, request_id)
 
     # ── 下单 ───────────────────────────────────────────────────
 
+    def reserve_order(self) -> tuple[str, int, int, int] | None:
+        if self._closing:
+            return None
+        with self._order_ref_lock:
+            if self._closing or not self._td_logged_in or not self._trading_day or not self._front_id or not self._session_id:
+                return None
+            ref = self._next_order_ref
+            self._next_order_ref += 1
+            identity = self._trading_day, self._front_id, self._session_id
+            self._request_context[str(ref)] = identity
+            return *identity, ref
+
     def send_order(self, symbol: str, direction: SignalDirection,
                    price: float, volume: int,
-                   order_ref: int = 0) -> int:
-        if not self._td_logged_in:
+                   order_ref: int, expected_session: tuple[str, int, int]) -> int:
+        if self._closing or not self._td_logged_in:
             logger.error("[CTP] 未登录，无法下单")
             return -1
-
-        if order_ref:
-            ref = order_ref
-        else:
-            with self._order_ref_lock:
-                ref = self._next_order_ref
-                self._next_order_ref += 1
+        ref = order_ref
 
         field = self._td_module.CThostFtdcInputOrderField()
         field.BrokerID = self._cfg.broker_id
@@ -514,7 +677,15 @@ class CtpClient:
         field.VolumeCondition = "1"
         field.MinVolume = 1
 
-        result = self._td_api.ReqOrderInsert(field, ref)
+        try:
+            with self._native_request('td', require_login=True, expected_session=expected_session, ref=ref) as api:
+                result = api.ReqOrderInsert(field, ref)
+                with self._order_ref_lock:
+                    if (self._closing or not self._td_logged_in or expected_session !=
+                            (self._trading_day, self._front_id, self._session_id)):
+                        raise RuntimeError("交易会话变化，委托结果未知")
+        except CtpRequestUnavailable:
+            return -1
         if result == 0:
             logger.info(f"[CTP] 委托请求已提交: {symbol} {direction.value} {volume}手 @{price} ref={ref}")
         else:
@@ -532,15 +703,23 @@ class CtpClient:
         field.FrontID = front_id or self._front_id
         field.SessionID = session_id or self._session_id
         field.ActionFlag = "0"  # 删除
-        return self._td_api.ReqOrderAction(field, 1)
+        try:
+            with self._native_request('td', require_login=True) as api:
+                result = api.ReqOrderAction(field, 1)
+                with self._order_ref_lock:
+                    if self._closing or not self._td_logged_in:
+                        raise RuntimeError("交易会话变化，撤单结果未知")
+                return result
+        except CtpRequestUnavailable:
+            return -1
 
     # ── 查询 ───────────────────────────────────────────────────
 
     async def query_positions(self, symbol: str = "") -> list[dict]:
-        if not self._td_logged_in:
+        if self._closing or not self._td_logged_in:
             raise CtpQueryError("交易柜台未登录")
         async with self._risk_query_lock:
-            if not self._td_logged_in:
+            if self._closing or not self._td_logged_in:
                 raise CtpQueryError("交易柜台未登录")
             self._position_result = []
             self._position_query_error = None
@@ -552,7 +731,7 @@ class CtpClient:
             field.InvestorID = self._cfg.user_id
             if symbol:
                 field.InstrumentID = symbol
-            result = self._td_api.ReqQryInvestorPosition(field, self._position_request_id)
+            result = await asyncio.to_thread(self._submit_query, 'ReqQryInvestorPosition', field, self._position_request_id)
             if result != 0:
                 raise CtpQueryError(f"柜台未接受持仓查询: {result}")
             if not await asyncio.to_thread(self._position_done.wait, 5.0):
@@ -562,10 +741,10 @@ class CtpClient:
             return list(self._position_result)
 
     async def query_account(self) -> dict:
-        if not self._td_logged_in:
+        if self._closing or not self._td_logged_in:
             raise CtpQueryError("交易柜台未登录")
         async with self._risk_query_lock:
-            if not self._td_logged_in:
+            if self._closing or not self._td_logged_in:
                 raise CtpQueryError("交易柜台未登录")
             self._account_result = {}
             self._account_query_error = None
@@ -575,7 +754,7 @@ class CtpClient:
             field = self._td_module.CThostFtdcQryTradingAccountField()
             field.BrokerID = self._cfg.broker_id
             field.InvestorID = self._cfg.user_id
-            result = self._td_api.ReqQryTradingAccount(field, self._account_request_id)
+            result = await asyncio.to_thread(self._submit_query, 'ReqQryTradingAccount', field, self._account_request_id)
             if result != 0:
                 raise CtpQueryError(f"柜台未接受资金查询: {result}")
             if not await asyncio.to_thread(self._account_done.wait, 5.0):
@@ -588,7 +767,7 @@ class CtpClient:
 
     async def query_orders(self, symbol: str = "") -> list[dict]:
         async with self._order_query_lock:
-            if not self._td_logged_in:
+            if self._closing or not self._td_logged_in:
                 raise CtpQueryError("交易柜台未登录")
             self._order_result = []
             self._order_query_error = None
@@ -599,7 +778,7 @@ class CtpClient:
             field.InvestorID = self._cfg.user_id
             if symbol:
                 field.InstrumentID = symbol
-            result = self._td_api.ReqQryOrder(field, self._order_request_id)
+            result = await asyncio.to_thread(self._submit_query, 'ReqQryOrder', field, self._order_request_id)
             if result != 0:
                 raise CtpQueryError(f"柜台未接受委托查询: {result}")
             done = await asyncio.to_thread(self._order_done.wait, 5.0)
@@ -614,10 +793,10 @@ class CtpClient:
     def get_status(self) -> dict:
         return {
             "running": self._running,
-            "md_connected": self._md_connected,
-            "td_connected": self._td_connected,
-            "md_logged_in": self._md_logged_in,
-            "td_logged_in": self._td_logged_in,
+            "md_connected": self._md_connected and not self._closing,
+            "td_connected": self._td_connected and not self._closing,
+            "md_logged_in": self._md_logged_in and not self._closing,
+            "td_logged_in": self._td_logged_in and not self._closing,
             "symbols": self._cfg.symbols,
             "main_contract": self.get_main_contract(),
             "open_interest": dict(self._open_interest_map),
@@ -643,8 +822,12 @@ class CtpClient:
         else:
             logger.debug(f"[CTP] event (no callback): {msg.get('type')}")
 
-    def _subscribe_symbols(self):
-        ret = self._md_api.SubscribeMarketData(self._cfg.symbols)
+    def _subscribe_symbols(self, generation: int):
+        try:
+            with self._native_request('md', expected_generation=generation) as api:
+                ret = api.SubscribeMarketData(self._cfg.symbols)
+        except CtpRequestUnavailable:
+            return
         logger.info(f"[CTP] 订阅行情: {self._cfg.symbols} ret={ret}")
 
     def _start_monitor(self):
