@@ -81,10 +81,12 @@ class CtpAdapter(TradingAdapter):
         await self._client.start()
 
     async def stop(self):
-        await self._client.stop()
-        await asyncio.sleep(0)
-        if self._journal_tasks:
-            await asyncio.gather(*self._journal_tasks, return_exceptions=True)
+        try:
+            await self._client.stop()
+        finally:
+            await asyncio.sleep(0)
+            if self._journal_tasks:
+                await asyncio.gather(*self._journal_tasks, return_exceptions=True)
 
     def send_order(self, symbol: str, direction: SignalDirection,
                    price: float, volume: int, *, local_order: dict) -> int:

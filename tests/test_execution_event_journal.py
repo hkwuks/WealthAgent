@@ -111,6 +111,8 @@ def test_trade_direction_must_match_the_local_execution_side(tmp_path):
 
 def test_ctp_trade_callback_exposes_exchange_identity():
     client = CtpClient.__new__(CtpClient)
+    client._generation = 1
+    client._order_ref_lock = threading.RLock()
     client._td_module = SimpleNamespace(CThostFtdcTraderSpi=object)
     events = []
     client._notify = events.append
@@ -128,6 +130,8 @@ def test_ctp_trade_callback_exposes_exchange_identity():
 
 def test_async_rejection_retains_the_original_submission_identity():
     client = CtpClient.__new__(CtpClient)
+    client._generation = 1
+    client._order_ref_lock = threading.RLock()
     client._td_module = SimpleNamespace(CThostFtdcTraderSpi=object)
     client._request_context = {'5': ('20261211', 4, 8)}
     events = []
@@ -141,6 +145,8 @@ def test_async_rejection_retains_the_original_submission_identity():
 
 def test_ctp_order_callback_exposes_session_and_exchange_identity():
     client = CtpClient.__new__(CtpClient)
+    client._generation = 1
+    client._order_ref_lock = threading.RLock()
     client._td_module = SimpleNamespace(CThostFtdcTraderSpi=object)
     events = []
     client._notify = events.append
@@ -295,10 +301,13 @@ def test_registration_failure_blocks_broker_submission(tmp_path):
 def test_session_change_after_reservation_blocks_submission():
     client = CtpClient.__new__(CtpClient)
     client._td_logged_in = True
+    client._closing = False
     client._td_module = SimpleNamespace(CThostFtdcInputOrderField=SimpleNamespace)
     client._cfg = SimpleNamespace(broker_id='test', user_id='test')
     client._trading_day, client._front_id, client._session_id = '20261211', 4, 9
     client._order_ref_lock = threading.Lock()
+    client._native_condition = threading.Condition(client._order_ref_lock)
+    client._native_inflight = 0
     sent = []
     client._td_api = SimpleNamespace(ReqOrderInsert=lambda *args: sent.append(args))
     assert client.send_order('au0000', SignalDirection.LONG, 500, 1, 5, ('20261211', 4, 8)) == -1

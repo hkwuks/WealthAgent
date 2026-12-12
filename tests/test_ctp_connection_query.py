@@ -13,7 +13,11 @@ def make_client():
     client._cfg = SimpleNamespace(broker_id="test", user_id="test")
     client._td_logged_in = True
     client._td_connected = True
+    client._closing = False
+    client._generation = 1
     client._order_ref_lock = threading.Lock()
+    client._native_condition = threading.Condition(client._order_ref_lock)
+    client._native_inflight = 0
     client._notify = lambda event: None
     client._order_result = []
     client._order_done = threading.Event()
@@ -65,14 +69,18 @@ def test_stale_response_cannot_finish_new_query():
 
 def test_timeout_is_not_an_empty_success(monkeypatch):
     client = make_client()
-    client._td_api = SimpleNamespace(ReqQryOrder=lambda field, request_id: 0)
+    requests = []
+    client._td_api = SimpleNamespace(ReqQryOrder=lambda field, request_id: requests.append(request_id) or 0)
 
-    async def timeout(*args):
-        return False
+    async def timeout(function, *args):
+        if function == client._order_done.wait:
+            return False
+        return function(*args)
 
     monkeypatch.setattr(asyncio, "to_thread", timeout)
     with pytest.raises(CtpQueryError, match="超时"):
         asyncio.run(client.query_orders())
+    assert len(requests) == 1
 
 
 def test_completed_empty_query_is_empty_success():

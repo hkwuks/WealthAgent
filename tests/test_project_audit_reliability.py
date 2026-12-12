@@ -87,10 +87,13 @@ def test_executor_does_not_repeat_references_or_claim_estimate_as_fill():
 def test_client_allocates_unique_refs_for_separate_submissions():
     client = CtpClient.__new__(CtpClient)
     client._td_logged_in = True
+    client._closing = False
     client._td_module = SimpleNamespace(CThostFtdcInputOrderField=SimpleNamespace)
     client._cfg = SimpleNamespace(broker_id='test', user_id='test')
     client._td_api = SimpleNamespace(ReqOrderInsert=lambda field, ref: 0)
     client._order_ref_lock = threading.Lock()
+    client._native_condition = threading.Condition(client._order_ref_lock)
+    client._native_inflight = 0
     client._next_order_ref = 41
     client._trading_day, client._front_id, client._session_id = '20261211', 4, 8
     client._request_context = {}
@@ -103,6 +106,8 @@ def test_client_allocates_unique_refs_for_separate_submissions():
 def test_login_seeds_order_reference_from_broker():
     client = CtpClient.__new__(CtpClient)
     client._td_module = SimpleNamespace(CThostFtdcTraderSpi=object)
+    client._closing = False
+    client._generation = 1
     client._order_ref_lock = threading.Lock()
     client._next_order_ref = 1
     spi = client._make_td_spi_class()()
