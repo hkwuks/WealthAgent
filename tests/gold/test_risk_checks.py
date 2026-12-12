@@ -31,6 +31,23 @@ def test_legacy_gold_risk_applies_engine_opening_limits(direction, held, quantit
 
 
 class TestRiskChecker:
+    def test_pending_opening_orders_count_towards_lots_and_margin(self):
+        checker = RiskChecker.__new__(RiskChecker)
+        checker.config = GoldSettings(max_position_lots=10, max_margin_ratio=0.3, au_multiplier=1)
+        signal = GoldSignal(signal_id="new", strategy_id="test", strategy_name="test",
+                            symbol="au2612", direction=SignalDirection.LONG, price=500, volume=1)
+        pending = [{"symbol": "au2612", "volume": 1, "price": 500, "broker_reported": True}]
+        account = {"balance": 1000, "margin": 100, "pending_open_orders": pending, "frozen_margin": 40}
+        positions = [{"symbol": "au2612", "volume": 9}]
+        assert not checker._check_position_limit(signal, positions, account)["passed"]
+        # Broker frozen margin and the same broker-reported order share the same exposure.
+        assert checker._check_position_limit(signal, [], {**account, "margin": 200})["passed"]
+        # A local submission not yet reflected in broker orders consumes extra margin.
+        local = {"symbol": "au2612", "volume": 1, "price": 500, "broker_reported": False}
+        assert not checker._check_position_limit(
+            signal, [], {**account, "margin": 200, "pending_open_orders": [*pending, local]},
+        )["passed"]
+
     def test_passes_clean_signal(self):
         signal = GoldSignal(
             signal_id="t1", strategy_id="test", strategy_name="test",

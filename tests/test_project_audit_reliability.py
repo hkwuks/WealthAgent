@@ -107,7 +107,9 @@ def test_executor_does_not_repeat_references_or_claim_estimate_as_fill():
     adapter = Adapter()
     signal = SimpleNamespace(symbol='au0000', direction=SignalDirection.LONG, price=500, volume=1)
     for _ in range(2):
-        result = LiveExecutor(adapter, Manager()).execute(signal, 500, broker_session=((1, 4, 8), '20261211'))
+        result = LiveExecutor(adapter, Manager()).execute(
+            signal, 500, broker_session=((1, 4, 8), '20261211'), order_revision=0,
+        )
         assert result['sim_trade'] is None
     assert len(set(adapter.refs)) == 2
 

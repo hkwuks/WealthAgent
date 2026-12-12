@@ -178,22 +178,28 @@ class GoldPositionLimitCheck(RiskCheck):
         prefix = signal.symbol.rstrip("0123456789").casefold()
         same = [p for p in positions
                 if p.get("symbol", "").rstrip("0123456789").casefold() == prefix]
-        total = sum(p.get("volume", 0) for p in same)
+        account = ctx.extra.get("account", {})
+        pending = [order for order in account.get("pending_open_orders", [])
+                   if order["symbol"].rstrip("0123456789").casefold() == prefix]
+        total = sum(p.get("volume", 0) for p in same) + sum(order["volume"] for order in pending)
         projected = total + signal.volume
         if projected > self._max_lots:
             return RiskVerdict(passed=False, level=RiskLevel.REJECT,
                                reason=f"{prefix} 预计持仓 {projected} 手 > 上限 {self._max_lots}",
                                check_name=self.name)
         # 保证金占比
-        account = ctx.extra.get("account", {})
         margin = account.get("margin")
         balance = account.get("balance")
+        frozen_margin = account.get("frozen_margin", 0)
         multiplier = ctx.extra.get("multiplier")
         rate = ctx.extra.get("margin_rate")
-        values = (margin, balance, multiplier, rate, signal.price, signal.volume)
-        if any(not isinstance(v, (int, float)) or not isfinite(v) for v in values) or balance <= 0 or multiplier <= 0 or rate <= 0 or signal.price <= 0 or signal.volume <= 0 or margin < 0:
+        values = (margin, balance, multiplier, rate, signal.price, signal.volume, frozen_margin)
+        if any(not isinstance(v, (int, float)) or not isfinite(v) for v in values) or balance <= 0 or multiplier <= 0 or rate <= 0 or signal.price <= 0 or signal.volume <= 0 or min(margin, frozen_margin) < 0:
             return RiskVerdict(passed=False, level=RiskLevel.REJECT, reason="缺少有效持仓或保证金数据", check_name=self.name)
-        margin_ratio = (margin + signal.price * signal.volume * multiplier * rate) / balance
+        visible = sum(o["volume"] * o["price"] for o in pending if o["broker_reported"])
+        local = sum(o["volume"] * o["price"] for o in pending if not o["broker_reported"])
+        reserved = max(frozen_margin, visible * multiplier * rate) + local * multiplier * rate
+        margin_ratio = (margin + reserved + signal.price * signal.volume * multiplier * rate) / balance
         if margin_ratio > self._max_margin:
             return RiskVerdict(passed=False, level=RiskLevel.REJECT,
                                reason=f"保证金占比 {margin_ratio:.0%} > {self._max_margin:.0%}",

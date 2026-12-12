@@ -16,6 +16,14 @@ from datetime import datetime, timezone
 _FINAL_ORDER_STATUSES = {'all_traded', 'part_traded_not_queueing', 'not_traded_not_queueing', 'canceled'}
 
 
+class ExecutionOrderConflict(RuntimeError):
+    """The journal refused admission before a broker submission."""
+
+
+def is_final_order_status(status: str) -> bool:
+    return status in _FINAL_ORDER_STATUSES
+
+
 class ExecutionEventJournal:
     def __init__(self, db_path: str, provider: str, account: str):
         if not provider or not account:
@@ -155,15 +163,42 @@ class ExecutionEventJournal:
             ).fetchall()
         return [json.loads(row[0]) for row in rows]
 
-    def register_order(self, order: dict, trading_day: str, front_id: int, session_id: int, ref: str):
+    def _order_revision(self, conn: sqlite3.Connection) -> int:
+        return conn.execute(
+            'SELECT COALESCE(MAX(rowid), 0) FROM execution_order_links WHERE scope = ?',
+            (self._scope,),
+        ).fetchone()[0]
+
+    def order_revision(self) -> int:
+        with self._connect() as conn:
+            return self._order_revision(conn)
+
+    def register_order(self, order: dict, trading_day: str, front_id: int, session_id: int, ref: str, *,
+                       expected_revision: int | None = None):
         if not order.get('order_id') or not trading_day or not ref or not front_id or not session_id:
             raise ValueError('complete local and provider order identities are required')
         payload = json.dumps(order, sort_keys=True, ensure_ascii=False, allow_nan=False)
         with self._connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            signal_id = order.get('signal_id')
+            if signal_id and conn.execute('''SELECT 1 FROM execution_order_links
+                    WHERE scope = ? AND json_extract(local_order, '$.signal_id') = ?
+                    AND submission_state != 'failed' LIMIT 1''', (self._scope, signal_id)).fetchone():
+                raise ExecutionOrderConflict('同一信号已有委托，请先核对柜台')
+            if expected_revision is not None and self._order_revision(conn) != expected_revision:
+                raise ExecutionOrderConflict('委托记录已变化，请重新核验风控')
             conn.execute('''INSERT INTO execution_order_links
                 (scope, trading_day, front_id, session_id, ref, order_id, local_order)
                 VALUES (?, ?, ?, ?, ?, ?, ?)''',
                 (self._scope, trading_day, front_id, session_id, str(ref), order['order_id'], payload))
+
+    def pending_local_orders(self, trading_day: str) -> list[dict]:
+        return [
+            {**row, 'trading_day': trading_day} for row in self.local_orders(trading_day)
+            if row['submission_state'] != 'failed'
+            and not any(event['type'] == 'order_rejected' or is_final_order_status(event.get('status'))
+                        for event in row['provider_events'])
+        ]
 
     def local_order(self, trading_day: str, front_id: int, session_id: int, ref: str) -> dict | None:
         with self._connect() as conn:
@@ -302,7 +337,7 @@ def _summarize_coverage(orders: list[dict], trades: list[dict], snapshot_row, se
     for order in orders:
         events = order['provider_events']
         confirmed = confirmed_lots.get(order['local_order']['order_id'], 0)
-        final = any(event['type'] == 'order_rejected' or event.get('status') in _FINAL_ORDER_STATUSES
+        final = any(event['type'] == 'order_rejected' or is_final_order_status(event.get('status'))
                     for event in events)
         local_volume = order['local_order'].get('volume')
         has_volume = type(local_volume) is int and local_volume > 0

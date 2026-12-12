@@ -8,6 +8,7 @@
 import time
 from typing import Optional
 
+from backend.core.execution_event_journal import ExecutionOrderConflict
 from backend.gold.core.models import (
     GoldSignal, GoldOrder, GoldTrade, OrderStatus,
 )
@@ -27,7 +28,8 @@ class LiveExecutor:
         self.om = order_manager
         self.sim = sim_account or InternalSimAccount()
 
-    def execute(self, signal: GoldSignal, market_price: float = 0, *, broker_session: BrokerSession) -> dict:
+    def execute(self, signal: GoldSignal, market_price: float = 0, *, broker_session: BrokerSession,
+                order_revision: int) -> dict:
         """
         执行信号
 
@@ -40,6 +42,7 @@ class LiveExecutor:
             signal: 已通过风控的信号
             market_price: 当前市场价（用于内部模拟）
             broker_session: 提供风控持仓与资金的柜台会话
+            order_revision: 风控读取的本柜台账户委托版本
 
         Returns:
             执行结果 dict
@@ -59,8 +62,9 @@ class LiveExecutor:
                 volume=signal.volume,
                 local_order=order.model_dump(mode="json"),
                 broker_session=broker_session,
+                order_revision=order_revision,
             )
-        except BrokerSessionChanged as exc:
+        except (BrokerSessionChanged, ExecutionOrderConflict) as exc:
             order.status = OrderStatus.REJECTED
             return {"order": order.model_dump(), "executed": False, "reason": str(exc), "ctp_status": "failed"}
         except Exception:
