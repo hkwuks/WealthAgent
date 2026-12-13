@@ -1,4 +1,6 @@
 """测试RL Walk-Forward验证"""
+from dataclasses import replace
+
 import pytest
 import numpy as np
 import pandas as pd
@@ -49,6 +51,115 @@ class TestRLWalkForwardValidator:
         s = v.summary()
         assert "error" in s
 
+    def test_early_stop_reports_actual_window_and_is_excluded(self, monkeypatch):
+        import backend.gold.ml.rl.walk_forward as module
+
+        class FixedAgent:
+            def __init__(self, **kwargs):
+                pass
+
+            def train_on_env(self, *args, **kwargs):
+                return {"iterations": []}
+
+            def save(self, *args, **kwargs):
+                pass
+
+            def get_action(self, *args, **kwargs):
+                return 1, 0., 0.
+
+        monkeypatch.setattr(module, "PPOAgent", FixedAgent)
+        prices = [100.] * 151 + [200., 20., 50.] + [60.] * 66
+        dates = pd.bdate_range("2024-01-01", periods=len(prices))
+        df = pd.DataFrame({"date": dates, "open": prices, "high": prices, "low": prices,
+                           "close": prices, "volume": [10000] * len(prices)})
+        validator = RLWalkForwardValidator()
+        stopped = validator._run_fold(0, df, 100, 120, 220, "test")
+
+        assert stopped.termination_reason == "max_drawdown"
+        assert not stopped.completed
+        assert stopped.evaluation_start == str(dates[150].date())
+        assert stopped.evaluation_end == str(dates[152].date())
+        assert stopped.evaluated_bars == 2
+        assert stopped.planned_evaluation_bars == 69
+        assert stopped.ending_position == 2
+        assert stopped.pending_order is False
+
+        only_stopped = validator._aggregate([stopped])
+        assert only_stopped["completed_splits"] == 0
+        assert only_stopped["partial_splits"] == 1
+        assert only_stopped["oos_avg_return_pct"] is None
+        assert only_stopped["positive_return_ratio"] is None
+        assert only_stopped["folds"][0]["equity_basis"] == "mark_to_market"
+        assert only_stopped["folds"][0]["ending_position"] == 2
+        assert only_stopped["folds"][0]["evaluation_end"] == str(dates[152].date())
+
+        completed = replace(stopped, fold_index=1, completed=True, termination_reason="end_of_data",
+                            oos_return_pct=7., oos_sharpe=1., oos_max_dd_pct=2.)
+        mixed = validator._aggregate([stopped, completed])
+        assert mixed["completed_splits"] == mixed["partial_splits"] == 1
+        assert mixed["oos_avg_return_pct"] is None
+        assert validator._aggregate([completed])["oos_avg_return_pct"] == 7.
+
+    def test_complete_fold_records_prewarm_and_marked_position(self, monkeypatch):
+        import backend.gold.ml.rl.walk_forward as module
+
+        class FixedAgent:
+            def __init__(self, **kwargs):
+                pass
+
+            def train_on_env(self, *args, **kwargs):
+                return {"iterations": []}
+
+            def save(self, *args, **kwargs):
+                pass
+
+            def get_action(self, *args, **kwargs):
+                return 1, 0., 0.
+
+        monkeypatch.setattr(module, "PPOAgent", FixedAgent)
+        dates = pd.bdate_range("2024-01-01", periods=220)
+        df = pd.DataFrame({"date": dates.strftime("%Y-%m-%d"), "close": [100.] * 220,
+                           "volume": [10000] * 220})
+        validator = RLWalkForwardValidator()
+        complete = validator._run_fold(0, df, 100, 120, 220, "test")
+        assert complete.completed
+        assert complete.termination_reason == "end_of_data"
+        assert complete.evaluation_start == str(dates[150].date())
+        assert complete.evaluation_end == complete.planned_evaluation_end == str(dates[219].date())
+        assert complete.evaluated_bars == complete.planned_evaluation_bars == 69
+        assert complete.ending_position == 2
+        result = validator._aggregate([complete])
+        assert result["completed_splits"] == 1
+        assert result["partial_splits"] == 0
+        assert result["folds"][0]["equity_basis"] == "mark_to_market"
+
+    def test_complete_fold_discloses_unfilled_order(self, monkeypatch):
+        import backend.gold.ml.rl.walk_forward as module
+
+        class LastOrderAgent:
+            def __init__(self, **kwargs):
+                self.calls = 0
+
+            def train_on_env(self, *args, **kwargs):
+                return {"iterations": []}
+
+            def save(self, *args, **kwargs):
+                pass
+
+            def get_action(self, *args, **kwargs):
+                self.calls += 1
+                return (1 if self.calls == 69 else 0), 0., 0.
+
+        monkeypatch.setattr(module, "PPOAgent", LastOrderAgent)
+        dates = pd.bdate_range("2024-01-01", periods=220)
+        df = pd.DataFrame({"date": dates, "close": [100.] * 220,
+                           "volume": [10000] * 219 + [0]})
+        fold = RLWalkForwardValidator()._run_fold(0, df, 100, 120, 220, "test")
+        assert fold.completed
+        assert fold.ending_position == 0
+        assert fold.pending_order is True
+        assert RLWalkForwardValidator._aggregate([fold])["folds"][0]["pending_order"] is True
+
     def test_fold_result_dataclass(self):
         fr = FoldResult(
             fold_index=0, train_start=0, train_end=100,
@@ -56,6 +167,9 @@ class TestRLWalkForwardValidator:
             train_bars=100, test_bars=100,
             oos_return_pct=5.0, oos_sharpe=1.5, oos_max_dd_pct=-10.0,
             oos_win_rate=60.0, oos_trades=10, oos_volatility=15.0,
+            termination_reason="end_of_data", completed=True, evaluation_start="2024-01-01",
+            evaluation_end="2024-04-09", planned_evaluation_end="2024-04-09", evaluated_bars=69,
+            planned_evaluation_bars=69, ending_position=1, pending_order=False,
         )
         assert fr.fold_index == 0
         assert fr.oos_sharpe == 1.5
