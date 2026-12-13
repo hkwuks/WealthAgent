@@ -45,3 +45,18 @@
 - Task: `TaskFlowDocs/2026-12-04-quant-strategy-integration/`
 - Initial files: plan.md=0670ceac73b961baa962aa41057c5b24c85603d43a7c2a6850fffdf0f5ba01b6 prd.md=d60a3b1e8ac5d786dec5626abaa3aa36a30249af36bd623676e0fa38f4472fa3 spec.md=81bfdf88dea9412645769360490e79311a68e2acd845df302575664735daa4e9
 - Next action: 验证基金及黄金入口的浏览器端到端流程，复核回测费用、基准和区间。
+
+## 修复 PPO 滚动验证提前终止后误报完整测试期
+
+- ID: TF-20261213-56fbd5
+- Status: in_progress
+- Priority: normal
+- Owner: Unknown
+- Source: 黄金研究发现的统一引擎验证缺陷
+- Kind: defect
+- Added: 2026-12-13
+- Updated: 2026-12-13
+- Goal: 修复 PPO 滚动验证提前终止后误报完整测试期
+- Task: `TaskFlowDocs/2026-12-13-ppo-report-termination/`
+- Initial files: plan.md=5e9b2ea2a23ed588b9e7b89a6e21d819a2c12296909c467161ca9c7d5b5dcf13 prd.md=ef166e8f194bfb549aea665f2e924c60e5688798a6631566a1b911d353c60362
+- Next action: 提交框架修复 PR 并核验 CI，保留研究资料在本地。

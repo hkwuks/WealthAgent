@@ -42,6 +42,15 @@ class FoldResult:
     oos_win_rate: Optional[float]
     oos_trades: int
     oos_volatility: float
+    termination_reason: str
+    completed: bool
+    evaluation_start: str
+    evaluation_end: str
+    planned_evaluation_end: str
+    evaluated_bars: int
+    planned_evaluation_bars: int
+    ending_position: int
+    pending_order: bool
     training_loss: list = field(default_factory=list)
     model_path: str = ""
 
@@ -169,9 +178,13 @@ class RLWalkForwardValidator:
         test_env = GoldTradingEnv(test_df)
         obs = test_env.reset()
         done = False
+        info = {}
         while not done:
             action, _, _ = agent.get_action(obs, deterministic=True)
-            obs, _, done, _ = test_env.step(action)
+            obs, _, done, info = test_env.step(action)
+        termination = info.get("termination")
+        if termination not in ("end_of_data", "max_drawdown", "bankruptcy"):
+            raise ValueError("PPO 验证终止原因缺失或未知")
         test_metrics = test_env.get_metrics()
 
         # 提取训练loss曲线
@@ -191,6 +204,15 @@ class RLWalkForwardValidator:
             oos_win_rate=test_metrics["win_rate_pct"],
             oos_trades=test_metrics["total_trades"],
             oos_volatility=test_metrics["volatility"],
+            termination_reason=termination,
+            completed=termination == "end_of_data" and test_env.idx == len(test_df) - 1,
+            evaluation_start=str(test_env.df.iloc[test_env.window_size]["date"].date()),
+            evaluation_end=str(test_env.df.iloc[test_env.idx]["date"].date()),
+            planned_evaluation_end=str(test_env.df.iloc[-1]["date"].date()),
+            evaluated_bars=len(test_env.equity_curve) - 1,
+            planned_evaluation_bars=len(test_df) - test_env.window_size - 1,
+            ending_position=test_env.position,
+            pending_order=test_env.execution.has_pending("AU0"),
             training_loss=losses,
             model_path=model_path,
         )
@@ -204,32 +226,48 @@ class RLWalkForwardValidator:
     @staticmethod
     def _aggregate(folds: list[FoldResult]) -> dict:
         """聚合所有fold结果"""
-        returns = [f.oos_return_pct for f in folds]
-        sharpes = [f.oos_sharpe for f in folds]
-        dds = [f.oos_max_dd_pct for f in folds]
-        win_rates = [f.oos_win_rate for f in folds if f.oos_win_rate is not None]
+        completed = [f for f in folds if f.completed]
+        # 只汇总幸存窗口会高估策略；任何折提前结束时不展示整体统计。
+        eligible = completed if len(completed) == len(folds) else []
+        returns = [f.oos_return_pct for f in eligible]
+        sharpes = [f.oos_sharpe for f in eligible]
+        dds = [f.oos_max_dd_pct for f in eligible]
+        win_rates = [f.oos_win_rate for f in eligible if f.oos_win_rate is not None]
 
         return {
             "method": "rl_walk_forward",
             "n_splits": len(folds),
-            "oos_avg_return_pct": round(float(np.mean(returns)), 2),
-            "oos_std_return_pct": round(float(np.std(returns)), 2),
-            "oos_min_return_pct": round(float(min(returns)), 2),
-            "oos_max_return_pct": round(float(max(returns)), 2),
-            "oos_avg_sharpe": round(float(np.mean(sharpes)), 2),
-            "oos_std_sharpe": round(float(np.std(sharpes)), 2),
-            "oos_min_sharpe": round(float(min(sharpes)), 2),
-            "oos_avg_max_dd_pct": round(float(np.mean(dds)), 2),
-            "oos_worst_dd_pct": round(float(max(dds)), 2),
+            "completed_splits": len(completed),
+            "partial_splits": len(folds) - len(completed),
+            "aggregate_status": "complete" if eligible else "incomplete",
+            "oos_avg_return_pct": round(float(np.mean(returns)), 2) if returns else None,
+            "oos_std_return_pct": round(float(np.std(returns)), 2) if returns else None,
+            "oos_min_return_pct": round(float(min(returns)), 2) if returns else None,
+            "oos_max_return_pct": round(float(max(returns)), 2) if returns else None,
+            "oos_avg_sharpe": round(float(np.mean(sharpes)), 2) if sharpes else None,
+            "oos_std_sharpe": round(float(np.std(sharpes)), 2) if sharpes else None,
+            "oos_min_sharpe": round(float(min(sharpes)), 2) if sharpes else None,
+            "oos_avg_max_dd_pct": round(float(np.mean(dds)), 2) if dds else None,
+            "oos_worst_dd_pct": round(float(max(dds)), 2) if dds else None,
             "oos_avg_win_rate": round(float(np.mean(win_rates)), 1) if win_rates else None,
             "positive_return_ratio": round(
                 sum(1 for r in returns if r > 0) / len(returns) * 100, 1
-            ),
+            ) if returns else None,
             "folds": [
                 {
                     "fold": f.fold_index,
                     "train_bars": f.train_bars,
-                    "test_bars": f.test_bars,
+                    "planned_input_bars": f.test_bars,
+                    "planned_evaluation_bars": f.planned_evaluation_bars,
+                    "evaluated_bars": f.evaluated_bars,
+                    "evaluation_start": f.evaluation_start,
+                    "evaluation_end": f.evaluation_end,
+                    "planned_evaluation_end": f.planned_evaluation_end,
+                    "termination_reason": f.termination_reason,
+                    "completed": f.completed,
+                    "ending_position": f.ending_position,
+                    "pending_order": f.pending_order,
+                    "equity_basis": "mark_to_market",
                     "oos_return_pct": f.oos_return_pct,
                     "oos_sharpe": f.oos_sharpe,
                     "oos_max_dd_pct": f.oos_max_dd_pct,
