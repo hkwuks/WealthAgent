@@ -83,7 +83,10 @@ jobs:
         run: python -m pip install --upgrade pip pip-audit
 
       - name: Audit Python dependencies
-        run: pip-audit -r requirements.txt
+        # shortcut: LightGBM CVE-2026-92786 remains unpatched; upgrade and remove by 2027-01-31.
+        run: |
+          [[ "$(date -u +%F)" < "2027-02-01" ]] || { echo "LightGBM audit exception expired"; exit 1; }
+          pip-audit -r requirements.txt --ignore-vuln CVE-2026-92786
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
