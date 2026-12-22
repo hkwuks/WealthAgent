@@ -67,7 +67,10 @@ def trade_targets(account, day, rows, references, config, *, order_fee, venue_li
                 reason = "suspended"
             elif row["volume"] <= 0:
                 reason = "zero_volume"
-            elif venue_limit(symbol, row, ref, sell, dated_etf_limits=config.get("dated_etf_limits", False)):
+            elif (venue_limit(symbol, row, ref, sell, dated_etf_limits=config.get("dated_etf_limits", False))
+                  or venue_limit(symbol, {**row, "open": row["open"] * (
+                      1 - config["slippage"] if sell else 1 + config["slippage"])},
+                      ref, sell, dated_etf_limits=config.get("dated_etf_limits", False))):
                 reason = "price_limit_or_guard"
             else:
                 reason = None

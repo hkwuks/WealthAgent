@@ -60,3 +60,18 @@
 - Task: `TaskFlowDocs/2026-12-13-ppo-report-termination/`
 - Initial files: plan.md=5e9b2ea2a23ed588b9e7b89a6e21d819a2c12296909c467161ca9c7d5b5dcf13 prd.md=ef166e8f194bfb549aea665f2e924c60e5688798a6631566a1b911d353c60362
 - Next action: 提交框架修复 PR 并核验 CI，保留研究资料在本地。
+
+## 修复统一撮合滑点后越过涨跌停价的模拟成交
+
+- ID: TF-20261214-d27b0b
+- Status: in_progress
+- Priority: normal
+- Owner: Unknown
+- Source: 黄金ETF退出容量研究发现
+- Kind: defect
+- Added: 2026-12-14
+- Updated: 2026-12-22
+- Goal: 修复统一撮合滑点后越过涨跌停价的模拟成交
+- Task: `TaskFlowDocs/2026-12-14-price-limit-slippage/`
+- Initial files: plan.md=1d237ad13a5f2514082a3decf8e274d01cafa73594f69f97a3a893e456d83e28 prd.md=0c1ef78ec1c795ef15588b05538930335e8b53e3276632e521879bc32011107b
+- Next action: Complete PRD / Spec / Plan and request approval.
