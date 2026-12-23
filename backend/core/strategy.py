@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 class TargetWeights:
     weights: dict[str, float]
     preserve: tuple[str, ...] = ()
+    priority: tuple[str, ...] = ()
 
 
 class StrategyContext:

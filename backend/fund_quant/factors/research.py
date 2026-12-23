@@ -15,7 +15,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import pandas as pd
 
 from backend.core.factor.registry import FactorRegistry
-from backend.core.target_execution import DailyVolumeExceeded
+from backend.core.target_execution import AmbiguousBuyPriority, DailyVolumeExceeded
 from backend.core.trading_calendar import next_exchange_session
 from . import load_all
 from .research_data import DailyMarket, EXCHANGE_TZ, PROJECT, MarketLoader
@@ -508,6 +508,9 @@ class ResearchService:
                 self._run_factor_track(item, market, prepared, through)
         except DailyVolumeExceeded as error:
             self._live_error(key, str(error), status="waiting_for_liquidity", expected=original[0])
+            return self.track(key)
+        except AmbiguousBuyPriority as error:
+            self._live_error(key, str(error), status="waiting_for_priority", expected=original[0])
             return self.track(key)
         if corrected:
             replay_account = item["accounts"][item["strategy"]] if portfolio else item["account"]
