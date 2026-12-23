@@ -84,6 +84,7 @@ def test_unclassified_volume_is_rejected_before_other_asset_is_mutated():
 
 
 def test_overrun_restores_prior_asset_fills_and_cash():
+    from backend.core.strategy import TargetWeights
     days = ["2025-01-02", "2025-01-03"]
     def bars(second_volume):
         return [dict(date=day, open=10, high=10, low=10, close=10, volume=volume)
@@ -91,7 +92,8 @@ def test_overrun_restores_prior_asset_fills_and_cash():
     data = DailyMarket({"518880": bars(100000), "159937": bars(100)})
     config = settings({"symbols": ["518880", "159937"], "initial": 50000})
     account = new_account(config["initial"])
-    step(account, data, pd.Timestamp(days[0]), config, {"518880": .5, "159937": .5})
+    step(account, data, pd.Timestamp(days[0]), config,
+         TargetWeights({"518880": .5, "159937": .5}, priority=("518880", "159937")))
     before = deepcopy(account)
     with pytest.raises(ValueError, match="159937"):
         step(account, data, pd.Timestamp(days[1]), config, None)
@@ -118,3 +120,26 @@ def test_paper_tracking_preserves_ledger_until_liquidity_data_changes(tmp_path):
     recovered = service.run(track["id"])
     assert recovered["live_status"] == "updated"
     assert len(recovered["accounts"]["hold_gold"]["fills"]) == 1
+
+
+def test_paper_tracking_marks_ambiguous_priority_without_changing_ledger(tmp_path, monkeypatch):
+    from backend.core.target_execution import AmbiguousBuyPriority
+
+    current = market(100000)
+    now = datetime(2025, 1, 3, 16, tzinfo=EXCHANGE_TZ)
+    service = ResearchService(tmp_path / 'tracking.sqlite', loader=lambda *a, **kw: current, clock=lambda: now)
+    config = settings({'symbols': ['159937'], 'initial': 50000, 'minimum_fee': .1})
+    rule = asdict(resolve('hold_gold', {'weights': {'159937': 1}}))
+    track = service._portfolio_state('hold_gold', {'hold_gold': rule}, config, now, now.date())
+    track['after'] = '2025-01-02'
+    with service._connect(write=True) as conn:
+        conn.execute('INSERT INTO tracks VALUES (?, ?)', (track['id'], service._json(track)))
+    before = service.track(track['id'])['accounts']['hold_gold']
+
+    def fail(*args):
+        raise AmbiguousBuyPriority('priority required')
+
+    monkeypatch.setattr(service, '_run_portfolio_track', fail)
+    blocked = service.run(track['id'])
+    assert blocked['live_status'] == 'waiting_for_priority'
+    assert blocked['accounts']['hold_gold'] == before

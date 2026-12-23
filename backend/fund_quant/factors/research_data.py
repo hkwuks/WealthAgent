@@ -44,7 +44,7 @@ def asset_type(symbol: str) -> str:
     raise ValueError(f"当前日线市场不支持该代码：{symbol}")
 
 
-def validate_symbols(symbols) -> tuple[str, ...]:
+def validate_symbols(symbols, *, max_symbols: int | None = 12) -> tuple[str, ...]:
     if not isinstance(symbols, (list, tuple, dict)):
         raise ValueError("证券池必须是代码列表")
     symbols = tuple(symbols)
@@ -52,8 +52,10 @@ def validate_symbols(symbols) -> tuple[str, ...]:
         if not isinstance(symbol, str):
             raise ValueError("证券代码必须为字符串")
         asset_type(symbol)
-    if not 1 <= len(symbols) <= 12 or len(set(symbols)) != len(symbols):
-        raise ValueError("请选择 1–12 个互不重复的证券")
+    if not symbols or len(set(symbols)) != len(symbols):
+        raise ValueError("证券池必须包含互不重复的证券")
+    if max_symbols is not None and len(symbols) > max_symbols:
+        raise ValueError(f"最多选择 {max_symbols} 个证券")
     return symbols
 
 
@@ -190,8 +192,9 @@ def _with_dated_conversions(rows, conversions):
 
 
 class DailyMarket:
-    def __init__(self, rows: dict[str, list[dict]], *, source=None, benchmark: str | None = None, revisions=None):
-        self.symbols = validate_symbols(rows)
+    def __init__(self, rows: dict[str, list[dict]], *, source=None, benchmark: str | None = None,
+                 revisions=None, max_symbols: int | None = 12):
+        self.symbols = validate_symbols(rows, max_symbols=max_symbols)
         self.frames = {symbol: _normalize(rows[symbol]) for symbol in self.symbols}
         self.bars = {symbol: frame.to_dict(orient="index") for symbol, frame in self.frames.items()}
         self.source = source if source is not None else {symbol: "provided" for symbol in self.symbols}

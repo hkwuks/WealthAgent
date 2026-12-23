@@ -17,8 +17,8 @@ from .research_data import DEFAULT_SYMBOLS, asset_type, validate_symbols
 from ..backtest.factor_execution import metrics, new_account, step
 
 
-def settings(raw):
-    symbols = list(validate_symbols(raw.get("symbols", DEFAULT_SYMBOLS)))
+def settings(raw, *, max_symbols=12):
+    symbols = list(validate_symbols(raw.get("symbols", DEFAULT_SYMBOLS), max_symbols=max_symbols))
     result = {"symbols": symbols}
     for key, default, lo, hi in (
         ("horizon", 5, 1, 60), ("top", 1, 1, len(symbols)),

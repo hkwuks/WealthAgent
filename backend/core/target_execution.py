@@ -1,9 +1,14 @@
 """Target-weight order execution shared by backtests and simulated tracking."""
 from math import floor
+from copy import deepcopy
 
 
 class DailyVolumeExceeded(ValueError):
     """The completed day disproves a provisional opening-price fill."""
+
+
+class AmbiguousBuyPriority(ValueError):
+    """Insufficient cash for multiple buys without an explicit ordering."""
 
 
 def trade_targets(account, day, rows, references, config, *, order_fee, venue_limit, lot_size, liquidity_window=None):
@@ -16,6 +21,8 @@ def trade_targets(account, day, rows, references, config, *, order_fee, venue_li
         raise ValueError("同一证券同日不能混合未知周期的成交量")
     pending = account["pending"]
     targets = pending["weights"]
+    priority = pending.get("priority", ())
+    snapshot = deepcopy(account) if not priority else None
     retry: set[str] = set()
     retry_targets = config.get("retry_targets", False)
     active = set(pending["sales"]) if pending["attempts"] else set(rows) - set(pending.get("preserve", ()))
@@ -52,7 +59,31 @@ def trade_targets(account, day, rows, references, config, *, order_fee, venue_li
             desired[symbol] = floor(value * weight / sizing[symbol] / lot) * lot
 
     for sell in (True, False):
-        for symbol, row in rows.items():
+        if not sell and not priority:
+            costs = []
+            for symbol, row in rows.items():
+                if row is None or (pending["attempts"] and not retry_targets):
+                    continue
+                quantity = desired[symbol] - account["positions"].get(symbol, 0)
+                quantity = quantity // lot_sizes[symbol] * lot_sizes[symbol]
+                ref = adjusted.get(symbol)
+                price = row["open"] * (1 + config["slippage"])
+                if (quantity <= 0 or row.get("tradestatus") == 0 or row["volume"] <= 0
+                        or venue_limit(symbol, row, ref, False, dated_etf_limits=config.get("dated_etf_limits", False))
+                        or venue_limit(symbol, {**row, "open": price}, ref, False,
+                                       dated_etf_limits=config.get("dated_etf_limits", False))):
+                    continue
+                amount = round(quantity * price, 2)
+                costs.append(amount + order_fee(symbol, day, amount, False, config))
+            if len(costs) > 1 and sum(costs) > account["cash"] + 1e-9:
+                account.clear()
+                account.update(snapshot)
+                raise AmbiguousBuyPriority("多笔买入资金不足且策略未指定优先级，模拟暂停并保留原账本")
+        order = sorted(rows) if sell or not priority else list(priority) + sorted(set(rows) - set(priority))
+        for symbol in order:
+            if symbol not in rows:
+                continue
+            row = rows[symbol]
             before = account["positions"].get(symbol, 0)
             if not sell and pending["attempts"] and not retry_targets:
                 continue

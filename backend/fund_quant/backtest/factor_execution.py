@@ -6,7 +6,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from math import ceil, floor, isfinite
 
 from backend.core.backtest import BacktestEngine
-from backend.core.target_execution import DailyVolumeExceeded, trade_targets
+from backend.core.target_execution import trade_targets
 from backend.core.strategy import TargetWeights
 from ..factors.research_data import asset_type
 
@@ -86,14 +86,14 @@ def step(account, market, day, config, weights, *, rows=None):
     rows = rows or {symbol: market.bars[symbol].get(day) for symbol in market.symbols}
     logs = {key: account[key] for key in ("fills", "blocked", "curve")}
     lengths = {key: len(value) for key, value in logs.items()}
-    snapshot = deepcopy({key: value for key, value in account.items() if key not in logs}) if account["pending"] else None
+    snapshot = deepcopy({key: value for key, value in account.items() if key not in logs})
     try:
         BacktestEngine.advance_session(
             lambda: _settle_session(account, market, day, stamp, config, rows),
             lambda targets: queue_targets(account, stamp, targets),
             weights,
         )
-    except DailyVolumeExceeded:
+    except Exception:
         for key, items in logs.items():
             del items[lengths[key]:]
         account.clear()
@@ -104,7 +104,12 @@ def step(account, market, day, config, weights, *, rows=None):
 
 def queue_targets(account, stamp, targets):
     target = targets if isinstance(targets, TargetWeights) else TargetWeights(targets)
-    account["pending"] = dict(signal=stamp, weights=target.weights, attempts=0, preserve=target.preserve)
+    priority = target.priority
+    if priority and (not isinstance(priority, tuple) or len(set(priority)) != len(priority)
+                     or set(priority) != {s for s, weight in target.weights.items() if weight > 0}):
+        raise ValueError("priority must contain every positive target exactly once")
+    account["pending"] = dict(signal=stamp, weights=dict(target.weights), attempts=0, preserve=target.preserve,
+                              priority=priority)
 
 
 def _settle_session(account, market, day, stamp, config, rows):
