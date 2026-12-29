@@ -48,7 +48,8 @@ class XGBDirectionPredictor:
 
     def __init__(self, model_dir: Optional[str] = None):
         self.model_dir = model_dir or "/tmp/gold_xgb_models"
-        os.makedirs(self.model_dir, exist_ok=True)
+        if model_dir:
+            os.makedirs(self.model_dir, exist_ok=True)
         self.feature_engineer = FeatureEngineer()
         self._model = None
         self._feature_cols: List[str] = []
