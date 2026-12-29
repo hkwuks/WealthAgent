@@ -2,7 +2,6 @@ import './style.css'
 import { toast } from './toast'
 import { fundManagerUI } from './fundManagerUI'
 import { marketDataUI } from './marketDataUI'
-import { goldTradingUI } from './goldTradingUI'
 import { FundQuantUI } from './fundQuantUI'
 import { QuantResearchUI } from './quantResearch'
 
@@ -64,10 +63,6 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
         <span class="tab-button-icon">💼</span>
         基金管理
       </button>
-      <button class="tab-button" data-tab="gold-trading" role="tab" aria-selected="false">
-        <span class="tab-button-icon">📊</span>
-        黄金量化
-      </button>
       <button class="tab-button" data-tab="fund-quant" role="tab" aria-selected="false">
         <span class="tab-button-icon">📈</span>
         基金量化
@@ -85,7 +80,6 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
     <!-- 标签内容区域 -->
     <main>
       <div class="tab-content active" id="fund-manager-container" role="tabpanel"></div>
-      <div class="tab-content" id="gold-trading-container" role="tabpanel"></div>
       <div class="tab-content" id="fund-quant-container" role="tabpanel"></div>
       <div class="tab-content" id="market-data-container" role="tabpanel"></div>
       <div class="tab-content" id="quant-engine-container" role="tabpanel"></div>
@@ -112,10 +106,6 @@ async function initApp() {
   // 初始化市场数据界面
   const marketDataContainer = document.querySelector<HTMLDivElement>('#market-data-container')!
   marketDataUI.init(marketDataContainer)
-
-  // 初始化黄金量化交易界面
-  const goldTradingContainer = document.querySelector<HTMLDivElement>('#gold-trading-container')!
-  goldTradingUI.init(goldTradingContainer)
 
   const researchContainer = document.querySelector<HTMLDivElement>('#quant-engine-container')!
   const research = new QuantResearchUI(researchContainer)
@@ -175,11 +165,6 @@ function setupTabSwitching() {
     targetContent.classList.add('active')
     targetContent.style.display = 'block'
 
-    // 通知黄金量化Tab初始化图表
-    if (tabId === 'gold-trading') {
-      goldTradingUI.onActivated()
-    }
-
     // 通知市场数据Tab加载数据（标签保持刷新时使用）
     if (tabId === 'market-data') {
       marketDataUI.onActivated()
@@ -213,7 +198,7 @@ function setupTabSwitching() {
 
   // 恢复上次打开的标签
   const savedTab = localStorage.getItem(ACTIVE_TAB_KEY)
-  if (savedTab && document.querySelector(`.tab-button[data-tab="${savedTab}"]`)) {
+  if (savedTab && [...tabButtons].some(button => button.dataset.tab === savedTab)) {
     switchTab(savedTab)
   }
 }

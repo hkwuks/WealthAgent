@@ -1,6 +1,5 @@
 import { api } from './api'
 import { toast } from './toast'
-import { StrategyWorkbench } from './quantResearch/workbench'
 import {
   createChart, ColorType,
   CandlestickSeries, LineSeries, HistogramSeries,
@@ -96,35 +95,17 @@ export class GoldTradingUI {
   private reconciliationRequestId = 0
   private riskTimer: ReturnType<typeof setInterval> | null = null
 
+  private themeObserver?: MutationObserver
+  private readonly resize = () => this.onResize()
+
   init(container: HTMLDivElement) {
     this.container = container
     this.render()
     this.bindEvents()
     this.loadStrategies()
-    this.loadMarketData()
-    this.loadStrategyComparison()
-
-    // 加载最近信号
-    this.loadSignals()
-
-    // 加载风险监控
-    this.loadRiskOverview()
-
-    // 市场数据 + K线 轮询刷新
-    this.marketTimer = setInterval(() => this.loadMarketData(), 30000)
-    this.chartTimer = setInterval(() => {
-      if (this.chart) this.loadKlineData()
-    }, 60000)
-    this.riskTimer = setInterval(() => this.loadRiskOverview(), 120000)
-    new MutationObserver(() => this.onThemeChange()).observe(document.body, { attributes: true, attributeFilter: ['class'] })
-    window.addEventListener('resize', () => this.onResize())
-
-    // CTP 定时刷新
-    this.ctpTimer = setInterval(() => {
-      if (!this.ctpLoading) this.loadCtpData()
-    }, 10000)
-    this.loadCtpData()
-    void this.loadCtpReconciliation()
+    this.themeObserver = new MutationObserver(() => this.onThemeChange())
+    this.themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] })
+    window.addEventListener('resize', this.resize)
     const savedInterval = localStorage.getItem('gold_signal_auto_interval')
     if (savedInterval) {
       const sel = document.getElementById('sig-auto-select') as HTMLSelectElement
@@ -133,18 +114,34 @@ export class GoldTradingUI {
     this.restartSignalTimer()
   }
 
-  /** 当tab切换到此页面时由 main.ts 调用 */
   onActivated() {
-    // requestAnimationFrame 确保 display:block 后 DOM 已完成布局
-    requestAnimationFrame(() => {
-      if (!this.chart) {
-        this.loadKlineData()
-      }
-    })
+    if (this.marketTimer !== null) return
+    this.loadMarketData()
+    this.loadStrategyComparison()
+    this.loadSignals()
+    this.loadRiskOverview()
+    this.loadCtpData()
+    void this.loadCtpReconciliation()
+    this.marketTimer = setInterval(() => this.loadMarketData(), 30000)
+    this.onResize()
+    this.loadKlineData()
+    this.chartTimer = setInterval(() => this.loadKlineData(), 60000)
+    this.riskTimer = setInterval(() => this.loadRiskOverview(), 120000)
+    this.ctpTimer = setInterval(() => {
+      if (!this.ctpLoading) this.loadCtpData()
+    }, 10000)
+  }
+
+  onDeactivated() {
+    // 用户设置的定时信号与页面刷新独立，切换资产不重置执行间隔。
+    for (const timer of [this.marketTimer, this.chartTimer, this.riskTimer, this.ctpTimer]) {
+      if (timer !== null) clearInterval(timer)
+    }
+    this.marketTimer = this.chartTimer = this.riskTimer = this.ctpTimer = null
   }
 
   private onResize() {
-    if (this.chart) {
+    if (this.chart && this.marketTimer !== null) {
       const el = document.getElementById('kline-chart')
       if (el) {
         this.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight })
@@ -164,11 +161,10 @@ export class GoldTradingUI {
   }
 
   destroy() {
-    if (this.marketTimer) clearInterval(this.marketTimer)
-    if (this.chartTimer) clearInterval(this.chartTimer)
-    if (this.signalTimer) clearInterval(this.signalTimer)
-    if (this.ctpTimer) clearInterval(this.ctpTimer)
-    if (this.riskTimer) clearInterval(this.riskTimer)
+    this.onDeactivated()
+    if (this.signalTimer !== null) clearInterval(this.signalTimer)
+    this.themeObserver?.disconnect()
+    window.removeEventListener('resize', this.resize)
     this.destroyChart()
   }
 
@@ -286,18 +282,6 @@ export class GoldTradingUI {
         <!-- 策略对比（当前市场环境） -->
         <div class="quant-section">
           <div class="section-title-bar">
-            <h3>黄金 ETF 策略模拟</h3>
-            <button type="button" class="btn btn-outline" id="gold-etf-research-open">选择研究策略</button>
-          </div>
-          <dialog id="gold-etf-research-dialog">
-            <form method="dialog"><button type="submit" class="btn btn-outline">关闭</button></form>
-            <div id="gold-etf-research-workbench"></div>
-          </dialog>
-        </div>
-
-        <!-- 策略对比（当前市场环境） -->
-        <div class="quant-section">
-          <div class="section-title-bar">
             <h3>⚔️ 策略对比 — 当前市场适配度</h3>
             <span class="regime-badge" id="regime-badge">--</span>
           </div>
@@ -322,7 +306,7 @@ export class GoldTradingUI {
                   <option value="rl_ppo">RL强化学习</option>
                 </select>
                 <button class="btn btn-primary btn-sm" id="sig-generate-btn">生成信号</button>
-                <select id="sig-auto-select" style="width:90px">
+                <select id="sig-auto-select" aria-label="自动生成信号并尝试执行的间隔" style="width:90px">
                   <option value="0">⏱ 关闭</option>
                   <option value="60">⏱ 1分钟</option>
                   <option value="300">⏱ 5分钟</option>
@@ -332,6 +316,7 @@ export class GoldTradingUI {
                 </select>
                 <span class="auto-indicator" id="sig-auto-indicator" style="display:none;font-size:10px;color:#10b981;white-space:nowrap">●</span>
               </div>
+              <p class="qr-description">开启定时信号会尝试执行委托，切换页面不会暂停。停止前请将间隔设为关闭。</p>
               <div id="sig-result" class="panel-result"></div>
             </div>
 
@@ -524,16 +509,6 @@ export class GoldTradingUI {
 
   // ===== 事件绑定 =====
   private bindEvents() {
-    const goldDialog = this.container?.querySelector<HTMLDialogElement>('#gold-etf-research-dialog')
-    const goldWorkbench = this.container?.querySelector<HTMLElement>('#gold-etf-research-workbench')
-    let workbench: StrategyWorkbench | undefined
-    this.container?.querySelector('#gold-etf-research-open')?.addEventListener('click', () => {
-      if (!goldDialog || !goldWorkbench) return
-      if (!goldDialog.open) goldDialog.showModal()
-      workbench ??= new StrategyWorkbench(goldWorkbench, true, true)
-      void workbench.load()
-    })
-
     // K线周期切换
     document.querySelectorAll('.chart-period-btn').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -596,12 +571,11 @@ export class GoldTradingUI {
   // ===== K线图 =====
   private initChart() {
     const container = document.getElementById('kline-chart')
-    if (!container) return
+    if (!container || this.marketTimer === null) return
 
     // 确保容器有尺寸
     if (container.clientWidth === 0 || container.clientHeight === 0) {
-      console.warn('Chart container has 0 size, retrying...')
-      requestAnimationFrame(() => this.initChart())
+      if (this.marketTimer !== null) requestAnimationFrame(() => this.initChart())
       return
     }
 
@@ -956,6 +930,7 @@ export class GoldTradingUI {
   private onThemeChange() {
     if (this.chart && this.candlestickSeries) {
       this.destroyChart()
+      if (this.marketTimer === null) return
       this.initChart()
       if (this.currentBars.length > 0) {
         this.updateKlineChart({ bars: this.currentBars, indicators: this.calcIndicatorsFromBars() })
@@ -1883,5 +1858,3 @@ export class GoldTradingUI {
     return labels[key] || key
   }
 }
-
-export const goldTradingUI = new GoldTradingUI()

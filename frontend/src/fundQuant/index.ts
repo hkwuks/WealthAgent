@@ -21,7 +21,6 @@ import { StrategyBacktest } from './panels/StrategyBacktest'
 import { ResearchPanel } from './research-panel'
 import { fundManager } from '../fundManager'
 import type { ResearchContext } from '../quantResearch/context'
-import { StrategyWorkbench } from '../quantResearch/workbench'
 
 export class FundQuantDashboard {
   private layout: LayoutManager | null = null
@@ -33,29 +32,12 @@ export class FundQuantDashboard {
 
   constructor(private readonly openResearch: (context: ResearchContext) => void) {}
 
-  init(container: HTMLElement): void {
+  init(container: HTMLElement, openListedStrategies: () => void): void {
     const grid = document.createElement('div')
     grid.className = 'fq-dashboard-grid'
     container.innerHTML = ''
     container.appendChild(grid)
     this.layout = new LayoutManager(grid)
-
-    const listed = document.createElement('dialog')
-    listed.className = 'qr-listed-dialog'
-    listed.setAttribute('aria-label', '场内组合策略')
-    listed.innerHTML = `
-      <form method="dialog" class="qr-listed-header">
-        <h2>研究策略模拟、回测与跟踪</h2>
-        <button type="submit" class="btn btn-outline">关闭</button>
-      </form>
-      <div data-listed-workbench></div>`
-    container.appendChild(listed)
-    let workbench: StrategyWorkbench | undefined
-    const openListedStrategies = () => {
-      if (!listed.open) listed.showModal()
-      workbench ??= new StrategyWorkbench(listed.querySelector('[data-listed-workbench]')!, true)
-      void workbench.load()
-    }
 
     // 注册面板
     this.layout.register(new KPIBar())
