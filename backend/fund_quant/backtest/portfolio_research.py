@@ -245,9 +245,7 @@ def run_portfolio(market, config, preset, days, *, account=None, frozen=None, ne
                 rule.seeded = True
 
     def execute(session, decide):
-        if frozen is None and session[0] == days[-1]:
-            account["pending"] = None
-        step(account, market, session[0], config, decide)
+        step(account, market, session[0], config, None if frozen is None and session[0] == days[-1] else decide)
         account["trend_state"] = rule.trend
 
     pairs = ((day, next_sessions[day] if next_sessions is not None else
