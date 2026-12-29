@@ -7,7 +7,7 @@ import { NavEvaluation } from './nav-evaluation'
 import { StrategyWorkbench } from './workbench'
 import './research.css'
 
-type View = ResearchContext['view'] | 'library' | 'workbench'
+type View = ResearchContext['view'] | 'library' | 'workbench' | 'gold'
 
 export class QuantResearchUI {
   private readonly tabs: HTMLButtonElement[]
@@ -20,7 +20,7 @@ export class QuantResearchUI {
   private current: View = 'daily'
   private selectionId = 0
 
-  constructor(private readonly root: HTMLElement) {
+  constructor(private readonly root: HTMLElement, private readonly openGold: (root: HTMLElement) => void) {
     root.innerHTML = `
       <div class="quant-research">
         <div class="qr-heading">
@@ -30,8 +30,10 @@ export class QuantResearchUI {
             <button type="button" class="btn btn-outline" data-research-view="nav" aria-controls="qr-nav">基金净值评价</button>
             <button type="button" class="btn btn-outline" data-research-view="library" aria-controls="qr-library">因子库</button>
             <button type="button" class="btn btn-outline" data-research-view="workbench" aria-controls="qr-workbench">策略与方法</button>
+            <button type="button" class="btn btn-outline" data-research-view="gold" aria-controls="qr-gold">黄金期货研究</button>
           </nav>
         </div>
+        <div id="qr-gold" data-research-panel="gold" hidden></div>
         <div id="qr-daily" data-research-panel="daily" hidden></div>
         <div id="qr-nav" data-research-panel="nav" hidden></div>
         <div id="qr-library" data-research-panel="library" hidden></div>
@@ -110,6 +112,7 @@ export class QuantResearchUI {
     }
     if (view === 'daily') this.daily ??= new FactorResearchPanel(this.dailyRoot)
     if (view === 'nav') this.nav.open()
+    if (view === 'gold') this.openGold(this.root.querySelector('#qr-gold')!)
     if (view === 'library') void this.library.load()
     if (view === 'workbench') {
       this.workbench ??= new StrategyWorkbench(this.root.querySelector('#qr-workbench')!)

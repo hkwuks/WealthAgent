@@ -24,6 +24,7 @@ const NAME_MAP: Record<string, string> = {
  */
 export class StrategyConfig extends PanelBase {
   private strategies: StrategyAllocationSignal[] = []
+  private selectionUnsub?: () => void
 
   constructor() {
         // 与信号列表并列
@@ -36,8 +37,8 @@ export class StrategyConfig extends PanelBase {
     el.style.cssText = 'display:flex;flex-direction:column;overflow:hidden;min-height:0;'
     el.innerHTML = `
       <div class="panel-header">
-        <h3>📊 策略列表</h3>
-        <button class="btn btn-sm btn-primary btn-refresh-alloc" title="刷新">🔄</button>
+        <h3>策略列表</h3>
+        <button class="btn btn-sm btn-primary btn-refresh-alloc" title="刷新">刷新</button>
       </div>
       <div style="padding:6px 8px 0;display:flex;align-items:center;gap:6px;">
         <label for="alloc-capital" style="font-size:11px;color:var(--text-secondary);white-space:nowrap;">配置基准</label>
@@ -67,11 +68,14 @@ export class StrategyConfig extends PanelBase {
         }, 400)
       })
     }
-    this.blUnsub = state.on('blViews', () => this.refresh())
+    this.selectionUnsub = state.on('selectedStrategy', () => {
+      const list = this.el?.querySelector<HTMLElement>('.alloc-list')
+      if (list) this.renderList(list)
+    })
+    this.blUnsub = state.on('blViews', () => { if (!this.el?.hidden) void this.refresh() })
     this.capUnsub = state.on('configCapital', () => {
       if (capInput) capInput.value = String(state.get('configCapital'))
     })
-    this.refresh()
   }
 
   private allocParams(): Record<string, any> {
@@ -86,7 +90,7 @@ export class StrategyConfig extends PanelBase {
 
     const codes = state.get('fundPool').map(f => f.fund_code)
     if (!codes.length) {
-      msg!.textContent = '基金池为空，请先加载基金数据'
+      msg!.textContent = '基金池为空，请先在基金管理中添加基金'
       return
     }
 
@@ -96,6 +100,7 @@ export class StrategyConfig extends PanelBase {
       const res = await fundQuantApi.getStrategyAllocation(codes, capital, params)
       if (!res.success) throw new Error('请求失败')
       this.strategies = res.data.strategies
+      container.replaceChildren()
       if (!this.strategies.length) {
         msg!.textContent = '暂无可用策略'
         return
@@ -117,8 +122,10 @@ export class StrategyConfig extends PanelBase {
       const entries = Object.entries(s.weights).filter(([, w]) => w > 0)
       const topHoldings = entries.slice(0, 3).map(([, w]) => `${(w * 100).toFixed(0)}%`).join(' / ')
 
-      const card = document.createElement('div')
-      card.style.cssText = `padding:10px 12px;margin-bottom:6px;border-radius:8px;cursor:pointer;transition:all .15s;
+      const card = document.createElement('button')
+      card.type = 'button'
+      card.setAttribute('aria-pressed', String(isSelected))
+      card.style.cssText = `width:100%;text-align:left;padding:10px 12px;margin-bottom:6px;border-radius:8px;cursor:pointer;transition:all .15s;
         border:1.5px solid ${isSelected ? 'var(--primary-color)' : 'var(--border-light)'};
         background:${isSelected ? 'var(--primary-color)10' : 'var(--bg-secondary)'};`
       card.innerHTML = `
@@ -131,13 +138,13 @@ export class StrategyConfig extends PanelBase {
         </div>`
       card.addEventListener('click', () => {
         state.set('selectedStrategy', s.strategy)
-        this.renderList(container)
       })
       container.appendChild(card)
     }
   }
 
   destroy(): void {
+    this.selectionUnsub?.()
     this.blUnsub?.()
     this.capUnsub?.()
     super.destroy()

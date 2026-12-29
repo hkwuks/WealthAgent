@@ -12,9 +12,9 @@ type Saved = {
 }
 type Method = Choice & { mode: 'daily' | 'archive' | 'requires_data'; missing: string[] }
 type Correction = { recorded_at: string; affected_from: string; changes: Array<{ symbol: string; date: string }>; superseded: { accounts?: Record<string, { fills: Result['fills'] }> } }
-type Track = { id: string; strategy: string; label?: string; status: string; live_status: string; last_day?: string; error?: string; symbols?: string[]; after?: string; settings?: Record<string, number>; replayed_sessions?: string[]; corrections?: Correction[] }
-type Result = {
-  label?: string; equity: number; max_drawdown: number; cost: number; difference?: number
+export type Track = { id: string; strategy: string; label?: string; status: string; live_status: string; last_day?: string; error?: string; symbols?: string[]; after?: string; settings?: Record<string, number>; replayed_sessions?: string[]; corrections?: Correction[] }
+export type Result = {
+  label?: string; net_return?: number; annual_return?: number; equity: number; max_drawdown: number; cost: number; difference?: number
   profit?: number; invested?: number; available_cash?: number; weight_error_pp?: number
   positions?: Record<string, number>; missing_signals?: string[]; current_weights_pct?: Record<string, number>
   pending?: { signal: string; weights: Record<string, number> } | null
@@ -28,7 +28,7 @@ type Report = {
   annual?: Array<{ year: number; sessions: number; results: Record<string, Result> }>
   coverage?: Record<string, { first: string; last: string; source: string; action_days: number; has_adjusted: boolean }>
 }
-type Catalog = {
+export type Catalog = {
   strategies: Preset[]
   methods: Method[]
   reports: Array<Choice & { kind: Report['kind']; symbols: string[] }>
@@ -37,9 +37,9 @@ type Catalog = {
   condition_factors: FactorChoice[]
 }
 
-const cash = (value: number) => value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-const percentage = (value: number) => `${(100 * value).toFixed(2)}%`
-const statusLabels: Record<string, string> = {
+export const cash = (value: number) => value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+export const percentage = (value: number) => `${(100 * value).toFixed(2)}%`
+export const statusLabels: Record<string, string> = {
   waiting_for_market: '等待新交易日', waiting_for_data: '等待行情', waiting_for_calendar: '等待交易日历', waiting_for_liquidity: '成交量不足，等待核对', waiting_for_priority: '买入优先级待核对', updated: '已更新',
   updated_with_gaps: '已更新，历史行情有缺口', update_failed: '更新失败',
   stopped: '已停止', waiting_for_schedule_review: '旧策略周期待核对', missing_bar: '缺行情', suspended: '停牌', zero_volume: '当日无成交',
@@ -48,6 +48,9 @@ const statusLabels: Record<string, string> = {
 
 export class StrategyWorkbench {
   private catalog?: Catalog
+  private loading?: Promise<void>
+  private page = 0
+  private nextPage?: () => void
   private busy = false
   private report?: Report
   private dirty = false
@@ -60,18 +63,24 @@ export class StrategyWorkbench {
   private readonly result: HTMLElement
   private readonly setup: HTMLElement
 
-  constructor(private readonly root: HTMLElement, private readonly strategiesOnly = false) {
+  constructor(private readonly root: HTMLElement, private readonly strategiesOnly = false,
+              private readonly openTrack?: (id: string) => void) {
     root.innerHTML = `
       <div class="qr-card">
+        <div data-head class="fq-row" hidden>
+          <h3>场内组合配置</h3>
+          <button type="button" class="btn btn-outline" data-configure hidden>配置新组合</button>
+        </div>
+        <button type="button" class="btn btn-outline" data-retry hidden>重新加载</button>
         <form class="qr-form qr-workbench-form">
           <label>${strategiesOnly ? '场内组合策略' : '策略或研究'}<select name="choice" required></select></label>
           <label data-window>开始<input name="start" type="date" value="2021-01-04"></label>
           <label data-window>结束<input name="end" type="date" value="${new Date().toISOString().slice(0, 10)}"></label>
           <label data-window>名义本金（元）<input name="initial" type="number" min="1000" max="10000000" value="50000" required></label>
           <label data-fee>标的与权重（%）<input name="weights" pattern="[0-9=.,， ]+" placeholder="510300=60,511010=30,518880=10"></label>
-          <label data-fee>佣金率<input name="commission" type="number" min="0" max=".02" step=".0001" value=".0003"></label>
+          <label data-fee>佣金率<input name="commission" type="number" min="0" max=".02" step=".00001" value=".0003"></label>
           <label data-fee>最低佣金（元）<input name="minimum_fee" type="number" min="0" max="100" step=".01" value="5"></label>
-          <label data-fee>单边滑点<input name="slippage" type="number" min="0" max=".05" step=".0001" value=".0001"></label>
+          <label data-fee>单边滑点<input name="slippage" type="number" min="0" max=".05" step=".00001" value=".0001"></label>
           <label data-fee>对照策略<select name="benchmark"></select></label>
           <label data-cash hidden>每月投入（元）<input name="monthly_contribution" type="number" min="1" max="1000000"></label>
           <label data-threshold hidden>卖出偏离阈值（百分点）<input name="cash_threshold" type="number" min="0.01" max="100" step="0.01"></label>
@@ -103,28 +112,86 @@ export class StrategyWorkbench {
     this.status = root.querySelector('[role=status]')!
     this.result = root.querySelector('[data-result]')!
     this.editor = new ConditionEditor(this.form.querySelector<HTMLElement>('[data-conditions]')!, () => this.edit())
-    this.select.onchange = () => { this.report = undefined; this.configure() }
+    this.select.onchange = () => {
+      this.report = undefined
+      this.result.replaceChildren()
+      this.status.textContent = ''
+      this.reports.value = ''
+      this.configure()
+    }
+    this.button('retry').onclick = () => void this.load()
+    this.buttons()
+    if (strategiesOnly) {
+      const weights = this.field('weights')
+      const editor = document.createElement('section')
+      editor.className = 'fq-weights'
+      editor.innerHTML = `
+        <div class="fq-row"><h4>目标配置</h4><output></output></div>
+        <div data-assets></div>
+        <button type="button" class="btn btn-outline" data-add>＋ 添加标的</button>`
+      weights.parentElement!.replaceWith(editor)
+      editor.append(weights)
+      weights.type = 'hidden'
+      this.button('add').onclick = () => { this.asset('', ''); this.syncWeights(); this.edit() }
+      editor.oninput = () => this.syncWeights()
+      const advanced = document.createElement('details')
+      advanced.className = 'fq-advanced'
+      advanced.innerHTML = '<summary>回测日期、交易成本与对照策略</summary><div class="qr-workbench-form"></div>'
+      const submit = this.form.querySelector('[type=submit]')!
+      submit.before(advanced)
+      for (const key of ['start', 'end', 'commission', 'minimum_fee', 'slippage', 'benchmark']) {
+        advanced.lastElementChild!.append(this.field(key).parentElement!)
+      }
+      this.form.addEventListener('invalid', () => { advanced.open = true }, true)
+    }
     this.form.oninput = event => {
       const target = event.target
       if ((target instanceof HTMLInputElement || target instanceof HTMLSelectElement)
-          && !['choice', 'start', 'end'].includes(target.name)) this.edit()
+          && target.name !== 'choice') {
+        if (['start', 'end'].includes(target.name)) {
+          this.report = undefined
+          this.reports.value = ''
+          this.result.replaceChildren()
+          this.buttons()
+        } else this.edit()
+      }
     }
     this.button('save').onclick = () => void this.perform(() => this.save())
     this.reports.onchange = () => {
       const id = this.reports.value
+      this.report = undefined
+      this.result.replaceChildren()
+      this.status.textContent = ''
+      this.buttons()
       if (id) void this.perform(async () => this.show(await request<Report>(`/reports/${id}`)))
     }
     this.tracks.onchange = () => {
       const id = this.tracks.value
-      if (id) void this.perform(async () => this.showTrack(await request<Track & { results: Record<string, Result> }>(`/tracks/${id}`)))
-      else this.buttons()
+      this.result.replaceChildren()
+      if (id) void this.perform(async () => {
+        try {
+          this.showTrack(await request<Track & { results: Record<string, Result> }>(`/tracks/${id}`))
+        } catch (error) {
+          this.tracks.value = ''
+          throw error
+        }
+      })
+      else {
+        this.status.textContent = ''
+        this.result.replaceChildren()
+        this.buttons()
+      }
     }
     this.form.onsubmit = event => { event.preventDefault(); void this.perform(() => this.run()) }
     this.button('start').onclick = () => void this.perform(async () => {
       const saved = this.saved()
-      const source = saved && !this.dirty ? { strategy_id: saved.id, version: saved.version }
+      const source = !this.report && saved && !this.dirty ? { strategy_id: saved.id, version: saved.version }
         : { report_id: this.report!.id }
       const item = await request<Track>('/tracks', source)
+      if (this.openTrack) {
+        this.openTrack(item.id)
+        return
+      }
       await this.load()
       this.tracks.value = item.id
       this.showTrack(await request<Track & { results: Record<string, Result> }>('/tracks/' + item.id))
@@ -142,10 +209,90 @@ export class StrategyWorkbench {
 
   private button(name: string): HTMLButtonElement { return this.root.querySelector(`[data-${name}]`)! }
 
-  async load(): Promise<void> {
+  private asset(code: string, weight: string, locked = false) {
+    const row = document.createElement('div')
+    row.className = 'fq-asset'
+    row.innerHTML = `<label>证券代码<input inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required></label>
+      <label>权重（%）<input type="number" min="0" max="100" step="any" required></label>
+      <meter min="0" max="100" aria-label="目标仓位"></meter>
+      <button type="button" class="btn btn-ghost">移除</button>`
+    const [symbol, allocation] = row.querySelectorAll('input')
+    symbol.value = code
+    allocation.value = weight
+    symbol.readOnly = allocation.readOnly = locked
+    const remove = row.querySelector('button')!
+    remove.disabled = locked
+    remove.onclick = () => { row.remove(); this.syncWeights(); this.edit() }
+    this.form.querySelector('[data-assets]')!.append(row)
+  }
+
+  private syncWeights() {
+    let sum = 0
+    const codes = new Set<string>()
+    const entries = [...this.form.querySelectorAll('.fq-asset')].map(row => {
+      const [code, weight] = row.querySelectorAll('input')
+      code.setCustomValidity(codes.has(code.value) ? '证券代码重复' : '')
+      codes.add(code.value)
+      const value = weight.valueAsNumber || 0
+      sum += value
+      row.querySelector('meter')!.value = value
+      return code.value + '=' + weight.value
+    })
+    this.field('weights').value = entries.join(',')
+    const valid = sum > 0 && sum <= 100 + 1e-8
+    const out = this.form.querySelector('output')!
+    out.textContent = valid ? `合计 ${sum.toFixed(2)}% · 现金 ${Math.max(0, 100 - sum).toFixed(2)}%` : '权重合计须大于 0 且不超过 100%'
+    out.classList.toggle('fq-error', !valid)
+    this.form.querySelector<HTMLInputElement>('[name=initial]')!.setCustomValidity(valid ? '' : out.textContent)
+  }
+
+  openPage(tracking: boolean, configure: () => void, id?: string) {
+    if (this.busy) {
+      this.nextPage = () => this.openPage(tracking, configure, id)
+      this.form.hidden = true
+      this.result.replaceChildren()
+      this.status.textContent = '正在等待上次操作完成…'
+      return
+    }
+    const page = ++this.page
+    const head = this.root.querySelector<HTMLElement>('[data-head]')!
+    head.hidden = false
+    head.querySelector('h3')!.textContent = tracking ? '场内组合 · 零投入跟踪' : '场内组合配置'
+    this.button('configure').hidden = !tracking
+    this.button('configure').onclick = configure
+    this.form.hidden = this.setup.hidden = this.reports.parentElement!.hidden = tracking
+    this.button('start').hidden = tracking
+    this.tracks.parentElement!.hidden = this.button('update').hidden = this.button('stop').hidden = !tracking
+    this.result.replaceChildren()
+    this.status.textContent = ''
+    void this.load().then(() => {
+      if (!this.catalog || page !== this.page || !this.button('retry').hidden) return
+      if (id) {
+        const field = tracking ? this.tracks : this.select
+        field.value = tracking ? id : 's:' + id
+        if (field.value) field.dispatchEvent(new Event('change'))
+        else this.status.textContent = '所选项目已不可用，请重新选择。'
+        return
+      }
+      if (tracking) {
+        if (this.tracks.value) this.tracks.dispatchEvent(new Event('change'))
+        else this.status.textContent = this.catalog.tracks.length ? '请选择要查看的纸面账户。' : '暂无跟踪账户。配置组合并回测后，可开启零投入跟踪。'
+      } else if (this.report) this.show(this.report)
+    })
+  }
+
+  load(): Promise<void> {
+    this.loading ??= this.loadCatalog().finally(() => { this.loading = undefined })
+    return this.loading
+  }
+
+  private async loadCatalog(): Promise<void> {
     try {
+      this.button('retry').hidden = true
+      if (!this.catalog) this.status.textContent = '正在读取策略和账户…'
       const old = this.select.value
       this.catalog = await request<Catalog>('/workbench')
+      if (!old) this.status.textContent = ''
       this.select.replaceChildren()
       const groups = [
         ['引擎策略', 's', this.catalog.strategies],
@@ -169,9 +316,11 @@ export class StrategyWorkbench {
       this.options(this.tracks, '选择纸面账户', this.catalog.tracks.map(item => ({
         id: item.id, label: item.label ?? this.catalog?.strategies.find(row => row.id === item.strategy)?.label ?? item.strategy,
       })))
-      if (!old) this.configure()
+      if (!this.select.value) this.select.selectedIndex = 0
+      if (old !== this.select.value) this.configure()
       this.buttons()
     } catch (error) {
+      this.button('retry').hidden = false
       this.status.textContent = error instanceof Error ? error.message : String(error)
     }
   }
@@ -204,6 +353,9 @@ export class StrategyWorkbench {
   private edit(): void {
     this.dirty = true
     this.report = undefined
+    this.reports.value = ''
+    this.result.replaceChildren()
+    this.status.textContent = ''
     if (this.saved()) this.status.textContent = this.strategiesOnly
       ? "参数已修改，请在量化研究中保存新版本后再运行。" : "参数已修改，请先保存新版本。"
     this.buttons()
@@ -234,6 +386,17 @@ export class StrategyWorkbench {
     this.field('weights').value = preset
       ? Object.entries(preset.weights).map(([symbol, weight]) => symbol + '=' + Number((100 * weight).toPrecision(12))).join(', ')
       : condition ? '510300=100' : ''
+    if (this.strategiesOnly) {
+      this.form.querySelector('[data-assets]')!.replaceChildren()
+      for (const [code, weight] of Object.entries(preset?.weights ?? {})) {
+        this.asset(code, String(Number((100 * weight).toPrecision(12))), !!saved)
+      }
+      this.button('add').hidden = !!saved
+      this.syncWeights()
+      for (const field of this.form.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select')) {
+        if (!['choice', 'start', 'end', 'weights'].includes(field.name)) field.disabled = !!saved
+      }
+    }
     this.field('initial').value = String(saved?.settings.initial ?? 50000)
     this.field('commission').value = String(saved?.settings.commission ?? .0003)
     this.field('minimum_fee').value = String(saved?.settings.minimum_fee ?? 5)
@@ -250,10 +413,12 @@ export class StrategyWorkbench {
       this.field('target_volatility').value = String(preset.target_volatility * 100)
     }
     this.editor.configure(condition, this.catalog?.condition_factors ?? [], preset?.conditions)
+    this.form.querySelector<HTMLFieldSetElement>('[data-conditions]')!.disabled = this.strategiesOnly
     this.setup.textContent = condition && !saved ? '组合因子条件后保存策略，即可回测或跟踪。'
       : preset ? Object.entries(preset.weights).map(([code, weight]) => code + ' ' + percentage(weight)).join(' · ')
         : method?.missing.length ? '缺少数据：' + method.missing.join('、')
           : method?.mode === 'archive' ? '使用本机已核验的公开研究样本。' : ''
+    if (this.strategiesOnly) this.setup.textContent = saved ? '已保存版本，配置只读。请在量化研究中编辑并保存新版本。' : '零投入模拟，回测不会提交委托。'
     this.buttons()
   }
 
@@ -266,6 +431,7 @@ export class StrategyWorkbench {
       result.target_volatility = Number(this.field('target_volatility').value) / 100
     }
     const weights = this.field('weights').value.trim()
+    if (this.strategiesOnly && !weights) throw new Error('请添加组合标的')
     if (weights) {
       const entries = weights.split(/[,，]/).map(item => item.trim().split('=').map(value => value.trim()))
       if (entries.some(([code, weight, ...rest]) => !/^\d{6}$/.test(code) || !weight || rest.length
@@ -313,6 +479,7 @@ export class StrategyWorkbench {
     this.form.querySelector<HTMLButtonElement>('[type=submit]')!.disabled =
       this.busy || !this.catalog || !id || !!method?.missing.length || (this.conditional() && !saved)
       || (Boolean(saved) && this.dirty)
+    this.tracks.disabled = this.reports.disabled = this.select.disabled = this.busy
     this.button('save').disabled = this.busy || !id
     this.button('start').disabled = this.busy || (this.report?.kind !== 'portfolio' && !(saved && !this.dirty))
     for (const action of ['update', 'stop']) this.button(action).disabled = this.busy || !track || track.status === 'stopped'
@@ -328,6 +495,9 @@ export class StrategyWorkbench {
     } finally {
       this.busy = false
       this.buttons()
+      const next = this.nextPage
+      this.nextPage = undefined
+      next?.()
     }
   }
 
@@ -338,7 +508,7 @@ export class StrategyWorkbench {
     const payload: Record<string, unknown> = useWindow ? Object.fromEntries(
       ['start', 'end'].filter(key => fields.get(key)).map(key => [key, fields.get(key)]),
     ) : {}
-    if (useWindow) payload.initial = Number(fields.get('initial'))
+    if (useWindow) payload.initial = this.field('initial').valueAsNumber
     let endpoint: string
     const saved = this.saved()
     if (saved) {
@@ -363,7 +533,7 @@ export class StrategyWorkbench {
   private show(report: Report): void {
     this.report = report
     this.result.replaceChildren()
-    this.status.textContent = report.results ? `${report.start} 至 ${report.end} · 费后结果` : '研究已完成，报告已保存。'
+    this.status.textContent = report.results ? `${report.strategy ? (report.results[report.strategy]?.label ?? report.strategy) + ' · ' : ''}${report.start} 至 ${report.end} · 费后结果` : '研究已完成，报告已保存。'
     if (report.results) {
       this.addResults(report.results, '常规费率')
       if (report.stress_15) this.addResults(report.stress_15, '费用 1.5 倍')

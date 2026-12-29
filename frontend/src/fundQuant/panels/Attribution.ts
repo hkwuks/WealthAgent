@@ -17,11 +17,10 @@ export class Attribution extends PanelBase {
       <div class="panel-header">
         <h3>归因分析</h3>
         <div class="panel-toolbar">
-          <select class="attr-method" style="padding:4px 8px;border:1px solid var(--border-color);border-radius:4px;font-size:12px;background:var(--bg-primary);color:var(--text-primary);">
-            <option value="brinson">Brinson</option>
-            <option value="carino">Carino 链接</option>
-          </select>
-          <button class="btn btn-sm btn-outline attr-export" style="font-size:11px;">导出</button>
+          <label>Brinson · <select class="attr-period" aria-label="归因周期">
+            <option value="90">近 90 天</option><option value="365">近一年</option>
+          </select></label>
+          <button hidden class="btn btn-sm btn-outline attr-export" style="font-size:11px;">导出</button>
         </div>
       </div>
       <div class="attr-chart" style="height:160px;"></div>
@@ -30,7 +29,7 @@ export class Attribution extends PanelBase {
   }
 
   protected afterMount(): void {
-    this.el?.querySelector('.attr-method, .attr-period')?.addEventListener('change', () => this.refresh())
+    this.el?.querySelector('.attr-period')?.addEventListener('change', () => this.refresh())
     this.el?.querySelector('.attr-export')?.addEventListener('click', () => this.exportChart())
   }
 
@@ -51,7 +50,10 @@ export class Attribution extends PanelBase {
       return
     }
     try {
-      const res = await fundQuantApi.getAttribution(codes, '2026-01-01', '2026-06-30')
+      const end = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })
+      const days = Number(this.el.querySelector<HTMLSelectElement>('.attr-period')!.value)
+      const start = new Date(Date.parse(end) - (days - 1) * 86400000).toISOString().slice(0, 10)
+      const res = await fundQuantApi.getAttribution(codes, start, end)
       if (!res.success || !res.data) {
         this.showMessage(res.message || '数据不足，无法计算归因')
         return
@@ -67,7 +69,8 @@ export class Attribution extends PanelBase {
     this.chart?.dispose()
     this.chart = null
     const chartEl = this.el?.querySelector<HTMLElement>('.attr-chart')
-    if (chartEl) chartEl.textContent = message
+    if (chartEl) { chartEl.textContent = message; chartEl.style.height = 'auto' }
+    this.el!.querySelector<HTMLButtonElement>('.attr-export')!.hidden = true
     const summaryEl = this.el?.querySelector<HTMLElement>('.attr-summary')
     if (summaryEl) summaryEl.textContent = ''
   }
@@ -76,6 +79,8 @@ export class Attribution extends PanelBase {
     const chartEl = this.el?.querySelector<HTMLElement>('.attr-chart')
     if (!chartEl || !data.periods.length) return
     if (this.chart) this.chart.dispose()
+    chartEl.style.height = '160px'
+    this.el!.querySelector<HTMLButtonElement>('.attr-export')!.hidden = false
     this.chart = echarts.init(chartEl)
     this.chart.setOption({
       tooltip: { trigger: 'axis' },

@@ -444,11 +444,23 @@ class ResearchService:
 
     @staticmethod
     def _portfolio_track(item):
+        from backend.core.evaluation import MetricsCalculator
+
         results = {key: {**portfolios.summary(account), "label": item["rules"][key]["label"]}
                    for key, account in item["accounts"].items()}
         equity = results[item["strategy"]]["equity"]
         for key, result in results.items():
             result["difference"] = round(equity - result["equity"], 2)
+            account = item["accounts"][key]
+            sessions = len(result["curve"])
+            if sessions >= 252:
+                result["annual_return"] = MetricsCalculator.annualize(result["net_return"], sessions)
+            if "current_weights_pct" not in result and result["equity"] > 0:
+                marks = account.get("marked", {})
+                result["current_weights_pct"] = {
+                    code: units * marks[code] / result["equity"] * 100
+                    for code, units in account["positions"].items() if code in marks
+                }
             if item["rules"][key].get("cash_mode") and "invested" not in result:
                 result.update(invested=item["settings"]["initial"], profit=0,
                               available_cash=item["settings"]["initial"], deposits=0)

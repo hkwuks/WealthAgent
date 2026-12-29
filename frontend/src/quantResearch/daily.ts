@@ -89,7 +89,10 @@ const statusNames: Record<string, string> = {
 export async function request<T>(path: string, payload?: object): Promise<T> {
   const response = await fetch(`/api/fund-quant/factor-research${path}`, payload ? {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
-  } : undefined)
+  } : { signal: AbortSignal.timeout(15000) }).catch(error => {
+    if (error.name === 'TimeoutError') throw new Error('读取超时，请检查服务后重试')
+    throw error
+  })
   const result = await response.json().catch(() => ({}))
   if (!response.ok || !result.success) {
     throw new Error(typeof result.detail === 'string' ? result.detail : `请求失败（${response.status}）`)

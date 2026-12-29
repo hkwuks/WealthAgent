@@ -1385,24 +1385,18 @@ async def portfolio_status():
     except Exception:
         pass
 
-    # 获取信号计数 —— 只统计用户基金池内的，否则 000001 等历史测试残留
-    # 会让 KPI 显示「↑216 ↓39」而信号列表面板却是空的一类矛盾。
-    try:
-        from pathlib import Path
-        funds_file = Path(__file__).resolve().parents[2] / "data" / "backend" / "funds.json"
-        pool: set[str] = set()
-        if funds_file.exists():
-            import json as _json
-            pool = {f.get("fund_code") for f in _json.loads(funds_file.read_text(encoding="utf-8"))}
-        signals = await asyncio.to_thread(partial(get_signals, limit=5000))
-        if pool:
-            signals = [s for s in signals if s.get("fund_code") in pool]
-        buy = sum(1 for s in signals if s.get("direction") == "buy")
-        sell = sum(1 for s in signals if s.get("direction") == "sell")
-        status["signal_count"] = {"buy": buy, "sell": sell, "hold": 0}
-    except Exception:
-        pass
+    # 空基金池不应回退为统计库中所有历史信号。
+    from .funds import load_funds_from_file
 
+    try:
+        pool = {fund["fund_code"] for fund in await load_funds_from_file() if fund.get("fund_code")}
+        signals = await asyncio.to_thread(get_signals, limit=5000) if pool else []
+        status["signal_count"] = {
+            direction: sum(s.get("fund_code") in pool and s.get("direction") == direction for s in signals)
+            for direction in ("buy", "sell", "hold")
+        }
+    except (OSError, ValueError):
+        status.pop("signal_count", None)
     return {"success": True, "data": status}
 
 

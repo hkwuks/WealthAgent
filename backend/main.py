@@ -71,12 +71,10 @@ async def lifespan(app: FastAPI):
     """应用生命周期管理"""
     global _mcp_server, _mcp_session_manager_context, _mcp_app
 
-    # 启动时清除关闭事件
-    try:
-        from backend.market_data import clear_shutdown_event
-        clear_shutdown_event()
-    except Exception as e:
-        logger.warning(f"清除关闭事件出错: {e}")
+    # 在首批并发采集和跟踪任务之前完成进程级 V8 初始化。
+    if sys.platform == "win32":
+        from py_mini_racer import init_mini_racer
+        await asyncio.to_thread(init_mini_racer, ignore_duplicate_init=True)
 
     # 启动时初始化 MCP 服务器
     logger.info("正在初始化 MCP 服务器...")
@@ -119,14 +117,6 @@ async def lifespan(app: FastAPI):
 
     # 关闭时清理 - 按照依赖顺序反向关闭
     logger.info("正在关闭服务...")
-
-    # 0. 首先设置关闭事件，通知所有正在进行的请求停止
-    try:
-        from backend.market_data import set_shutdown_event
-        set_shutdown_event()
-        logger.info("已发送关闭信号到市场数据服务")
-    except Exception as e:
-        logger.warning(f"设置关闭事件出错: {e}")
 
     # 1. 先关闭 MCP session manager
     if _mcp_session_manager_context is not None:

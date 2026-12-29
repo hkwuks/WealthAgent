@@ -9,7 +9,7 @@ export class PaperTradePanel extends PanelBase {
   private activeId: string | null = null
   private miniChart: echarts.ECharts | null = null
 
-  constructor(private readonly openListedStrategies: () => void) {
+  constructor() {
     super({ id: 'paper-trade', title: '模拟交易', defaultGridPos: { x: 0, y: 6, w: 3, h: 1 } })
   }
 
@@ -20,13 +20,12 @@ export class PaperTradePanel extends PanelBase {
     el.style.flexDirection = 'column'
     el.innerHTML = `
       <div class="panel-header">
-        <h3>模拟交易</h3>
+        <h3>基金模拟账户</h3>
         <div class="panel-toolbar">
-          <button type="button" class="btn btn-sm btn-outline pt-listed">场内纸面账户</button>
-          <button class="btn btn-sm btn-outline pt-refresh" title="刷新列表">🔄</button>
+          <button class="btn btn-sm btn-outline pt-refresh" title="刷新列表">刷新</button>
         </div>
       </div>
-      <div style="font-size:11px;color:var(--text-secondary);padding:4px 8px;">场外按基金交易属性计价、确认与到账。场内 ETF 请使用场内纸面账户。</div>
+      <div style="font-size:11px;color:var(--text-secondary);padding:4px 8px;">场外按基金交易属性计价、确认与到账。场内 ETF 请切换到「场内组合跟踪」。</div>
       <div class="pt-body" style="display:flex;flex:1;overflow:hidden;">
         <div class="pt-left" style="width:200px;border-right:1px solid var(--border-light);display:flex;flex-direction:column;flex-shrink:0;">
           <div class="pt-start-area" style="padding:6px 8px;border-bottom:1px solid var(--border-light);">
@@ -53,16 +52,16 @@ export class PaperTradePanel extends PanelBase {
     return el
   }
 
+  private unsubscribe?: () => void
+
   protected afterMount(): void {
     this.loadStrategyOptions()
     this.loadFundOptions()
-    state.on('fundPool', () => this.loadFundOptions())
+    this.unsubscribe = state.on('fundPool', () => this.loadFundOptions())
 
     this.el?.querySelector('.pt-start-btn')?.addEventListener('click', () => this.startSession())
     this.el?.querySelector('.pt-refresh')?.addEventListener('click', () => this.refreshList())
-    this.el?.querySelector('.pt-listed')?.addEventListener('click', this.openListedStrategies)
 
-    this.refreshList()
   }
 
   private loadStrategyOptions(): void {
@@ -290,11 +289,11 @@ export class PaperTradePanel extends PanelBase {
   }
 
   async refresh(): Promise<void> {
-    this.refreshList()
-    this.loadFundOptions()
+    await this.refreshList()
   }
 
   destroy(): void {
+    this.unsubscribe?.()
     this.miniChart?.dispose()
     super.destroy()
   }

@@ -11,8 +11,8 @@ const bundle = await rolldown({ input: 'src/goldTradingUI.ts', platform: 'node',
 })
 const output = await bundle.generate({ format: 'esm' })
 await bundle.close()
-const { GoldTradingUI, api } = await import(`data:text/javascript;base64,${Buffer.from(
-  `${output.output[0].code}\nexport { api };`,
+const { GoldTradingUI, api, toast } = await import(`data:text/javascript;base64,${Buffer.from(
+  `${output.output[0].code}\nexport { api, toast };`,
 ).toString('base64')}`)
 
 function setup() {
@@ -177,5 +177,27 @@ test('periodic refresh waits for the current query instead of cancelling it', as
   } finally {
     globalThis.clearInterval = originalClear
     globalThis.setInterval = originalInterval
+  }
+})
+
+test('manual and PPO previews never inherit scheduled execution or change its strategy', async () => {
+  const ui = setup()
+  const calls = []
+  elements.set('sig-auto-select', { value: '300' })
+  elements.set('sig-strategy-select', { value: 'trend_following' })
+  const original = api.generateTradingSignal
+  const originalError = toast.error
+  try {
+    toast.error = () => {}
+    api.generateTradingSignal = async (...args) => { calls.push(args); return { success: false } }
+    await ui.generateSignal()
+    await ui.generateSignal(false, 'rl_ppo')
+    await ui.generateSignal(true)
+    assert.deepEqual(calls, [
+      ['trend_following', 'AU0', false], ['rl_ppo', 'AU0', false], ['trend_following', 'AU0', true],
+    ])
+  } finally {
+    api.generateTradingSignal = original
+    toast.error = originalError
   }
 })

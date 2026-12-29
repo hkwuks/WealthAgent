@@ -25,10 +25,6 @@ export class DetailPanel extends PanelBase {
           <h4 style="font-size:13px;font-weight:600;color:var(--text-primary);margin:0 0 8px;">信号历史</h4>
           <div class="detail-signals-body" style="max-height:240px;overflow-y:auto;"></div>
         </div>
-        <div class="detail-section detail-section-monthly">
-          <h4 style="font-size:13px;font-weight:600;color:var(--text-primary);margin:0 0 8px;">月度收益</h4>
-          <div class="detail-monthly-body" style="max-height:240px;overflow-y:auto;"></div>
-        </div>
         <div class="detail-section detail-section-info">
           <h4 style="font-size:13px;font-weight:600;color:var(--text-primary);margin:0 0 8px;">基金信息</h4>
           <div class="detail-info-body"></div>
@@ -52,7 +48,7 @@ export class DetailPanel extends PanelBase {
 
     this.unsub = state.on('selectedFund', () => {
       const code = state.get('selectedFund')
-      if (code && this.el) {
+      if (code && this.el && !this.el.hidden) {
         this.el.style.display = ''
         this.refresh()
       }
@@ -60,15 +56,14 @@ export class DetailPanel extends PanelBase {
   }
 
   async refresh(): Promise<void> {
-    if (!this.el) return
+    if (!this.el || this.el.style.display === 'none') return
     const code = state.get('selectedFund')
     if (!code) return
     const signalsP = this.loadSignals(code)
-    const monthlyP = this.loadMonthlyReturns(code)
     const accuracyP = this.loadAccuracy(code)
     const factorsP = this.loadFactorExposure(code)
     this.loadFundInfo(code)
-    await Promise.allSettled([signalsP, monthlyP, accuracyP, factorsP])
+    await Promise.allSettled([signalsP, accuracyP, factorsP])
   }
 
   private async loadSignals(code: string): Promise<void> {
@@ -88,27 +83,6 @@ export class DetailPanel extends PanelBase {
           <span style="color:${dirColor[s.direction] || 'var(--text-secondary)'};font-weight:600;">${dirLabel[s.direction] || s.direction}</span>
           <span style="color:var(--text-secondary);">${s.strategy_name || '-'}</span>
           <span style="color:var(--text-tertiary);">${(s.created_at || '').slice(5, 16)}</span>
-        </div>
-      `).join('')
-    } catch { /* leave failed section blank */ }
-  }
-
-  private async loadMonthlyReturns(code: string): Promise<void> {
-    try {
-      const res = await fundQuantApi.getMonthlyReturns(code)
-      if (!res.success) return
-      const matrix = res.data.matrix || []
-      const container = this.el?.querySelector('.detail-monthly-body')
-      if (!container) return
-      if (!matrix.length) {
-        container.innerHTML = '<span style="color:var(--text-tertiary);font-size:12px;">无月度数据</span>'
-        return
-      }
-      const recent = matrix.slice(-6).reverse()
-      container.innerHTML = recent.map(m => `
-        <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border-light);font-size:12px;">
-          <span style="color:var(--text-primary);">${m.year}-${String(m.month).padStart(2, '0')}</span>
-          <span style="font-weight:600;color:${m.return >= 0 ? 'var(--danger-color)' : 'var(--success-color)'};">${m.return >= 0 ? '+' : ''}${m.return.toFixed(1)}%</span>
         </div>
       `).join('')
     } catch { /* leave failed section blank */ }

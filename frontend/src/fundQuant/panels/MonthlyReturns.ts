@@ -26,7 +26,17 @@ export class MonthlyReturns extends PanelBase {
     return el
   }
 
+  private unsubscribe?: () => void
+
+  destroy() {
+    this.unsubscribe?.()
+    super.destroy()
+  }
+
   protected afterMount(): void {
+    this.unsubscribe = state.on('selectedFund', () => {
+      if (this.el && !this.el.hidden) void this.refresh()
+    })
     this.el?.querySelector('.monthly-year-select')?.addEventListener('change', (e) => {
       this.selectedYear = (e.target as HTMLSelectElement).value
       if (this.allMatrix.length) this.renderMatrix()
@@ -36,15 +46,22 @@ export class MonthlyReturns extends PanelBase {
   async refresh(): Promise<void> {
     if (!this.el) return
     const code = state.get('selectedFund') || state.get('fundPool')[0]?.fund_code
+    this.el.querySelector('h3')!.textContent = '月度收益' + (code ? ' · ' + code : '')
+    this.allMatrix = []
+    this.updateYearSelect()
+    const table = this.el.querySelector<HTMLElement>('.monthly-table-wrapper')!
+    table.textContent = code ? '正在读取月度收益…' : '请先在基金管理中添加基金'
+    this.el.querySelector('.monthly-stats')!.textContent = ''
     if (!code) return
     try {
       const res = await fundQuantApi.getMonthlyReturns(code)
-      if (!res.success) return
+      if (state.get('selectedFund') !== code) return
+      if (!res.success || !res.data.matrix?.length) { table.textContent = '暂无月度收益数据'; return }
       this.allMatrix = res.data.matrix || []
       this.updateYearSelect()
       this.renderMatrix()
       this.renderStats(res.data.stats)
-    } catch { /* ignore */ }
+    } catch { if (state.get('selectedFund') === code) table.textContent = '月度收益读取失败' }
   }
 
   private updateYearSelect(): void {

@@ -5,7 +5,7 @@
  */
 
 import { state } from './state'
-import { LayoutManager } from './layout'
+import { LayoutManager, type DashboardView } from './layout'
 import { fundQuantApi } from './api'
 import { KPIBar } from './panels/KPIBar'
 import { NavChart } from './panels/NavChart'
@@ -27,8 +27,9 @@ export class FundQuantDashboard {
   private refreshTimer: ReturnType<typeof setInterval> | null = null
   private researchPanel: ResearchPanel | null = null
   private poolReady?: Promise<void>
-  private active = false
+  private active?: DashboardView
   private navPreloaded = false
+  private empty!: HTMLElement
 
   constructor(private readonly openResearch: (context: ResearchContext) => void) {}
 
@@ -36,23 +37,23 @@ export class FundQuantDashboard {
     const grid = document.createElement('div')
     grid.className = 'fq-dashboard-grid'
     container.innerHTML = ''
-    container.appendChild(grid)
+    this.empty = document.createElement('section')
+    this.empty.className = 'qr-card'
+    this.empty.hidden = true
+    this.empty.innerHTML = `<h3>基金池还没有基金</h3>
+      <p class="fq-note">添加基金后可查看净值、策略分配和信号。场内 ETF 组合也可以直接配置。</p>
+      <div class="fq-choices"><button type="button">去基金管理</button><button type="button">配置场内组合</button></div>`
+    const [manage, listed] = this.empty.querySelectorAll('button')
+    manage.onclick = () => document.querySelector<HTMLButtonElement>('.tab-button[data-tab="fund-manager"]')?.click()
+    listed.onclick = openListedStrategies
+    container.append(this.empty, grid)
     this.layout = new LayoutManager(grid)
 
-    // 注册面板
-    this.layout.register(new KPIBar())
-    this.layout.register(new NavChart())
-    // 信号列表与策略配置是两个独立功能：前者逐条展示引擎信号，
-    // 后者让用户选策略并配置基准资金，点选后由「策略详情」展开。
-    this.layout.register(new SignalList())
-    this.layout.register(new FundRanking())
-    this.layout.register(new MonthlyReturns())
-    this.layout.register(new Attribution())
-    this.layout.register(new DetailPanel())
-    this.layout.register(new PaperTradePanel(openListedStrategies))
-    this.layout.register(new StrategyConfig())
-    this.layout.register(new StrategyDetail())
-    this.layout.register(new StrategyBacktest(openListedStrategies))
+    this.layout.register('strategies', new StrategyConfig(), new StrategyDetail(),
+      new StrategyBacktest(openListedStrategies), new SignalList())
+    this.layout.register('analysis', new KPIBar(), new NavChart(), new MonthlyReturns(),
+      new FundRanking(), new DetailPanel(), new Attribution())
+    this.layout.register('funds', new PaperTradePanel())
 
     // L3 研究区容器（在 grid 下方）
     const researchContainer = document.createElement('div')
@@ -61,36 +62,40 @@ export class FundQuantDashboard {
     this.researchPanel = new ResearchPanel(this.openResearch)
     this.researchPanel.init(researchContainer)
 
-    this.poolReady = this.loadFundPool().catch(console.error)
+
   }
 
   /** 当 tab 切换到基金量化时调用 */
-  onActivated(): void {
-    this.active = true
-    this.layout?.activateAll()
-    this.researchPanel?.onActivated()
-    void this.poolReady?.then(() => {
-      if (!this.active) return
+  onActivated(view: DashboardView): void {
+    this.active = view
+    this.poolReady ??= this.loadFundPool().catch(console.error)
+    void this.poolReady.then(async () => {
+      if (this.active !== view) return
       this.publishFundPool()
-      this.startRefreshTimer()
-      this.layout?.refreshAll()
+      const empty = !state.get('fundPool').length
+      this.empty.hidden = !empty || view === 'funds'
+      if (empty && view === 'strategies') return
+      this.layout?.activate(view)
+      this.researchPanel?.onActivated()
       const codes = state.get('fundPool').map(f => f.fund_code)
-      if (!this.navPreloaded && codes.length) {
+      if (view === 'strategies' && !this.navPreloaded && codes.length) {
         this.navPreloaded = true
-        void fundQuantApi.collectNavData(codes, 5).catch(() => {})
+        void fundQuantApi.collectNavData(codes, 5).then(() => {
+          if (this.active === view) void this.layout?.refreshAll()
+        }).catch(() => { this.navPreloaded = false })
+      }
+      await this.layout?.refreshAll()
+      if (this.active === view && view !== 'analysis' && !this.refreshTimer) {
+        this.refreshTimer = setInterval(() => this.layout?.refreshAll(), 30000)
       }
     })
   }
 
-  /** 当 tab 切离基金量化时调用 */
   onDeactivated(): void {
-    this.active = false
+    this.active = undefined
     this.stopRefreshTimer()
-  }
-
-  private startRefreshTimer(): void {
-    this.stopRefreshTimer()
-    this.refreshTimer = setInterval(() => this.layout?.refreshAll(), 30000)
+    this.layout?.deactivate()
+    state.set('researchPanel', { ...state.get('researchPanel'), visible: false })
   }
 
   private stopRefreshTimer(): void {
@@ -102,7 +107,6 @@ export class FundQuantDashboard {
 
   private async loadFundPool(): Promise<void> {
     await fundManager.init()
-    this.publishFundPool()
     void fundManager.whenTradingProfilesReady().then(changed => {
       if (changed) this.publishFundPool()
     }).catch(console.error)
@@ -124,8 +128,8 @@ export class FundQuantDashboard {
       trading_profile_confidence: f.trading_profile_confidence,
       trading_profile_needs_confirmation: f.trading_profile_needs_confirmation,
     })))
-    if (funds.length > 0 && !state.get('selectedFund')) {
-      state.set('selectedFund', funds[0].fund_code)
+    if (!funds.some(f => f.fund_code === state.get('selectedFund'))) {
+      state.set('selectedFund', funds[0]?.fund_code ?? null)
     }
   }
 
