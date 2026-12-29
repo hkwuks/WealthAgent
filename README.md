@@ -1,42 +1,14 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/智能理财Agent-v1.0-1a1a2e?style=for-the-badge&logo=python&logoColor=gold">
-    <img src="https://img.shields.io/badge/智能理财Agent-v1.0-1a1a2e?style=for-the-badge&logo=python&logoColor=gold">
-  </picture>
-</p>
+# WealthAgent · 智能理财 Agent
 
-<p align="center">
-  <b>WealthWise · 智能理财 Agent</b><br>
-  基金估值 · 基金量化 · 量化研究 · 市场数据 · AI 驱动
-</p>
+[![最新版本](https://img.shields.io/github/v/release/hkwuks/WealthAgent)](https://github.com/hkwuks/WealthAgent/releases/latest)
+[![许可：AGPL v3](https://img.shields.io/badge/License-AGPL--3.0-blue)](LICENSE)
+[更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
-<p align="center">
-  <a href="#核心功能"><img src="https://img.shields.io/badge/功能-Features-22c55e?style=flat-square"></a>
-  <a href="#技术栈"><img src="https://img.shields.io/badge/技术栈-Tech-3b82f6?style=flat-square"></a>
-  <a href="#快速开始"><img src="https://img.shields.io/badge/开始-Get%20Started-eab308?style=flat-square"></a>
-  <a href="#估值策略"><img src="https://img.shields.io/badge/估值-Valuation-a855f7?style=flat-square"></a>
-  <a href="#基金量化投资"><img src="https://img.shields.io/badge/基金量化-Fund%20Quant-06b6d4?style=flat-square"></a>
-  <a href="#黄金量化交易"><img src="https://img.shields.io/badge/黄金-Gold-f59e0b?style=flat-square"></a>
-  <a href="#api-文档"><img src="https://img.shields.io/badge/API-文档-06b6d4?style=flat-square"></a>
-</p>
+查看基金盘中估值与市场行情，用同一套量化引擎研究策略、回测组合和跟踪模拟账户。
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white">
-  <img src="https://img.shields.io/badge/TypeScript-5-3178C6?style=flat-square&logo=typescript&logoColor=white">
-  <img src="https://img.shields.io/badge/FastAPI-0.115-009688?style=flat-square&logo=fastapi&logoColor=white">
-  <img src="https://img.shields.io/badge/Vite-6-646CFF?style=flat-square&logo=vite&logoColor=white">
-  <img src="https://img.shields.io/badge/License-MIT-brightgreen?style=flat-square">
-  <img src="https://img.shields.io/badge/MCP-Enabled-7c3aed?style=flat-square">
-</p>
+**想直接试一个组合？** 从 [基金量化](#-基金量化投资) 开始，可以单独配置黄金 ETF，也可以把它和股票、债券 ETF 放进同一个组合。
 
-<p align="center">
-  <i>一个基于 FastAPI + TypeScript 的全方位智能理财助手系统。<br>
-  集成基金盘中实时估值、基金量化投资（择时/选基/配置/回测）、<br>
-  黄金期货量化交易、多源市场数据监控，<br>
-  通过 MCP 和 Skill 与 AI 助手深度集成，提供专业的理财决策支持。</i>
-</p>
-
-<hr>
+**想先验证一个想法？** 打开 [量化研究](#-量化研究)，测试因子或保存自定义策略。两个入口彼此独立，不必先做研究才能回测。
 
 ## 📋 目录
 
@@ -44,7 +16,9 @@
 - [技术栈](#-技术栈)
 - [快速开始](#-快速开始)
 - [估值策略](#-估值策略)
-- [黄金量化交易](#-黄金量化交易)
+- [基金量化投资](#-基金量化投资)
+- [量化研究](#-量化研究)
+- [黄金期货研究与柜台](#-黄金期货研究与柜台)
 - [项目结构](#-项目结构)
 - [API 文档](#-api-文档)
 - [MCP 集成](#-mcp-集成)
@@ -52,83 +26,21 @@
 - [数据源](#-数据源)
 - [配置说明](#-配置说明)
 - [注意事项](#-注意事项)
-- [开发计划](#-开发计划)
+- [版本与贡献](#-版本与贡献)
 - [免责声明](#-免责声明)
 
 ---
 
 ## 🚀 核心功能
 
-<table>
-<tr>
-<td width="50%">
+| 入口 | 可以做什么 |
+| --- | --- |
+| 基金管理与估值 | 按代码添加基金、记录份额，用流式批量估值查看盘中变化。估算值不等于基金公司公布的净值。 |
+| 市场数据 | 查看股票、ETF、国内外指数和黄金行情。使用收盘价时请核对交易日期和来源。 |
+| 基金量化 | 配置场内 ETF 组合，比较回测与基准，按冻结规则跟踪；场外基金模拟和黄金期货柜台单独记账。 |
+| 量化研究 | 挖掘日线因子、评价基金净值、组合策略条件，或验证黄金期货模型。 |
 
-### 📊 基金估值
-盘中实时计算基金估算净值和涨跌幅，支持**多策略估值引擎**，根据基金类型自动选择最优算法：
-- 场内 ETF / LOF 实时价格
-- 指数基金 / ETF 联接
-- 主动股票型 / 混合型持仓估值
-- 偏债混合 / QDII 混合估值
-- 业绩基准参考
-
-</td>
-<td width="50%">
-
-### 🥇 黄金量化
-SHFE AU 黄金期货全流程量化交易子系统：
-- 趋势跟踪（双均线 + ATR 止损）
-- 均值回归（RSI + 布林带）
-- ML 预测（LightGBM / XGBoost / Ridge）
-- Walk-Forward / CPCV 回测验证
-- Triple-Barrier 序列标注
-
-</td>
-</tr>
-<tr>
-<td>
-
-### 📈 市场数据
-多源数据聚合，实时行情一网打尽：
-- A 股、港股、美股实时行情
-- 国内外指数（沪深300、标普500等）
-- 场内 ETF / LOF 行情
-- 黄金现货 / COMEX 黄金
-
-</td>
-<td>
-
-### 🧠 基金量化
-基金量化投资全流程框架，覆盖**择时 → 选基 → 配置 → 回测 → 风控**：
-- 多周期动量 / 估值偏离 / 智能定投择时
-- 7 因子多指标综合选基评分
-- 风险平价 / Black-Litterman 组合优化
-- AuroraCore 内核异步回测（A/C 份额费率穿透）
-- 风格漂移检测 / 信号熔断 / VaR 监控
-
-</td>
-<td>
-
-### 📈 市场数据
-多源数据聚合，实时行情一网打尽：
-- A 股、港股、美股实时行情
-- 国内外指数（沪深300、标普500等）
-- 场内 ETF / LOF 行情
-- 黄金现货 / COMEX 黄金
-
-</td>
-</tr>
-</table>
-
-#### 🎯 更多特性
-
-| 特性 | 说明 |
-|------|------|
-| ⚡ **批量估值** | SSE 流式批量估值，实时返回每个基金结果 |
-| 🔄 **自动刷新** | 可配置 30s – 10min 自动刷新间隔 |
-| 💾 **数据持久化** | 基金数据本地存储，刷新不丢失 |
-| 🛡️ **风控体系** | VaR / 波动率 / 回撤 / 信号熔断 / 风格漂移监控 |
-| 🧠 **量化策略库** | 择时（动量/估值/智能定投）+ 选基（多因子/评级）+ 配置（风险平价/B-L） |
-| 🔄 **AuroraCore 回测** | 异步回测引擎，A/C 份额费率穿透，T+1 执行模拟 |
+也可以通过 [MCP](#-mcp-集成) 或 [Skill](#-skill-系统) 让 AI 助手查询估值和行情。
 
 ---
 
@@ -141,7 +53,7 @@ SHFE AU 黄金期货全流程量化交易子系统：
 | **框架** | [FastAPI](https://fastapi.tiangolo.com/) + Pydantic |
 | **ML** | LightGBM · XGBoost · scikit-learn · StatsModels |
 | **回测（黄金）** | Walk-Forward · CPCV · Monte Carlo · Triple-Barrier |
-| **回测（基金）** | AuroraCore 异步引擎 · T+1 执行 · 费率穿透 · 分红税调整 |
+| **回测（基金）** | AuroraCore 统一内核 · 场内撮合 · 场外净值确认 · 费用与分红 |
 | **风险** | VaR · 波动率 · 回撤 · 风格漂移 · Consecutive Loss · 信号熔断 |
 | **数据** | [AkShare](https://akshare.akfamily.xyz/) · [yFinance](https://github.com/ranaroussi/yfinance) · aiohttp · httpx |
 | **日志** | Loguru |
@@ -152,7 +64,7 @@ SHFE AU 黄金期货全流程量化交易子系统：
 | 类别 | 技术 |
 |------|------|
 | **语言** | TypeScript 5 |
-| **构建** | Vite 6 |
+| **构建** | Vite 8 |
 | **设计** | 原生 DOM 操作 · CSS 自定义属性 |
 
 ---
@@ -162,7 +74,7 @@ SHFE AU 黄金期货全流程量化交易子系统：
 ### 环境要求
 
 - **Python** ≥ 3.11
-- **Node.js** ≥ 16
+- **Node.js** 建议使用 22.12.0（与 CI 一致）
 - **网络** — 需要联网获取实时行情
 
 ### 后端启动
@@ -173,7 +85,7 @@ conda create -n wealth_agent python=3.11
 conda activate wealth_agent
 
 # 安装依赖
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 
 # 启动服务（MCP 服务器自动随同启动）
 uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
@@ -186,7 +98,7 @@ uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -194,14 +106,11 @@ npm run dev
 
 > **提示**：Vite 已配置代理，`/api` 请求自动转发至后端 `localhost:8000`。
 
-### 使用流程
+### 第一次使用
 
-1. 访问 `http://localhost:3000` 打开界面
-2. **基金管理** → 输入基金代码查询 → 设置份额 → 添加
-3. **基金估值** → 点击"刷新估值"查看实时估算
-4. **市场数据** → 监控股票 / ETF / 指数行情
-5. **基金量化** → 投资总览 / 组合管理 / 策略管理 / 模拟交易 / 收益与风险分析
-6. **量化研究** → 因子挖掘、策略定义与验证，可将保存的策略版本用于场内模拟
+打开 [本地界面](http://localhost:3000)。查看估值时，先在**基金管理**中添加基金；只想回测场内组合时，可以直接进入**基金量化 → 组合管理**，无需录入个人持仓。
+
+> 启动示例中的 `0.0.0.0` 会监听所有网卡。仅供本机使用时可改为 `127.0.0.1`，不要将未受保护的服务暴露到公网。
 
 ---
 
@@ -230,74 +139,61 @@ QDII 混合：估算净值 = 昨日净值 × (1 + 已知持仓贡献 + 剩余仓
 
 ## 🧠 基金量化投资
 
-「基金量化」与「量化研究」为并列入口。前者可直接使用内置策略，无需先创建研究项目。
+### 从组合到零投入跟踪
 
-- **投资总览**：逐个查看场内跟踪账户、模拟资产与对照曲线、待执行信号和持仓；没有账户时展示组合预设，不填充示例业绩。
-- **组合管理**：按行配置场内 ETF（含黄金 ETF）或选择研究中保存的版本，核对手续费和滑点，回测后可开启零投入跟踪。
-- **策略管理**：查看基金池策略、信号和场外回测。**收益与风险分析**区分模拟组合指标和单只基金净值。
-- **模拟交易**：场内组合跟踪、基金模拟账户、黄金期货柜台分账展示。手动预览信号不提交委托。黄金期货策略对比、回测、样本外验证和 PPO 在平级的**量化研究**中。
-- **黄金期货与柜台**：独立的合约、风控和柜台状态，不计入 ETF 组合。切换页面会停止行情和柜台轮询，但已开启的定时信号仍会尝试执行委托。如需停止，请将间隔设为关闭。
+1. 在 **组合管理** 选择场内组合策略或已保存的策略版本。按行填写 ETF 代码和目标权重，核对剩余现金。例如可用沪深 300 ETF、国债 ETF、黄金 ETF 演示三类资产的配置。
+2. 填写名义本金，再展开 **回测日期、交易成本与对照策略**，确认起止日期、佣金率、最低佣金和单边滑点。比较策略时使用相同区间和费用。
+3. 点击 **运行回测**。先把收益、最大回撤和交易成本与对照策略一起看，再决定是否在支持跟踪的报告上点击 **开启零投入跟踪**。
+4. 在 **模拟交易 → 场内组合跟踪** 选择纸面账户，按需更新或停止。跟踪使用冻结规则，不会把历史回测收益记入新账户，也不会向券商下单。
 
-基于 **AuroraCore** 统一回测内核 + **FundQuant** 策略框架的基金量化投资子系统，覆盖**择时 → 选基 → 配置 → 回测 → 风控 → 信号**全流程。
+| 分区 | 用途 |
+| --- | --- |
+| 投资总览 | 查看所选场内账户的资产、持仓、对照曲线与待执行信号。没有账户时显示组合预设，不展示示例收益。 |
+| 组合管理 | 配置场内组合、运行回测、查看历史报告。 |
+| 策略管理 | 查看基金池策略、信号和场外回测。 |
+| 模拟交易 | 分别查看场内组合跟踪、基金模拟账户、黄金期货与柜台。 |
+| 收益与风险分析 | 区分模拟组合的表现与单只基金的净值指标。 |
 
-### 择时策略 (Timing)
+**信号时间不等于成交时间。** 场内日线策略在收盘后生成信号，后续交易时点才模拟成交。即使标的允许日内回转，也不能用收盘后才知道的信息按当天开盘价买入。场外基金按交易属性处理净值、确认和到账，不使用 ETF 开盘价。
 
-| 策略 | 核心逻辑 |
-|------|----------|
-| `momentum` | 多周期时间序列动量 (TSMOM)，支持短期/中期/长期加权融合 |
-| `valuation_deviation` | 基于 z-score 的估值偏离均值回归择时信号 |
-| `smart_dca` | 估值偏差动态调整定投金额——低位多投、高位少投 |
-| `interest_rate` | 国债收益率变化驱动的债券型基金择时，含久期识别 |
-| `fx_momentum` | 多币种汇率动量信号，用于 QDII 仓位调整 |
+### 如何选择策略
 
-### 选基策略 (Selection)
+| 目标 | 引擎中已注册的策略示例 |
+| --- | --- |
+| 比较不同基金 | 多因子选基、指数选基、评级增强 |
+| 分散组合风险 | 风险平价、层次风险平价（HRP）、最大分散化、最小方差 |
+| 随市场变化调整配置 | ETF 轮动、全天候、目标波动率、趋势跟踪 |
 
-| 策略 | 核心逻辑 |
-|------|----------|
-| `multi_factor` | 7 因子综合评分：Sharpe / 最大回撤 / 信息比率 / 规模 / 费率 / 稳定性 / 存续期 |
-| `rating_enhanced` | 晨星评级 + 量化因子 (夏普/回撤/超额收益) + 估值偏差复合评分 |
+具体页面会按标的和用途筛选策略。通过 `GET /api/fund-quant/strategy/list` 可查看引擎注册名称与参数；注册成功不代表支持所有账户或交易方式。
 
-### 配置策略 (Allocation)
+### 回测前先核对什么
 
-| 策略 | 核心逻辑 |
-|------|----------|
-| `risk_parity` | 约束风险平价 (Ledoit-Wolf 收缩协方差 + SLSQP 求解) |
-| `black_litterman` | 均衡收益 Π + 观点驱动后验 + 均值-方差优化 |
-
-### 回测引擎
-
-基于 **AuroraCore** 内核的基金专用回测引擎：
-
-| 特性 | 说明 |
-|------|------|
-| **T+1 执行** | 当日信号 → 次日开盘/收盘确认，符合公募基金实际规则 |
-| **费率模型** | A/C 份额申购/赎回/管理/托管费率穿透，FOF 双重费率，分红税调整 |
-| **执行模式** | 支持 `market_order`（按比例调仓）和 `bakcet_trade`（篮子交易） |
-| **事件驱动** | EventBus 架构，可插拔 Strategy → Execution → Risk → Book 管线 |
-| **异步并行** | 多策略回测通过 `asyncio.create_task` 并行提交，不阻塞主线程 |
-
-### 风控体系
-
-| 检查项 | 🔶 Warning | 🔴 Reject |
-|--------|:----------:|:---------:|
-| **VaR(95%)** > 总资产 | 3% | 5% |
-| **最大回撤** > 总资产 | 8% | 15% |
-| **单日亏损** > 总资产 | 2% | 5% |
-| **Consecutive Loss** | 3 次连续亏损 | 5 次 → 熔断 |
-| **信号频率** | 同方向阈值内重复信号 → 跳过 |
-| **风格漂移** | 持仓因子暴露偏离基准 → 发出预警 |
-
-### 数据采集与质量
-
-- **数据缓存**：SQLite 本地持久化，支持增量更新
-- **数据质量**：缺失率 / 异常点 / 涨跌幅超限检测
-- **ESG 等另类数据**：预留接口，可接入外部数据源
+- **数据**：检查净值或行情是否覆盖所选日期。多资产比较需要共同可用的历史区间。
+- **成本**：场内组合核对佣金、最低收费、滑点和整手限制；场外基金区分份额类别、申赎费率和持有期。
+- **风险**：同时查看对照收益、最大回撤与实际持仓。目标权重不等于成交仓位，剩余现金也会影响结果。
 
 ---
 
-## 🥇 黄金量化交易
+## 🔬 量化研究
 
-基于 FastAPI 的黄金期货量化交易子系统，覆盖从策略研发到实盘信号的全流程。
+| 页面 | 适合解决的问题 |
+| --- | --- |
+| ETF / A 股日线 | 哪些因子在历史样本上值得进一步验证？可以挖掘、回测并查看报告。 |
+| 基金净值评价 | 如何基于净值序列评价基金，而不把它当作场内行情？ |
+| 因子库 | 有哪些可用因子，它们的定义是什么？ |
+| 策略与方法 | 如何组合因子与买卖条件，保存有版本的策略，或单独运行研究方法？ |
+| 黄金期货研究 | 如何对比黄金期货策略、检验样本外表现或训练模型？ |
+
+要在组合中使用自定义规则，在 **策略与方法** 中保存策略，再到 **基金量化 → 组合管理** 选择相应版本。研究方法的分析结果不等同于可交易策略。
+
+## 🥇 黄金期货研究与柜台
+
+黄金 ETF 使用场内组合流程。黄金期货使用独立的合约、保证金和风控规则，不并入 ETF 账户。
+
+- **量化研究 → 黄金期货研究**：回测、策略比较、样本外验证与 PPO 训练。
+- **基金量化 → 模拟交易 → 黄金期货与柜台**：查看行情、信号与柜台状态。手动预览不会提交委托，已提交也不代表已成交，成交以柜台回报为准。
+
+> 离开页面会停止行情和柜台轮询，但不等于关闭定时信号。已启用的定时信号仍会尝试提交委托；如需停止，请将间隔设为关闭。
 
 ### 内置策略
 
@@ -336,69 +232,21 @@ QDII 混合：估算净值 = 昨日净值 × (1 + 已知持仓贡献 + 剩余仓
 ## 📁 项目结构
 
 ```
-智能理财Agent/
-├── backend/                    # FastAPI 后端
-│   ├── api/                   # API 路由层
-│   │   ├── funds.py          # 基金管理
-│   │   ├── gold_trading.py   # 黄金量化
-│   │   ├── valuation.py      # 估值计算
-│   │   ├── market.py         # 市场数据
-│   │   └── schemas.py        # 响应模型
-│   ├── mcp_server/           # MCP 协议服务
-│   │   ├── server.py         # 服务器定义
-│   │   ├── tools.py          # 工具实现
-│   │   ├── resources.py      # 资源实现
-│   │   └── prompts.py        # 提示词实现
-│   ├── gold/                 # 黄金量化子系统
-│   │   ├── core/             # 模型 · 配置 · 异常
-│   │   ├── strategy/         # 策略基类 + 内置策略
-│   │   ├── backtest/         # 回测引擎 · 报告 · MC
-│   │   ├── data/             # 数据网关 · 存储 · 标签 · 展期
-│   │   ├── risk/             # 风控 · 订单管理
-│   │   ├── signal/           # 信号输出
-│   │   └── ml/               # 特征工程 · 训练 · 预测
-│   ├── fund_quant/           # 基金量化投资子系统
-│   │   ├── core/             # 模型 · 配置 · 枚举 · 错误
-│   │   ├── strategy/         # 策略基类 + 注册表
-│   │   │   ├── timing/       # 择时（动量/估值偏差/定投/利率/汇率）
-│   │   │   ├── selection/    # 选基（多因子/评级增强）
-│   │   │   └── allocation/   # 配置（风险平价/B-L）
-│   │   ├── backtest/         # 回测引擎 · 成本模型 · 分红
-│   │   ├── data/             # 数据采集 · 存储 · 质量
-│   │   ├── signal/           # 信号输出
-│   │   ├── risk/             # 风控指标 · 风格漂移
-│   │   └── portfolio/        # 组合追踪
-│   ├── fund_service.py       # 基金业务逻辑
-│   ├── fund_valuation.py     # 估值引擎
-│   ├── market_data.py        # 市场数据服务
-│   ├── data_sync.py          # 数据同步
-│   ├── models.py             # 数据模型
-│   ├── config.py             # 应用配置
-│   └── main.py               # 应用入口
-├── frontend/                   # Vite + TypeScript 前端
-│   ├── src/
-│   │   ├── main.ts           # 入口
-│   │   ├── api.ts            # API 客户端
-│   │   ├── types.ts          # 类型定义
-│   │   ├── fundManager.ts    # 基金状态管理
-│   │   ├── fundManagerUI.ts  # 基金管理界面
-│   │   ├── valuationUI.ts    # 估值界面
-│   │   ├── fundInfoUI.ts     # 基金信息界面
-│   │   ├── marketDataUI.ts   # 市场数据界面
-│   │   ├── style.css         # 样式
-│   │   └── toast.ts          # 消息提示
-│   ├── index.html
-│   ├── package.json
-│   └── vite.config.ts
-├── data/                       # 持久化数据
-│   └── backend/
-│       └── funds.json
-├── logs/                       # 运行日志
-├── skills/                     # AI 技能
-│   └── wealth-agent/
-│       └── SKILL.md
-├── requirements.txt
-├── CLAUDE.md
+WealthAgent/
+├── backend/
+│   ├── main.py                   # FastAPI 入口
+│   ├── api/                      # HTTP 路由
+│   ├── core/                     # 共用量化引擎、因子与撮合
+│   ├── fund_quant/               # 基金策略、场内组合、回测与跟踪
+│   ├── gold/                     # 黄金期货策略、数据、风控与模型
+│   └── mcp_server/               # MCP 服务
+├── frontend/src/
+│   ├── fundQuantUI.ts            # 基金量化分区与模拟账户切换
+│   ├── fundQuant/                # 组合概览与基金功能面板
+│   ├── quantResearch/            # 量化研究与共享策略工作台
+│   └── goldTradingUI.ts          # 黄金期货研究与柜台界面
+├── skills/wealth-agent/          # AI 助手技能
+├── tests/
 └── README.md
 ```
 
@@ -416,7 +264,6 @@ QDII 混合：估算净值 = 昨日净值 × (1 + 已知持仓贡献 + 剩余仓
 | `POST` | `/api/funds/add` | 添加基金 |
 | `DELETE` | `/api/funds/{fund_code}` | 删除基金 |
 | `GET` | `/api/funds/query/{fund_code}` | 从外部数据源查询基金信息 |
-| `GET` | `/api/funds/{fund_code}/holdings` | 获取基金持仓 |
 | `GET` | `/api/funds/{fund_code}/nav-history` | 获取净值历史 |
 
 ### 估值计算
@@ -430,40 +277,48 @@ QDII 混合：估算净值 = 昨日净值 × (1 + 已知持仓贡献 + 剩余仓
 | `GET` | `/api/valuation/{fund_code}/accuracy` | 估值准确性验证 |
 | `GET` | `/api/valuation/info/types` | 估值类型说明 |
 
-### 基金量化（20+ 个端点）
+### 基金量化
 
 | 方法 | 端点 | 描述 |
 |:----:|:-----|:-----|
 | `GET` | `/api/fund-quant/strategy/list` | 策略列表 |
 | `GET` | `/api/fund-quant/strategy/params/{name}` | 策略参数 |
-| `POST` | `/api/fund-quant/timing/evaluate` | 单基金择时评估 |
-| `POST` | `/api/fund-quant/timing/batch` | 批量择时评估 |
 | `POST` | `/api/fund-quant/selection/screen` | 基金筛选 |
 | `POST` | `/api/fund-quant/selection/score` | 基金评分 |
-| `POST` | `/api/fund-quant/allocation/optimize` | 组合配置优化 |
-| `POST` | `/api/fund-quant/allocation/rebalance` | 再平衡建议 |
 | `POST` | `/api/fund-quant/backtest/run` | 运行回测 |
-| `GET` | `/api/fund-quant/backtest/result/{id}` | 回测结果 |
 | `GET` | `/api/fund-quant/backtest/list` | 回测记录列表 |
 | `POST` | `/api/fund-quant/backtest/compare` | 多策略对比回测 |
-| `POST` | `/api/fund-quant/backtest/export/{id}` | 导出回测结果 |
+| `POST` | `/api/fund-quant/backtest/export/{backtest_id}` | 导出回测结果 |
 | `GET` | `/api/fund-quant/signal/latest` | 最新信号 |
 | `GET` | `/api/fund-quant/signal/history` | 信号历史（分页） |
 | `GET` | `/api/fund-quant/signal/stream` | SSE 信号推送 |
 | `GET` | `/api/fund-quant/portfolio/status` | 模拟组合状态 |
 | `GET` | `/api/fund-quant/risk/metrics` | 风险指标 |
-| `GET` | `/api/fund-quant/data/quality/{code}` | 数据质量报告 |
-| `GET` | `/api/fund-quant/nav/{code}` | 量化模块净值历史 |
+| `GET` | `/api/fund-quant/data/quality/{fund_code}` | 数据质量报告 |
+| `GET` | `/api/fund-quant/nav/{fund_code}` | 量化模块净值历史 |
 | `POST` | `/api/fund-quant/data/collect` | 触发数据采集 |
 | `GET` | `/api/fund-quant/data/status` | 采集状态 |
-| `GET` | `/api/fund-quant-core/strategies` | AuroraCore 策略列表 |
-| `POST` | `/api/fund-quant-core/backtest` | AuroraCore 基金回测 |
+
+### 量化研究与场内跟踪
+
+| 方法 | 端点 | 描述 |
+|:----:|:-----|:-----|
+| `GET` | `/api/fund-quant/factor-research/workbench` | 查看策略、研究方法与已有版本 |
+| `POST` | `/api/fund-quant/factor-research/workbench/definitions` | 保存策略版本 |
+| `POST` | `/api/fund-quant/factor-research/workbench/definitions/{strategy_id}/{version}/run` | 运行指定版本 |
+| `GET` | `/api/fund-quant/factor-research/reports/{report_id}` | 查看报告 |
+| `GET` | `/api/fund-quant/factor-research/tracks` | 列出跟踪账户 |
+| `POST` | `/api/fund-quant/factor-research/tracks` | 新建跟踪 |
+| `POST` | `/api/fund-quant/factor-research/tracks/{track_id}/run` | 更新跟踪 |
+| `POST` | `/api/fund-quant/factor-research/tracks/{track_id}/stop` | 停止跟踪 |
+
+### 黄金期货
 
 | 方法 | 端点 | 描述 |
 |:----:|:-----|:-----|
 | `GET` | `/api/gold/trading/status` | 系统状态 |
 | `GET` | `/api/gold/trading/strategies` | 策略列表 |
-| `GET` | `/api/gold/trading/strategies/{name}` | 策略详情 |
+| `GET` | `/api/gold/trading/strategies/{strategy_name}` | 策略详情 |
 | `POST` | `/api/gold/trading/backtest` | 单策略回测 |
 | `POST` | `/api/gold/trading/compare` | 多策略对比 |
 | `POST` | `/api/gold/trading/backtest/sensitivity` | 参数敏感性分析 |
@@ -487,16 +342,16 @@ QDII 混合：估算净值 = 昨日净值 × (1 + 已知持仓贡献 + 剩余仓
 
 | 方法 | 端点 | 描述 |
 |:----:|:-----|:-----|
-| `GET` | `/api/market/stock/{code}` | A 股股票行情 |
-| `GET` | `/api/market/etf/{code}` | 场内 ETF 行情 |
-| `GET` | `/api/market/index/{code}` | 国内指数行情 |
-| `GET` | `/api/market/global-index/{code}` | 全球指数行情 |
+| `GET` | `/api/market/stock/{stock_code}` | A 股股票行情 |
+| `GET` | `/api/market/etf/{etf_code}` | 场内 ETF 行情 |
+| `GET` | `/api/market/index/{index_code}` | 国内指数行情 |
+| `GET` | `/api/market/global-index/{index_code}` | 全球指数行情 |
 
 ---
 
 ## 🔌 MCP 集成
 
-系统支持 **MCP (Model Context Protocol) Streamable HTTP** 模式，AI 助手可直接调用全部功能。
+系统支持 **MCP (Model Context Protocol) Streamable HTTP** 模式，AI 助手可调用下列工具。
 
 ### MCP 配置
 
@@ -539,7 +394,7 @@ claude mcp add http wealth-agent http://127.0.0.1:8000/mcp
 | `get_valuation_types` | 估值类型说明 |
 | `get_supported_indices` | 支持的指数列表 |
 
-**黄金量化（18 个）**
+**黄金期货（18 个）**
 
 | Tool | 功能 |
 |:-----|:-----|
@@ -570,7 +425,7 @@ valuation://{fund_code}          → 基金实时估值
 market://stock/{stock_code}      → 股票行情
 market://etf/{etf_code}          → ETF 行情
 market://index/{index_code}      → 国内指数行情
-market://global-index/{code}     → 海外指数行情
+market://global-index/{index_code}     → 海外指数行情
 ```
 
 ### MCP Prompts
@@ -585,7 +440,7 @@ market://global-index/{code}     → 海外指数行情
 
 ## 🧠 Skill 系统
 
-AI 助手可通过 **Skill** 直接调用系统全部功能，无需手动构造 HTTP 请求。
+AI 助手可通过 **Skill** 调用已支持的功能，无需手动构造 HTTP 请求。
 
 ```
 skills/wealth-agent/
@@ -599,7 +454,7 @@ skills/wealth-agent/
 | 📋 持仓管理 | 添加 / 删除 / 查看持仓 |
 | 📈 市场数据 | 股票、ETF、指数行情 |
 | 🔄 批量估值 | 多基金同时估值 |
-| 🥇 黄金量化 | 回测、对比、交易信号 |
+| 🥇 黄金期货 | 回测、对比、交易信号 |
 | 🛡️ 风控状态 | VaR / 波动率 / 回撤实时监控 |
 | 📉 技术分析 | K 线技术指标解读 |
 
@@ -622,27 +477,8 @@ skills/wealth-agent/
 
 ## ⚙️ 配置说明
 
-### 后端 (`backend/config.py`)
-
-```python
-APP_NAME     = "智能理财Agent"
-APP_VERSION  = "1.0.0"
-DEBUG        = True
-API_PREFIX   = "/api"
-DATA_DIR     = "data"
-CORS_ORIGINS = ["http://localhost:3000", "http://127.0.0.1:3000"]
-```
-
-### 前端 (`frontend/vite.config.ts`)
-
-```typescript
-server: {
-  port: 3000,
-  proxy: {
-    '/api': { target: 'http://localhost:8000', changeOrigin: true }
-  }
-}
-```
+- 后端默认配置见 [backend/config.py](backend/config.py)，接口前缀为 `/api`。本地配置、访问令牌、持仓与行情缓存不要提交到仓库。
+- 前端开发服务器配置见 [frontend/vite.config.ts](frontend/vite.config.ts)。修改后端端口时，请同步修改代理目标。
 
 ---
 
@@ -662,28 +498,15 @@ server: {
 
 ---
 
-## 📌 开发计划
+## 📌 版本与贡献
 
-- [x] 基金增删改查
-- [x] 实时估值计算 · 多策略引擎
-- [x] 批量估值（SSE 流式）
-- [x] 市场数据监控 · 自动刷新 · 数据缓存
-- [x] MCP 服务 · Skill 系统
-- [x] 趋势跟踪 / 均值回归 / ML 策略
-- [x] Walk-Forward / CPCV / Monte Carlo 回测
-- [x] Triple-Barrier 标注 · 合约展期处理
-- [x] 风控体系（VaR / 波动率 / 回撤 / 频率）
-- [x] 基金量化投资（择时 / 选基 / 配置）
-- [x] AuroraCore 统一回测内核（T+1 执行 · 费率穿透）
-- [x] 风格漂移检测 · 信号熔断 · VaR 风控
-- [ ] 更多资产类别支持
-- [ ] 投资组合优化
+已发布功能见 [更新日志](CHANGELOG.md)，完整版本及变更对比见 [Releases](https://github.com/hkwuks/WealthAgent/releases)。提交修改前请阅读 [贡献指南](CONTRIBUTING.md) 和 [发版流程](RELEASE.md)。
 
 ---
 
 ## ⭐ Star History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=hkwuks/WealthAgent&type=date&legend=top-left&&sealed_token=b12gMAVqxjYCS22ZjqOjv8UiSZz1qfBf31GHJV9AuGBWjMmnLChWTr1sNBSqYuTvWybJV7P6peTQmNbw21XT6364T_JRlk0RJZDKzQV63hVGAqvEfWRNpjJIVRM5Z8mR4gKndmlitt43xJ8clNTutXwl7shH3gHBCHLH8ReaXNtJmgC9nV_HMPVFaBWj)](https://www.star-history.com/?repos=hkwuks%2FWealthAgent&type=date&legend=top-left)
+[查看仓库的 Star 历史](https://www.star-history.com/?repos=hkwuks%2FWealthAgent&type=date)
 
 ---
 
@@ -698,5 +521,5 @@ server: {
 <p align="center">
   <sub>Built with ⚡ by <a href="https://github.com/hkwuks">hkwuks</a></sub>
   <br>
-  <sub>© 2026 智能理财 Agent · WealthWise</sub>
+  <sub>© 2026 智能理财 Agent · WealthAgent</sub>
 </p>
