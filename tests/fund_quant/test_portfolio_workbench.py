@@ -103,6 +103,9 @@ def test_workbench_api_reopens_report_and_freezes_paper(tmp_path, monkeypatch):
     first = client.post(path).json()["data"]
     assert first["last_day"] == "2025-03-07"
     assert first["results"]["half_300"]["fills"][0]["signal"] == "2025-03-04"
+    snapshot = first["results"]["half_300"]
+    assert "annual_return" not in snapshot
+    assert 0 < snapshot["current_weights_pct"]["510300"] < 100
     assert first == client.post(path).json()["data"]
 
 
@@ -178,3 +181,35 @@ def test_cash_shortage_without_blocked_sale_does_not_retry_forever():
     assert account["pending"] is None
     assert account["positions"] == {}
     assert account["blocked"][0]["reason"] == "cash_or_lot"
+
+
+def test_portfolio_snapshot_annualizes_flow_adjusted_returns_without_mutating_account():
+    from copy import deepcopy
+    from backend.fund_quant.factors.research import ResearchService
+    from backend.fund_quant.backtest.factor_execution import new_account
+
+    account = new_account(1000)
+    account["curve"] = [{"equity": 2100}] * 252
+    account["cash_summary"] = {"invested": 2000, "net_return": .05}
+    original = deepcopy(account)
+    snapshot = ResearchService._portfolio_track({
+        "strategy": "cash", "accounts": {"cash": account},
+        "rules": {"cash": {"label": "monthly", "cash_mode": "proportional"}},
+    })
+    assert snapshot["results"]["cash"]["annual_return"] == pytest.approx(.05)
+    assert account == original
+
+
+def test_empty_fund_pool_never_counts_unrelated_signals(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+    from backend.api import fund_quant, funds
+    from backend.fund_quant.portfolio.tracker import portfolio_tracker
+
+    monkeypatch.setattr(portfolio_tracker, "get_status", lambda: {"positions": {}})
+    monkeypatch.setattr(portfolio_tracker, "get_extended_status", lambda _: {})
+    read_signals = Mock(return_value=[{"fund_code": "000001", "direction": "buy"}])
+    monkeypatch.setattr(fund_quant, "get_signals", read_signals)
+    monkeypatch.setattr(funds, "load_funds_from_file", AsyncMock(return_value=[]))
+    assert asyncio.run(fund_quant.portfolio_status())["data"]["signal_count"] == {"buy": 0, "sell": 0, "hold": 0}
+    read_signals.assert_not_called()

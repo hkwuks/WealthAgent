@@ -74,7 +74,7 @@ export class StrategyDetail extends PanelBase {
     this.unsub = state.on('selectedStrategy', async () => {
       const my = ++seq
       const strategy = state.get('selectedStrategy')
-      if (!strategy || !this.el) return
+      if (!strategy || !this.el || this.el.hidden) return
       this.el.style.display = ''
       await this.loadStrategyDetail(strategy)
       // 过期响应丢弃（快速连点只渲染最后一次）
@@ -84,13 +84,13 @@ export class StrategyDetail extends PanelBase {
     // BL 观点变更时，若当前正是 BL 则刷新
     this.blUnsub = state.on('blViews', async () => {
       const s = state.get('selectedStrategy')
-      if (s === 'black_litterman_aurora') await this.loadStrategyDetail(s)
+      if (!this.el?.hidden && s === 'black_litterman_aurora') await this.loadStrategyDetail(s)
     })
   }
 
   async refresh(): Promise<void> {
     const strategy = state.get('selectedStrategy')
-    if (strategy) await this.loadStrategyDetail(strategy)
+    if (strategy && this.el?.style.display !== 'none') await this.loadStrategyDetail(strategy)
   }
 
   /** 预加载策略列表（从 SignalList 获取） */

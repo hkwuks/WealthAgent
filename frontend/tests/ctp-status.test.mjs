@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { rolldown } from 'rolldown'
 
-globalThis.window = { addEventListener() {} }
+globalThis.window = { addEventListener() {}, removeEventListener() {} }
 const elements = new Map()
 globalThis.document = { getElementById: id => elements.get(id) || null }
 
@@ -11,8 +11,8 @@ const bundle = await rolldown({ input: 'src/goldTradingUI.ts', platform: 'node',
 })
 const output = await bundle.generate({ format: 'esm' })
 await bundle.close()
-const { GoldTradingUI, api } = await import(`data:text/javascript;base64,${Buffer.from(
-  `${output.output[0].code}\nexport { api };`,
+const { GoldTradingUI, api, toast } = await import(`data:text/javascript;base64,${Buffer.from(
+  `${output.output[0].code}\nexport { api, toast };`,
 ).toString('base64')}`)
 
 function setup() {
@@ -137,20 +137,27 @@ test('reconciliation shows saved coverage while disconnected and clears rows on 
 test('periodic refresh waits for the current query instead of cancelling it', async () => {
   const ui = setup()
   const originalInterval = globalThis.setInterval
+  const originalClear = globalThis.clearInterval
   const intervals = new Map()
-  globalThis.setInterval = (callback, delay) => { intervals.set(delay, callback); return 1 }
-  globalThis.MutationObserver = class { observe() {} }
+  globalThis.setInterval = (callback, delay) => { intervals.set(delay, callback); return delay }
+  globalThis.clearInterval = id => intervals.delete(id)
+  globalThis.MutationObserver = class { observe() {} disconnect() {} }
   globalThis.localStorage = { getItem() { return null } }
   globalThis.document.body = {}
   for (const name of ['render', 'bindEvents', 'loadStrategies', 'loadMarketData',
-    'loadStrategyComparison', 'loadSignals', 'loadRiskOverview', 'restartSignalTimer']) {
+    'loadStrategyComparison', 'loadSignals', 'loadRiskOverview', 'loadKlineData', 'loadCtpReconciliation']) {
     ui[name] = () => {}
   }
   let resolveQuery
   let count = 0
   api.getCtpData = () => { count++; return new Promise(resolve => { resolveQuery = resolve }) }
   try {
+    elements.set('sig-auto-select', { value: '300' })
     ui.init({})
+    assert.deepEqual([...intervals.keys()], [300000])
+    ui.onActivated()
+    ui.onActivated()
+    assert.equal(intervals.size, 5)
     intervals.get(10000)()
     assert.equal(count, 1)
     resolveQuery(success)
@@ -158,7 +165,39 @@ test('periodic refresh waits for the current query instead of cancelling it', as
     intervals.get(10000)()
     assert.equal(count, 2)
     resolveQuery(success)
+    ui.onDeactivated()
+    assert.deepEqual([...intervals.keys()], [300000])
+    await new Promise(resolve => setImmediate(resolve))
+    ui.onActivated()
+    assert.equal(count, 3)
+    assert.equal(intervals.size, 5)
+    resolveQuery(success)
+    ui.destroy()
+    assert.equal(intervals.size, 0)
   } finally {
+    globalThis.clearInterval = originalClear
     globalThis.setInterval = originalInterval
+  }
+})
+
+test('manual and PPO previews never inherit scheduled execution or change its strategy', async () => {
+  const ui = setup()
+  const calls = []
+  elements.set('sig-auto-select', { value: '300' })
+  elements.set('sig-strategy-select', { value: 'trend_following' })
+  const original = api.generateTradingSignal
+  const originalError = toast.error
+  try {
+    toast.error = () => {}
+    api.generateTradingSignal = async (...args) => { calls.push(args); return { success: false } }
+    await ui.generateSignal()
+    await ui.generateSignal(false, 'rl_ppo')
+    await ui.generateSignal(true)
+    assert.deepEqual(calls, [
+      ['trend_following', 'AU0', false], ['rl_ppo', 'AU0', false], ['trend_following', 'AU0', true],
+    ])
+  } finally {
+    api.generateTradingSignal = original
+    toast.error = originalError
   }
 })

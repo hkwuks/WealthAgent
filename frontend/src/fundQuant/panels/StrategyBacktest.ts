@@ -10,6 +10,7 @@ import { strategyParams, saveStrategyParams, resetStrategyParams } from '../stra
  */
 export class StrategyBacktest extends PanelBase {
   private running = false
+  private unsubscribe?: () => void
 
   constructor(private readonly openListedStrategies: () => void) {
     super({ id: 'strategy-backtest', title: '策略回测', defaultGridPos: { x: 0, y: 6, w: 3, h: 1 } })
@@ -20,7 +21,7 @@ export class StrategyBacktest extends PanelBase {
     el.className = 'panel-strategy-backtest'
     el.innerHTML = `
       <div class="panel-header">
-        <h3>📈 场外基金回测</h3>
+        <h3>场外基金回测</h3>
         <div class="panel-toolbar">
           <select class="sb-strategy">
             <option value="all_weather_aurora">桥水全天候</option>
@@ -42,14 +43,14 @@ export class StrategyBacktest extends PanelBase {
           <button class="btn btn-sm btn-ghost sb-params">参数</button>
           <button class="btn btn-sm btn-ghost sb-params-reset" hidden>重置</button>
           <button class="btn btn-sm btn-ghost sb-walk-forward" style="font-weight:600;">OOS验证</button>
-          <button class="btn btn-sm btn-primary sb-run" style="font-weight:600;">▶ 回测</button>
-          <button type="button" class="btn btn-sm btn-outline sb-listed">研究策略模拟与回测</button>
+          <button class="btn btn-sm btn-primary sb-run" style="font-weight:600;">运行回测</button>
+          <button type="button" class="btn btn-sm btn-outline sb-listed">场内组合回测</button>
         </div>
       </div>
       <div class="sb-params-body" hidden></div>
       <div class="sb-body">
         <div class="sb-metrics"></div>
-        <div class="sb-msg" style="font-size:12px;color:var(--text-tertiary);padding:8px;">场内 ETF 请使用「研究策略模拟与回测」</div>
+        <div class="sb-msg" style="font-size:12px;color:var(--text-tertiary);padding:8px;">场内 ETF 请使用「场内组合回测」</div>
       </div>`
     return el
   }
@@ -67,10 +68,22 @@ export class StrategyBacktest extends PanelBase {
       modeSel.style.display = strategySel.value === 'all_weather_aurora' ? '' : 'none'
       modeSel.value = String(strategyParams('all_weather_aurora').mode)
     }
-    syncMode()
-    strategySel?.addEventListener('change', () => {
+    this.unsubscribe = state.on('selectedStrategy', () => {
+      const selected = state.get('selectedStrategy')
+      if (!selected || !strategySel) return
+      strategySel.value = selected
+      if (!strategySel.value) strategySel.selectedIndex = -1
+      const message = this.el?.querySelector('.sb-msg')
+      if (message) message.textContent = strategySel.value ? '' : '当前策略不支持场外回测，请选择场外策略或进入场内组合。'
+      this.el?.querySelector('.sb-metrics')?.replaceChildren()
+      if (runBtn) runBtn.disabled = !strategySel.value
+      if (walkForwardBtn) walkForwardBtn.disabled = !strategySel.value
       syncMode()
       this.hideParams()
+    })
+    syncMode()
+    strategySel?.addEventListener('change', () => {
+      state.set('selectedStrategy', strategySel.value)
     })
     modeSel?.addEventListener('change', () => {
       const strategy = 'all_weather_aurora'
@@ -94,12 +107,13 @@ export class StrategyBacktest extends PanelBase {
     try {
       const strategySel = this.el?.querySelector('.sb-strategy') as HTMLSelectElement
       const startInput = this.el?.querySelector('.sb-start') as HTMLInputElement
-      const strategy = strategySel?.value || 'all_weather_aurora'
+      const strategy = strategySel?.value
+      if (!strategy) throw new Error('请选择支持场外回测的策略')
       const end = new Date().toISOString().slice(0, 10)
       const funds = state.get('fundPool').filter(f => f.market_type !== 'on_exchange')
       const codes = funds.map(f => f.fund_code)
       if (!codes.length) {
-        this.showError('持仓基金池没有场外基金。场内 ETF 请使用「研究策略模拟与回测」')
+        this.showError('持仓基金池没有场外基金。场内 ETF 请使用「场内组合回测」')
         return
       }
       const unknown = funds.filter(f => f.market_type !== 'off_exchange' || !f.trade_mode)
@@ -111,7 +125,7 @@ export class StrategyBacktest extends PanelBase {
 
       const res = await fundQuantApi.runAuroraBacktest({
         fund_codes: codes, start_date: startInput?.value || '2021-01-01', end_date: end,
-        initial_capital: 100000, strategy_name: strategy, params,
+        initial_capital: state.get('configCapital'), strategy_name: strategy, params,
       })
       if (!res.success) throw new Error('回测失败')
       this.renderMetrics(res.data)
@@ -119,7 +133,7 @@ export class StrategyBacktest extends PanelBase {
       this.showError(e?.message || '回测失败')
     } finally {
       this.running = false
-      if (btn) btn.textContent = '▶ 回测'
+      if (btn) btn.textContent = '运行回测'
     }
   }
 
@@ -130,7 +144,7 @@ export class StrategyBacktest extends PanelBase {
     const codes = funds.map(f => f.fund_code)
     const msg = this.el?.querySelector('.sb-msg') as HTMLElement | null
     if (!strategy || !codes.length) {
-      this.showError('持仓基金池没有场外基金。场内 ETF 请使用「研究策略模拟与回测」')
+      this.showError('持仓基金池没有场外基金。场内 ETF 请使用「场内组合回测」')
       return
     }
     const unknown = funds.filter(f => f.market_type !== 'off_exchange' || !f.trade_mode)
@@ -146,7 +160,7 @@ export class StrategyBacktest extends PanelBase {
         fund_codes: codes,
         start_date: start,
         end_date: new Date().toISOString().slice(0, 10),
-        initial_capital: 100000,
+        initial_capital: state.get('configCapital'),
         params: strategyParams(strategy),
       })
       const summary = response.data?.summary
@@ -315,9 +329,11 @@ export class StrategyBacktest extends PanelBase {
     if (msgEl) msgEl.textContent = `❌ ${msg}`
   }
 
-  async refresh(): Promise<void> { /* 手动触发，不自动刷新 */ }
-
-  destroy(): void {
+  destroy() {
+    this.unsubscribe?.()
     super.destroy()
   }
+
+  async refresh(): Promise<void> { /* 手动触发，不自动刷新 */ }
+
 }

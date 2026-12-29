@@ -7,8 +7,6 @@ const DIR_CLASS: Record<string, string> = { buy: 'tag-buy', sell: 'tag-sell', ho
 
 export class SignalList extends PanelBase {
   private sseSource: EventSource | null = null
-  private refreshTimer: ReturnType<typeof setInterval> | null = null
-
   constructor() {
     // 信号列表的 5 列在 1/3 宽（约 413px）里会被挤成竖排/省略号。
     // 满宽独占一行，名称才有可读空间。
@@ -45,7 +43,7 @@ export class SignalList extends PanelBase {
         </table>
       </div>
       <div class="sig-footer">
-        <span>实时推送 SSE</span>
+        <span>基金池信号 · 非成交回报</span>
       </div>`
     return el
   }
@@ -79,11 +77,6 @@ export class SignalList extends PanelBase {
       if (row) state.set('selectedFund', row.dataset.code || null)
     })
 
-    // SSE
-    this.startSSE()
-
-    // 定时刷新
-    this.refreshTimer = setInterval(() => this.refresh(), 30000)
   }
 
   private setDotColor(color: string): void {
@@ -102,32 +95,34 @@ export class SignalList extends PanelBase {
           this.refresh()
           // 闪烁琥珀色提示新信号
           this.setDotColor('#fbbf24')
-          setTimeout(() => this.setDotColor('#10b981'), 2000)
+          const source = this.sseSource
+          setTimeout(() => { if (this.sseSource === source) this.setDotColor('#10b981') }, 2000)
         }
       } catch { /* ignore parse errors */ }
     }
     this.sseSource.onerror = () => {
-      // 标记断开 + 10s 重连
+      // EventSource 会自动重连；离开页面时 close() 即可取消重试。
       this.setDotColor('#94a3b8')
-      this.sseSource?.close()
-      setTimeout(() => this.startSSE(), 10000)
     }
   }
 
   async refresh(): Promise<void> {
-    if (!this.el) return
+    if (!this.el || this.el.hidden) return
     const filter = (this.el.querySelector('.sig-filter') as HTMLSelectElement)?.value || 'all'
     try {
       // 只显示 fundPool 中存在的基金信号。白名单传给后端，
       // 由后端先过滤再截断——库里 148 条 000001 历史测试残留会挤掉真实信号。
       const poolCodes = state.get('fundPool').map(f => f.fund_code)
       if (!poolCodes.length) {
-        // 基金池还没加载完。此时不传白名单会拿到测试残留数据，宁可不显示。
+        this.onDeactivated()
+        state.set('signals', [])
         const tb = this.el.querySelector('.sig-tbody')
-        if (tb) tb.innerHTML = `<tr><td colspan="5" style="padding:24px;text-align:center;color:var(--text-tertiary);font-size:13px;">等待基金池加载…</td></tr>`
+        if (tb) tb.innerHTML = `<tr><td colspan="5" style="padding:24px;text-align:center;color:var(--text-tertiary);font-size:13px;">基金池为空，请先在基金管理中添加基金</td></tr>`
         return
       }
+      if (!this.sseSource) this.startSSE()
       const res = await fundQuantApi.getLatestSignals(poolCodes, 30)
+      if (!this.el || this.el.hidden) return
       let signals = res.data || []
 
       // 去重 (code + direction + confidence 相同视为重复)
@@ -177,7 +172,7 @@ export class SignalList extends PanelBase {
           </td>
           <td class="sig-strat" title="${s.strategy_name || '-'}">${s.strategy_name || '-'}</td>
           <td class="sig-act">
-            <button class="btn btn-sm btn-ghost sig-study-btn" data-code="${s.fund_code}" data-direction="${s.direction}" data-confidence="${s.confidence}" data-strategy="${s.strategy_name || ''}" data-timestamp="${s.created_at || ''}" title="研究此信号">🔍</button>
+            <button class="btn btn-sm btn-ghost sig-study-btn" data-code="${s.fund_code}" data-direction="${s.direction}" data-confidence="${s.confidence}" data-strategy="${s.strategy_name || ''}" data-timestamp="${s.created_at || ''}" title="研究此信号">研究</button>
           </td>
         </tr>`
       }).join('')
@@ -193,13 +188,9 @@ export class SignalList extends PanelBase {
     } catch { /* 静默保留旧数据 */ }
   }
 
-  destroy(): void {
+  onDeactivated(): void {
     this.sseSource?.close()
-    if (this.refreshTimer) clearInterval(this.refreshTimer)
-    super.destroy()
-  }
-
-  onActivated(): void {
-    this.refresh()
+    this.sseSource = null
+    this.setDotColor('#94a3b8')
   }
 }

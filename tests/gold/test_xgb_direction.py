@@ -32,6 +32,13 @@ def _make_synthetic_data(n_days: int = 500) -> pd.DataFrame:
 
 
 class TestXGBDirectionPredictor:
+    def test_default_predictor_needs_no_filesystem_write(self):
+        from unittest.mock import patch
+
+        with patch("backend.gold.ml.xgb_direction_predictor.os.makedirs") as mkdir:
+            XGBDirectionPredictor()
+            mkdir.assert_not_called()
+
     def test_train_basic(self):
         """单次训练验证"""
         df = _make_synthetic_data(500)

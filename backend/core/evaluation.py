@@ -37,6 +37,13 @@ class MetricsCalculator:
     """指标计算器 — 从权益曲线+交易列表计算"""
 
     @staticmethod
+    def annualize(total_return: float, sessions: int, periods_per_year: int = 252) -> float:
+        """按引擎交易日口径年化，入金策略须传入已剔除现金流的收益率。"""
+        if sessions <= 0:
+            raise ValueError("需要有效交易日")
+        return (1 + total_return) ** (periods_per_year / sessions) - 1
+
+    @staticmethod
     def calculate(equity_curve: list[float],
                   trades: list[dict] | None = None,
                   risk_free: float = 0.02,
@@ -72,7 +79,7 @@ class MetricsCalculator:
         n = len(returns)
 
         # 年化收益
-        annual_return = (1 + total_return) ** (periods_per_year / n) - 1
+        annual_return = MetricsCalculator.annualize(total_return, n, periods_per_year)
 
         # 波动率
         mean_r = sum(returns) / n

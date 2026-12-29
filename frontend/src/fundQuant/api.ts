@@ -421,9 +421,9 @@ export const fundQuantApi = {
   })(),
 
   // — 新增接口 —
-  getAttribution: (fund_codes: string[], start: string, end: string, method = 'brinson') =>
+  getAttribution: (fund_codes: string[], start: string, end: string) =>
     get<{ success: boolean; data: AttributionResult | null; message?: string }>(
-      `/attribution/${method}?fund_codes=${fund_codes.join(',')}&start=${start}&end=${end}`,
+      `/attribution/brinson?fund_codes=${fund_codes.join(',')}&start=${start}&end=${end}`,
     ),
 
   getMonthlyReturns: (fund_code: string) =>

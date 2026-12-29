@@ -29,7 +29,7 @@ export class NavChart extends PanelBase {
     el.className = 'panel-navchart'
     el.innerHTML = `
       <div class="panel-header">
-        <h3>净值走势</h3>
+        <h3>单只基金净值</h3>
         <div class="panel-toolbar">
           <select class="nav-fund-select">
             <option value="">-- 选择基金 --</option>
@@ -43,7 +43,7 @@ export class NavChart extends PanelBase {
           <label style="font-size:12px;color:var(--text-secondary);display:flex;align-items:center;gap:4px;">
             <input type="checkbox" class="nav-toggle-benchmark" checked> 基准
           </label>
-          <button class="btn btn-sm btn-outline nav-research-btn" title="择时研究" style="font-size:11px;">🔬 研究</button>
+          <button class="btn btn-sm btn-outline nav-research-btn" title="择时研究" style="font-size:11px;">研究</button>
         </div>
       </div>
       <div class="panel-chart skeleton"></div>`
@@ -53,7 +53,7 @@ export class NavChart extends PanelBase {
   protected afterMount(): void {
     this.unsub = state.on('selectedFund', () => {
       const code = state.get('selectedFund')
-      if (code) this.refresh()
+      if (code && this.el && !this.el.hidden) this.refresh()
     })
 
     this.el?.querySelector('.nav-fund-select')?.addEventListener('change', (e) => {

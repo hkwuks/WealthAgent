@@ -1,6 +1,5 @@
 import { api } from './api'
 import { toast } from './toast'
-import { StrategyWorkbench } from './quantResearch/workbench'
 import {
   createChart, ColorType,
   CandlestickSeries, LineSeries, HistogramSeries,
@@ -96,35 +95,17 @@ export class GoldTradingUI {
   private reconciliationRequestId = 0
   private riskTimer: ReturnType<typeof setInterval> | null = null
 
+  private themeObserver?: MutationObserver
+  private readonly resize = () => this.onResize()
+
   init(container: HTMLDivElement) {
     this.container = container
     this.render()
     this.bindEvents()
     this.loadStrategies()
-    this.loadMarketData()
-    this.loadStrategyComparison()
-
-    // 加载最近信号
-    this.loadSignals()
-
-    // 加载风险监控
-    this.loadRiskOverview()
-
-    // 市场数据 + K线 轮询刷新
-    this.marketTimer = setInterval(() => this.loadMarketData(), 30000)
-    this.chartTimer = setInterval(() => {
-      if (this.chart) this.loadKlineData()
-    }, 60000)
-    this.riskTimer = setInterval(() => this.loadRiskOverview(), 120000)
-    new MutationObserver(() => this.onThemeChange()).observe(document.body, { attributes: true, attributeFilter: ['class'] })
-    window.addEventListener('resize', () => this.onResize())
-
-    // CTP 定时刷新
-    this.ctpTimer = setInterval(() => {
-      if (!this.ctpLoading) this.loadCtpData()
-    }, 10000)
-    this.loadCtpData()
-    void this.loadCtpReconciliation()
+    this.themeObserver = new MutationObserver(() => this.onThemeChange())
+    this.themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] })
+    window.addEventListener('resize', this.resize)
     const savedInterval = localStorage.getItem('gold_signal_auto_interval')
     if (savedInterval) {
       const sel = document.getElementById('sig-auto-select') as HTMLSelectElement
@@ -133,18 +114,45 @@ export class GoldTradingUI {
     this.restartSignalTimer()
   }
 
-  /** 当tab切换到此页面时由 main.ts 调用 */
-  onActivated() {
-    // requestAnimationFrame 确保 display:block 后 DOM 已完成布局
-    requestAnimationFrame(() => {
-      if (!this.chart) {
-        this.loadKlineData()
+  openResearch(root: HTMLElement) {
+    if (!root.childElementCount) {
+      root.classList.add('quant-page')
+      for (const panel of this.container!.querySelectorAll<HTMLElement>('[data-gold-research]')) {
+        panel.hidden = false
+        root.append(panel)
       }
-    })
+    }
+    void this.loadStrategyComparison()
+    void this.loadRLStatus()
+  }
+
+  onActivated() {
+    if (this.marketTimer !== null) return
+    this.loadMarketData()
+    this.loadSignals()
+    this.loadRiskOverview()
+    this.loadCtpData()
+    void this.loadCtpReconciliation()
+    this.marketTimer = setInterval(() => this.loadMarketData(), 30000)
+    this.onResize()
+    this.loadKlineData()
+    this.chartTimer = setInterval(() => this.loadKlineData(), 60000)
+    this.riskTimer = setInterval(() => this.loadRiskOverview(), 120000)
+    this.ctpTimer = setInterval(() => {
+      if (!this.ctpLoading) this.loadCtpData()
+    }, 10000)
+  }
+
+  onDeactivated() {
+    // 用户设置的定时信号与页面刷新独立，切换资产不重置执行间隔。
+    for (const timer of [this.marketTimer, this.chartTimer, this.riskTimer, this.ctpTimer]) {
+      if (timer !== null) clearInterval(timer)
+    }
+    this.marketTimer = this.chartTimer = this.riskTimer = this.ctpTimer = null
   }
 
   private onResize() {
-    if (this.chart) {
+    if (this.chart && this.marketTimer !== null) {
       const el = document.getElementById('kline-chart')
       if (el) {
         this.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight })
@@ -164,11 +172,10 @@ export class GoldTradingUI {
   }
 
   destroy() {
-    if (this.marketTimer) clearInterval(this.marketTimer)
-    if (this.chartTimer) clearInterval(this.chartTimer)
-    if (this.signalTimer) clearInterval(this.signalTimer)
-    if (this.ctpTimer) clearInterval(this.ctpTimer)
-    if (this.riskTimer) clearInterval(this.riskTimer)
+    this.onDeactivated()
+    if (this.signalTimer !== null) clearInterval(this.signalTimer)
+    this.themeObserver?.disconnect()
+    window.removeEventListener('resize', this.resize)
     this.destroyChart()
   }
 
@@ -266,7 +273,7 @@ export class GoldTradingUI {
             </div>
             <div class="chart-toolbar-right">
               <span class="chart-update-time" id="chart-update-time"></span>
-              <button class="btn btn-ghost btn-sm" id="chart-refresh-btn" title="刷新K线">🔄</button>
+              <button class="btn btn-ghost btn-sm" id="chart-refresh-btn" title="刷新K线">刷新</button>
             </div>
           </div>
           <div class="chart-container" id="kline-chart"></div>
@@ -275,7 +282,7 @@ export class GoldTradingUI {
         <!-- K线技术解读 -->
         <div class="quant-analysis" id="kline-analysis">
           <div class="analysis-header">
-            <h3>📊 K线技术解读</h3>
+            <h3>K线技术解读</h3>
             <span class="analysis-period-label" id="analysis-period-label">日线</span>
           </div>
           <div class="analysis-body" id="analysis-body">
@@ -284,21 +291,9 @@ export class GoldTradingUI {
         </div>
 
         <!-- 策略对比（当前市场环境） -->
-        <div class="quant-section">
+        <div hidden data-gold-research class="quant-section">
           <div class="section-title-bar">
-            <h3>黄金 ETF 策略模拟</h3>
-            <button type="button" class="btn btn-outline" id="gold-etf-research-open">选择研究策略</button>
-          </div>
-          <dialog id="gold-etf-research-dialog">
-            <form method="dialog"><button type="submit" class="btn btn-outline">关闭</button></form>
-            <div id="gold-etf-research-workbench"></div>
-          </dialog>
-        </div>
-
-        <!-- 策略对比（当前市场环境） -->
-        <div class="quant-section">
-          <div class="section-title-bar">
-            <h3>⚔️ 策略对比 — 当前市场适配度</h3>
+            <h3>策略对比 — 当前市场适配度</h3>
             <span class="regime-badge" id="regime-badge">--</span>
           </div>
           <div class="strategy-compare" id="strategy-compare">
@@ -307,11 +302,11 @@ export class GoldTradingUI {
         </div>
 
         <!-- 信号 + 控制面板 -->
-        <div class="quant-panels">
+        <div class="quant-trading-controls">
           <!-- 左侧：交易信号区 + 风控 -->
           <div class="quant-panel">
             <div class="panel-header">
-              <h3>💡 交易信号生成</h3>
+              <h3>交易信号生成</h3>
             </div>
             <div class="panel-body">
               <div class="form-row">
@@ -321,38 +316,34 @@ export class GoldTradingUI {
                   <option value="ml_predictor">ML预测</option>
                   <option value="rl_ppo">RL强化学习</option>
                 </select>
-                <button class="btn btn-primary btn-sm" id="sig-generate-btn">生成信号</button>
-                <select id="sig-auto-select" style="width:90px">
-                  <option value="0">⏱ 关闭</option>
-                  <option value="60">⏱ 1分钟</option>
-                  <option value="300">⏱ 5分钟</option>
-                  <option value="600">⏱ 10分钟</option>
-                  <option value="1800">⏱ 30分钟</option>
-                  <option value="3600">⏱ 1小时</option>
+                <button class="btn btn-primary btn-sm" id="sig-generate-btn">预览信号</button>
+                <select id="sig-auto-select" aria-label="自动生成信号并尝试执行的间隔" style="width:90px">
+                  <option value="0">关闭</option>
+                  <option value="60">1分钟</option>
+                  <option value="300">5分钟</option>
+                  <option value="600">10分钟</option>
+                  <option value="1800">30分钟</option>
+                  <option value="3600">1小时</option>
                 </select>
                 <span class="auto-indicator" id="sig-auto-indicator" style="display:none;font-size:10px;color:#10b981;white-space:nowrap">●</span>
               </div>
+              <p class="qr-description">开启定时信号会尝试执行委托，切换页面不会暂停。停止前请将间隔设为关闭。</p>
               <div id="sig-result" class="panel-result"></div>
             </div>
 
             <div class="panel-header" style="margin-top:16px;">
-              <h3>📡 最近信号</h3>
+              <h3>最近信号</h3>
             </div>
             <div class="panel-body" id="signals-panel">
               <div class="empty-text">暂无信号</div>
             </div>
 
-            <div class="panel-header" style="margin-top:16px;">
-              <h3>🛡️ 风控状态</h3>
-              <button class="btn btn-secondary btn-sm btn-ghost" id="risk-btn">查看</button>
-            </div>
-            <div class="panel-body" id="risk-panel"></div>
           </div>
 
           <!-- 右侧：回测 + 对比 -->
-          <div class="quant-panel">
+          <div hidden data-gold-research class="quant-panel">
             <div class="panel-header">
-              <h3>🔬 策略回测</h3>
+              <h3>策略回测</h3>
             </div>
             <div class="panel-body">
               <div class="form-row">
@@ -363,7 +354,7 @@ export class GoldTradingUI {
                   <option value="rl_ppo">RL强化学习</option>
                 </select>
                 <input type="date" id="bt-start-date" value="2025-01-01" style="width:120px" />
-                <input type="date" id="bt-end-date" value="2026-06-26" style="width:120px" />
+                <input type="date" id="bt-end-date" value="${new Date().toLocaleDateString('sv-SE')}" style="width:120px" />
                 <input type="number" id="bt-capital" value="1000000" min="100000" step="100000" style="width:100px" placeholder="资金" />
                 <button class="btn btn-primary btn-sm" id="bt-run-btn">运行回测</button>
               </div>
@@ -374,7 +365,7 @@ export class GoldTradingUI {
             </div>
 
             <div class="panel-header" style="margin-top:16px;">
-              <h3>⚖️ 多策略对比</h3>
+              <h3>多策略对比</h3>
               <button class="btn btn-secondary btn-sm" id="cmp-run-btn">运行对比</button>
             </div>
             <div class="panel-body">
@@ -384,9 +375,9 @@ export class GoldTradingUI {
         </div>
 
         <!-- 高级分析 -->
-        <div class="quant-section">
+        <div hidden data-gold-research class="quant-section">
           <div class="section-title-bar">
-            <h3>📐 高级分析</h3>
+            <h3>高级分析</h3>
           </div>
           <div class="quant-advanced">
             <div class="advanced-block">
@@ -415,14 +406,14 @@ export class GoldTradingUI {
         </div>
 
         <!-- RL强化学习面板 -->
-        <div class="quant-section">
+        <div hidden data-gold-research class="quant-section">
           <div class="section-title-bar">
-            <h3>🧠 RL强化学习 — PPO交易Agent</h3>
+            <h3>RL强化学习 — PPO交易Agent</h3>
             <div style="display:flex;align-items:center;gap:8px">
-              <span class="rl-status" id="rl-status">⚪ 未训练</span>
+              <span class="rl-status" id="rl-status">正在读取</span>
               <button class="btn btn-primary btn-sm" id="rl-train-btn">训练模型</button>
-              <button class="btn btn-secondary btn-sm" id="rl-signal-btn">生成信号</button>
-              <button class="btn btn-ghost btn-xs" id="rl-refresh-btn" title="刷新状态">🔄</button>
+              <button class="btn btn-secondary btn-sm" id="rl-signal-btn">预览信号</button>
+              <button class="btn btn-ghost btn-xs" id="rl-refresh-btn" title="刷新状态">刷新</button>
             </div>
           </div>
           <div class="rl-panel" id="rl-panel">
@@ -437,11 +428,11 @@ export class GoldTradingUI {
             </div>
             <div class="rl-grid" id="rl-grid">
               <div class="rl-card" id="rl-card-metrics">
-                <div class="rl-card-title">📊 绩效指标</div>
+                <div class="rl-card-title">绩效指标</div>
                 <div class="rl-card-body"><div class="empty-text">请先训练模型</div></div>
               </div>
               <div class="rl-card" id="rl-card-signal">
-                <div class="rl-card-title">💡 当前信号</div>
+                <div class="rl-card-title">当前信号</div>
                 <div class="rl-card-body"><div class="empty-text">暂无信号</div></div>
               </div>
             </div>
@@ -451,26 +442,28 @@ export class GoldTradingUI {
         <!-- 风险监控面板 -->
         <div class="quant-section">
           <div class="section-title-bar">
-            <h3>🛡️ 风险监控面板</h3>
+            <h3>风险监控</h3>
             <div style="display:flex;align-items:center;gap:8px">
-              <button class="btn btn-ghost btn-xs" id="risk-overview-btn" title="刷新风险概览">🔄</button>
+              <button class="btn btn-outline btn-sm" id="risk-btn">查看风控规则</button>
+              <button class="btn btn-ghost btn-xs" id="risk-overview-btn" title="刷新风险概览">刷新</button>
             </div>
           </div>
+          <div id="risk-panel"></div>
           <div class="risk-monitor-grid" id="risk-monitor-grid">
             <div class="rm-card" id="rm-overview">
-              <div class="rm-card-title">📊 风控概览</div>
+              <div class="rm-card-title">风控概览</div>
               <div class="rm-card-body"><div class="empty-text">加载中...</div></div>
             </div>
             <div class="rm-card" id="rm-regime">
-              <div class="rm-card-title">🌤 市场状态</div>
+              <div class="rm-card-title">市场状态</div>
               <div class="rm-card-body"><div class="empty-text">加载中...</div></div>
             </div>
             <div class="rm-card" id="rm-overfitting">
-              <div class="rm-card-title">⚡ 过拟合检测</div>
+              <div class="rm-card-title">过拟合检测</div>
               <div class="rm-card-body"><div class="empty-text">加载中...</div></div>
             </div>
             <div class="rm-card" id="rm-decay">
-              <div class="rm-card-title">📉 策略退化</div>
+              <div class="rm-card-title">策略退化</div>
               <div class="rm-card-body"><div class="empty-text">加载中...</div></div>
             </div>
           </div>
@@ -479,7 +472,7 @@ export class GoldTradingUI {
         <!-- 模拟交易面板 -->
         <div class="quant-section">
           <div class="section-title-bar">
-            <h3>🖥️ 模拟交易</h3>
+            <h3>模拟交易</h3>
             <div style="display:flex;align-items:center;gap:8px">
               <select id="trading-mode-select" style="font-size:12px;padding:3px 8px;border:1px solid var(--border-color);border-radius:6px;background:var(--bg-primary);color:var(--text-primary)">
                 <option value="simnow">SimNow</option>
@@ -524,16 +517,6 @@ export class GoldTradingUI {
 
   // ===== 事件绑定 =====
   private bindEvents() {
-    const goldDialog = this.container?.querySelector<HTMLDialogElement>('#gold-etf-research-dialog')
-    const goldWorkbench = this.container?.querySelector<HTMLElement>('#gold-etf-research-workbench')
-    let workbench: StrategyWorkbench | undefined
-    this.container?.querySelector('#gold-etf-research-open')?.addEventListener('click', () => {
-      if (!goldDialog || !goldWorkbench) return
-      if (!goldDialog.open) goldDialog.showModal()
-      workbench ??= new StrategyWorkbench(goldWorkbench, true, true)
-      void workbench.load()
-    })
-
     // K线周期切换
     document.querySelectorAll('.chart-period-btn').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -586,9 +569,7 @@ export class GoldTradingUI {
     // RL 强化学习
     document.getElementById('rl-train-btn')?.addEventListener('click', () => this.runRLTraining())
     document.getElementById('rl-signal-btn')?.addEventListener('click', () => {
-      const sel = document.getElementById('sig-strategy-select') as HTMLSelectElement
-      if (sel) sel.value = 'rl_ppo'
-      this.generateSignal()
+      void this.generateSignal(false, 'rl_ppo')
     })
     document.getElementById('rl-refresh-btn')?.addEventListener('click', () => this.loadRLStatus())
   }
@@ -596,12 +577,11 @@ export class GoldTradingUI {
   // ===== K线图 =====
   private initChart() {
     const container = document.getElementById('kline-chart')
-    if (!container) return
+    if (!container || this.marketTimer === null) return
 
     // 确保容器有尺寸
     if (container.clientWidth === 0 || container.clientHeight === 0) {
-      console.warn('Chart container has 0 size, retrying...')
-      requestAnimationFrame(() => this.initChart())
+      if (this.marketTimer !== null) requestAnimationFrame(() => this.initChart())
       return
     }
 
@@ -956,6 +936,7 @@ export class GoldTradingUI {
   private onThemeChange() {
     if (this.chart && this.candlestickSeries) {
       this.destroyChart()
+      if (this.marketTimer === null) return
       this.initChart()
       if (this.currentBars.length > 0) {
         this.updateKlineChart({ bars: this.currentBars, indicators: this.calcIndicatorsFromBars() })
@@ -1053,24 +1034,23 @@ export class GoldTradingUI {
       return
     }
     if (indicator) indicator.style.display = 'inline'
-    this.signalTimer = setInterval(() => this.generateSignal(), intervalSec * 1000)
+    this.signalTimer = setInterval(() => this.generateSignal(true), intervalSec * 1000)
   }
 
-  private async generateSignal() {
+  private async generateSignal(autoExecute = false, previewStrategy?: string) {
     if (this.isWorking) return
-    const strategyName = (document.getElementById('sig-strategy-select') as HTMLSelectElement)?.value || 'trend_following'
+    const strategyName = previewStrategy || (document.getElementById('sig-strategy-select') as HTMLSelectElement)?.value || 'trend_following'
     this.isWorking = true
     const btn = document.getElementById('sig-generate-btn') as HTMLButtonElement
     if (btn) { btn.disabled = true; btn.textContent = '...' }
 
-    // 定时模式 → 自动执行；手动点击 → 不自动执行
-    const autoInterval = parseInt((document.getElementById('sig-auto-select') as HTMLSelectElement)?.value || '0', 10)
-    const autoExecute = autoInterval > 0
-
     try {
       const resp = await api.generateTradingSignal(strategyName, 'AU0', autoExecute)
       if (resp.success && resp.data) {
-        this.displaySignal(resp.data, autoExecute)
+        if (previewStrategy) {
+          const card = document.querySelector('#rl-card-signal .rl-card-body')
+          if (card) card.textContent = '仅预览 · ' + (DIR_LABEL[resp.data.direction] ?? resp.data.direction ?? '暂无方向')
+        } else this.displaySignal(resp.data, autoExecute)
         if (autoExecute && resp.data.execution?.executed) {
           toast.success('委托已提交，请查看委托状态')
           // 执行后刷新 CTP 数据
@@ -1087,7 +1067,7 @@ export class GoldTradingUI {
       toast.error('信号生成出错')
     } finally {
       this.isWorking = false
-      if (btn) { btn.disabled = false; btn.textContent = '生成信号' }
+      if (btn) { btn.disabled = false; btn.textContent = '预览信号' }
     }
   }
 
@@ -1409,7 +1389,8 @@ export class GoldTradingUI {
         this.displaySignals(resp.data)
       }
     } catch (e) {
-      toast.error('获取信号失败')
+      const panel = document.getElementById('signals-panel')
+      if (panel && this.marketTimer !== null) panel.textContent = '最近信号读取失败，请刷新重试'
     }
   }
 
@@ -1446,13 +1427,7 @@ export class GoldTradingUI {
         const container = document.getElementById('risk-panel')
         if (container) {
           const checks = resp.data.checks || []
-          const daily = resp.data.daily_summary || {}
           container.innerHTML = `
-            <div class="risk-daily">
-              <div class="risk-mini"><span>日内信号</span><span>${daily.signal_count ?? 0} 次</span></div>
-              <div class="risk-mini"><span>日内盈亏</span><span class="${(daily.total_pnl||0)>=0?'positive':'negative'}">${(daily.total_pnl||0)>=0?'+':''}¥${fmtNum(daily.total_pnl)}</span></div>
-              <div class="risk-mini"><span>连续亏损</span><span class="${(daily.consecutive_losses||0) >= 3 ? 'negative' : ''}">${daily.consecutive_losses ?? 0} 次</span></div>
-            </div>
             <div style="margin-top:8px;border-top:1px solid var(--border-color);padding-top:8px">
               ${checks.map((c: any) =>
                 `<div class="risk-mini"><span>${c.name}</span><span>${c.threshold}</span><span class="risk-active">${c.status}</span></div>`
@@ -1460,8 +1435,9 @@ export class GoldTradingUI {
             </div>`
         }
       }
-    } catch (e) {
-      // 静默
+    } catch {
+      const panel = document.getElementById('risk-panel')
+      if (panel) panel.textContent = '风控规则读取失败'
     }
   }
 
@@ -1644,7 +1620,7 @@ export class GoldTradingUI {
     if (overviewEl) {
       const rs = d.risk_status || {}
       overviewEl.innerHTML = `
-        <div class="rm-card-title">📊 风控概览</div>
+        <div class="rm-card-title">风控概览</div>
         <div class="rm-card-body">
           <div class="rm-metrics">
             <div class="rm-metric"><span class="rm-label">日内信号</span><span class="rm-value">${rs.today_signal_count ?? 0} 次</span></div>
@@ -1663,7 +1639,7 @@ export class GoldTradingUI {
       const regime = mr.regime || 'unknown'
       const stats = mr.stats || {}
       regimeEl.innerHTML = `
-        <div class="rm-card-title">🌤 市场状态</div>
+        <div class="rm-card-title">市场状态</div>
         <div class="rm-card-body">
           <div class="rm-regime-badge ${regime}">${regime === 'trending' ? '📈 趋势' : regime === 'volatile' ? '🌊 高波动' : '📊 震荡'}</div>
           <div class="rm-metrics" style="margin-top:6px">
@@ -1681,7 +1657,7 @@ export class GoldTradingUI {
       const of = d.overfitting || {}
       const isOverfit = of.overfitting_detected
       ofEl.innerHTML = `
-        <div class="rm-card-title">⚡ 过拟合检测</div>
+        <div class="rm-card-title">过拟合检测</div>
         <div class="rm-card-body">
           <div class="rm-verdict ${isOverfit ? 'negative' : 'positive'}">${isOverfit ? '⚠ 高风险' : '✅ 正常'}</div>
           <div class="rm-metrics" style="margin-top:6px">
@@ -1700,7 +1676,7 @@ export class GoldTradingUI {
       const verdict = dc.verdict || '--'
       const isDecay = dc.decay_detected
       decayEl.innerHTML = `
-        <div class="rm-card-title">📉 策略退化</div>
+        <div class="rm-card-title">策略退化</div>
         <div class="rm-card-body">
           <div class="rm-verdict ${isDecay ? 'negative' : 'positive'}">${verdict}</div>
           <div class="rm-metrics" style="margin-top:6px">
@@ -1883,5 +1859,3 @@ export class GoldTradingUI {
     return labels[key] || key
   }
 }
-
-export const goldTradingUI = new GoldTradingUI()
