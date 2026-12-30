@@ -1,0 +1,27 @@
+name: 功能建议
+description: 提出面向用户或维护者的功能需求
+title: "[Feature] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: 请勿在公开 Issue 中提交账户、持仓、交易流水、个人信息或密钥；示例应使用合成数据。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 需要解决什么问题
+      description: 描述使用场景、现状及受影响的人。
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 期望结果
+      description: 描述完成后用户能做什么，以及可验证的验收条件。
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: 约束和可选方案
+      description: 可补充性能、数据来源、隐私、兼容性或已经考虑的方案。

@@ -1,0 +1,43 @@
+name: 缺陷报告
+description: 报告可复现的错误、异常或计算结果问题
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先搜索已有 Issue。公开内容请勿包含姓名、账号、持仓、交易流水、密钥、令牌或未脱敏的日志和截图。
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 发生了什么
+      description: 描述实际行为以及影响范围。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 请使用合成数据或脱敏示例。
+      placeholder: |
+        1. 打开或执行……
+        2. 输入……
+        3. 观察到……
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境与版本
+      description: 提供操作系统、项目版本或提交，以及相关 Python、Node.js 或浏览器版本。
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 脱敏日志或补充信息
+      description: 请先移除个人信息、资金数据及凭据，再粘贴必要片段。

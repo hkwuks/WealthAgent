@@ -1,0 +1,34 @@
+name: 量化研究
+description: 提出可复现的策略、因子或市场数据研究
+title: "[Research] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        本 Issue 为公开内容。不要上传个人账户、真实持仓、交易流水、密钥或授权数据；使用公开数据来源和合成示例。
+  - type: textarea
+    id: question
+    attributes:
+      label: 研究问题或假设
+      description: 描述希望验证的机制和可检验的问题。
+    validations:
+      required: true
+  - type: textarea
+    id: data
+    attributes:
+      label: 标的、数据与时间范围
+      description: 说明市场、品种、公开数据来源、频率、可得时间和研究区间。
+    validations:
+      required: true
+  - type: textarea
+    id: method
+    attributes:
+      label: 方法、基准与成本
+      description: 说明信号时点、对照基准、手续费、滑点及避免未来数据的方式。
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 输出、验收与局限
+      description: 说明期望指标、样本外验证、已知限制和可复现步骤。
