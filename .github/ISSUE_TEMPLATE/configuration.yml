@@ -1,0 +1,34 @@
+name: 配置与运行问题
+description: 请求协助排查安装、启动、部署或数据源配置
+title: "[Config] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请勿粘贴完整 `.env`、令牌、密码、账户信息、持仓或交易数据。日志和截图请先脱敏。
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标与实际现象
+      description: 说明希望完成的操作、实际结果和影响。
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境与版本
+      description: 提供操作系统、项目版本或提交，以及与问题相关的软件版本和运行方式。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 重现步骤与已做检查
+      description: 使用不含凭据的命令和配置示例，说明错误出现的时点。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或补充信息
+      description: 只提供必要片段，并移除个人资料、账户、数据和凭据。
